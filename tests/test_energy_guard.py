@@ -259,6 +259,7 @@ def _coordinator_with(held, *, parked_energy=None):
     coord.last_motion_at = 0.0
     coord.last_odometer_advance_at = 0.0
     coord.last_widget_behind_at = 0.0
+    coord.window_data_timestamp = None
     coord._persist_state = lambda: None
     coord._update_parked_consumption = lambda data: None
     return coord
@@ -533,6 +534,7 @@ class TheWatchdogAnswerIsNotMarkedSpecial(unittest.TestCase):
                     "has_door_data",
                     "has_drive_data",
                     "has_fresh_energy_data",
+                    "has_window_data",
                     "msg_content",
                     "vin",
                 )
