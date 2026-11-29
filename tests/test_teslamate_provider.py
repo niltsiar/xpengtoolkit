@@ -343,9 +343,10 @@ if HAVE_AIOHTTP:  # pragma: no branch - the whole suite is skipped without it
         def charging_raw(self, counter):
             charging = json.loads(json.dumps(PARKED_RAW))
             charging["instant"]["charge"].update(
-                {"charging_state": 2, "charge_gun_status": 4,
-                 "charge_capacity": counter}
+                {"charging_state": 2, "charge_gun_status": 4}
             )
+            if counter is not None:
+                charging["instant"]["charge"]["charge_capacity"] = counter
             charging["interval"]["charge"]["power"] = 11.0
             return charging
 
@@ -358,14 +359,53 @@ if HAVE_AIOHTTP:  # pragma: no branch - the whole suite is skipped without it
             )
             self.assertEqual(await self.charge_energy_added(charging), 5.8)
 
-        async def test_a_counter_reset_to_zero_inside_the_grace_keeps_the_session_max(self):
+        def paused_raw(self, counter):
+            paused = self.charging_raw(counter)
+            paused["instant"]["charge"]["charging_state"] = 15
+            paused["interval"]["charge"]["power"] = 0
+            return paused
+
+        async def test_a_counter_dropping_to_zero_at_cable_out_keeps_the_session_total(self):
             await self.charge_energy_added(self.charging_raw(12.4))
             # The counter reads 0 once the cable is out, while the merged
             # snapshot can still show the gun and the grace keeps the session.
-            blip = self.charging_raw(0.0)
-            blip["instant"]["charge"]["charging_state"] = 15
-            blip["interval"]["charge"]["power"] = 0
-            self.assertEqual(await self.charge_energy_added(blip), 12.4)
+            self.assertEqual(await self.charge_energy_added(self.paused_raw(0.0)), 12.4)
+
+        async def test_a_counter_restarting_inside_the_grace_adds_the_new_segment(self):
+            await self.charge_energy_added(self.charging_raw(12.4))
+            # A new charge segment with the cable in: the counter restarts and
+            # the wallbox pause is shorter than the grace.
+            self.assertEqual(await self.charge_energy_added(self.paused_raw(0.3)), 12.7)
+            self.assertEqual(await self.charge_energy_added(self.charging_raw(2.0)), 14.4)
+
+        async def test_a_stale_counter_opening_a_session_adds_only_the_new_energy(self):
+            first = await self.charge_energy_added(self.charging_raw(31.6))
+            await self.charge_energy_added(self.charging_raw(0.4))
+            last = await self.charge_energy_added(self.charging_raw(5.0))
+            self.assertAlmostEqual(last - first, 5.0, places=2)
+
+        async def test_a_counter_that_always_reads_zero_keeps_the_soc_estimate(self):
+            await self.charge_energy_added(self.charging_raw(0.0))
+            charging = self.charging_raw(0.0)
+            charging["instant"]["charge"]["battery_soc"] = 70
+            # Same value as a car that never sends the field: 64% -> 70%.
+            self.assertAlmostEqual(
+                await self.charge_energy_added(charging), 5.25, places=2
+            )
+
+        async def test_a_counter_arriving_mid_session_replaces_the_soc_estimate(self):
+            await self.charge_energy_added(self.charging_raw(None))
+            charging = self.charging_raw(None)
+            charging["instant"]["charge"]["battery_soc"] = 70
+            self.assertAlmostEqual(
+                await self.charge_energy_added(charging), 5.25, places=2
+            )
+            charging["instant"]["charge"].update({"battery_soc": 71, "charge_capacity": 6.1})
+            self.assertEqual(await self.charge_energy_added(charging), 6.1)
+
+        async def test_a_slightly_lower_counter_is_a_late_frame_not_a_new_segment(self):
+            await self.charge_energy_added(self.charging_raw(20.4))
+            self.assertEqual(await self.charge_energy_added(self.charging_raw(20.3)), 20.4)
 
         async def test_a_provider_restart_mid_session_reports_the_car_counter(self):
             await self.charge_energy_added(self.charging_raw(20.3))

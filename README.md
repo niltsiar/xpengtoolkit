@@ -1252,7 +1252,7 @@ on rather than discovered later. The event fields and a ready-made automation ar
   [options page](https://xpengtoolkit.github.io/xpengtoolkit/reference/options#usable_battery_kwh)
   carries the same table with each pack's installed figure and variant. The
   TeslaMate provider's charge-energy estimate uses it too, for a car that does not
-  send its session energy
+  send its session energy counter
 - **TeslaMate API provider** - off by default. Runs a Tesla-compatible API on the
   chosen port (default `8200`) with a generated bearer token, so TeslaMate can log
   this car. Read-only. Setup and the exact TeslaMate environment variables are in

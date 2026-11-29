@@ -90,6 +90,11 @@ HEARTBEAT_SECONDS = 15.0
 #: split one charge into two.
 CHARGING_GRACE_SECONDS = 120.0
 
+#: The car's session counter restarts at each charge segment while the cable
+#: stays in. A reading below this fraction of the last one is a restart; a
+#: smaller dip is a late frame and keeps the last reading.
+COUNTER_RESET_FRACTION = 0.5
+
 # ── source protocol (Home Assistant in production, a list in tests) ─────────
 
 
@@ -144,7 +149,8 @@ class _CarState:
     charge_start_soc: int | None = None
     charge_start_range_miles: float | None = None
     energy_added_kwh: float | None = None
-    session_capacity_kwh: float | None = None
+    counter_offset_kwh: float = 0.0
+    counter_last_kwh: float | None = None
     range_added_miles: float | None = None
     seen_charge_session: bool = False
 
@@ -362,9 +368,10 @@ class TeslaMateProvider:
         """Charging, with a grace period so a state-code blip does not end it.
 
         Also tracks the session energy: the car's own ``charge_capacity`` (energy
-        at the car's inlet, highest value in the session, 0 included). While the
-        car has not sent that field in the session, the energy is estimated from
-        the battery percentage against the configured usable capacity.
+        at the car's inlet), added up across the counter's restarts at each
+        charge segment. The counter counts once it has read a value above 0 in
+        the session. Until then the energy is estimated from the battery
+        percentage against the configured usable capacity.
         """
         now = snapshot.now_ms / 1000.0
         raw = snapshot.raw or {}
@@ -397,20 +404,32 @@ class TeslaMateProvider:
             car.charge_start_soc = soc
             car.charge_start_range_miles = range_miles
             car.energy_added_kwh = 0.0
-            car.session_capacity_kwh = None
+            car.counter_offset_kwh = 0.0
+            car.counter_last_kwh = None
             car.range_added_miles = 0.0
         if car.charge_start_soc is None and soc is not None:
             # The first frame of the session may predate the SOC reading.
             car.charge_start_soc = soc
         if car.charge_start_range_miles is None and range_miles is not None:
             car.charge_start_range_miles = range_miles
-        # The car's value grows through the session and reads 0 once the cable
-        # is out, which can happen before the grace period ends.
+        # The counter grows through a segment, restarts at the next one, and
+        # reads 0 once the cable is out, which can happen before the grace
+        # period ends. A restart banks the segment that ended.
         capacity = as_float(charge_section(raw).get("charge_capacity"))
-        if capacity is not None and capacity >= (car.session_capacity_kwh or 0.0):
-            car.session_capacity_kwh = capacity
-        if car.session_capacity_kwh is not None:
-            car.energy_added_kwh = round(car.session_capacity_kwh, 2)
+        if capacity is not None:
+            last = car.counter_last_kwh
+            if last is None:
+                if capacity > 0:
+                    car.counter_last_kwh = capacity
+            elif capacity < last * COUNTER_RESET_FRACTION:
+                car.counter_offset_kwh += last
+                car.counter_last_kwh = capacity
+            elif capacity >= last:
+                car.counter_last_kwh = capacity
+        if car.counter_last_kwh is not None:
+            car.energy_added_kwh = round(
+                car.counter_offset_kwh + car.counter_last_kwh, 2
+            )
         elif soc is not None and car.charge_start_soc is not None:
             delta = (soc - car.charge_start_soc) / 100.0 * snapshot.usable_kwh
             car.energy_added_kwh = round(max(0.0, delta), 2)
