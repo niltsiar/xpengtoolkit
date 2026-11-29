@@ -22,7 +22,7 @@ unlock, charge, move or wake the car.
 | Drives, distance, speed | `interval.drive.speed`, `latitude`, `longitude` | exact (km/h and km converted to Tesla's mph/miles) |
 | Drive start/end | `instant.drive.shift_state` / `ext.vehicleMode` | exact |
 | Charging sessions | `instant.charge.charging_state` + `interval.charge.power` | exact start/stop |
-| Charge energy added | battery % change x configured usable kWh | **estimated** - XPENG does not publish the live session's energy |
+| Charge energy added | `instant.charge.charge_capacity`, else battery % change x configured usable kWh | the car's own inlet energy; **estimated** for a car that does not send it |
 | Charging power, voltage, current | `interval.charge.*` | exact |
 | Battery %, range | `instant.charge.battery_soc`, `odometer.avalible_driving_distance` | exact |
 | Odometer | `instant.odometer.total_mileage` | exact |
@@ -158,10 +158,14 @@ The provider translates to the shapes TeslaMate's car process requires:
 * **One car per config entry / TeslaMate instance.** The provider serves the VIN
   of the entry that started it. Two entries both enabled on the same port: the
   second fails to bind and logs an error, and the first serves its car.
-* **`charge_energy_added` is an estimate.** It is integrated from the battery
-  percentage against the **Usable battery capacity** option. If that option is
-  wrong the session's kWh figure is proportionally wrong (TeslaMate's own
-  efficiency numbers inherit that). It is smooth and never negative, and a
+* **`charge_energy_added` is the car's session counter.** It is the highest
+  `instant.charge.charge_capacity` of the session (the energy at the car's
+  inlet, so preheat counts too). The value comes from the car, so a Home
+  Assistant restart mid-session does not reset it, and the counter reading 0
+  after unplug does not lower it. A car that
+  does not send the field gets an estimate from the battery percentage against
+  the **Usable battery capacity** option. If that option is wrong the estimate is
+  proportionally wrong (TeslaMate's own efficiency numbers inherit that). A
   session is held open across the car's mid-session `charging_state` blips for
   120 s so one charge does not become two.
 * **Outside temperature is weather, not a sensor.** It comes from XPENG's

@@ -144,6 +144,7 @@ class _CarState:
     charge_start_soc: int | None = None
     charge_start_range_miles: float | None = None
     energy_added_kwh: float | None = None
+    session_capacity_kwh: float | None = None
     range_added_miles: float | None = None
     seen_charge_session: bool = False
 
@@ -360,9 +361,10 @@ class TeslaMateProvider:
     def _effective_charging(self, snapshot: Telemetry, car: _CarState) -> bool:
         """Charging, with a grace period so a state-code blip does not end it.
 
-        Also feeds the session energy estimate: XPENG reports charger power but
-        not energy added for the current session, so the provider integrates it
-        from the battery percentage against the configured usable capacity.
+        Also tracks the session energy: the car's own ``charge_capacity`` (energy
+        at the car's inlet, highest value in the session, 0 included). While the
+        car has not sent that field in the session, the energy is estimated from
+        the battery percentage against the configured usable capacity.
         """
         now = snapshot.now_ms / 1000.0
         raw = snapshot.raw or {}
@@ -395,13 +397,21 @@ class TeslaMateProvider:
             car.charge_start_soc = soc
             car.charge_start_range_miles = range_miles
             car.energy_added_kwh = 0.0
+            car.session_capacity_kwh = None
             car.range_added_miles = 0.0
         if car.charge_start_soc is None and soc is not None:
             # The first frame of the session may predate the SOC reading.
             car.charge_start_soc = soc
         if car.charge_start_range_miles is None and range_miles is not None:
             car.charge_start_range_miles = range_miles
-        if soc is not None and car.charge_start_soc is not None:
+        # The car's value grows through the session and reads 0 once the cable
+        # is out, which can happen before the grace period ends.
+        capacity = as_float(charge_section(raw).get("charge_capacity"))
+        if capacity is not None and capacity >= (car.session_capacity_kwh or 0.0):
+            car.session_capacity_kwh = capacity
+        if car.session_capacity_kwh is not None:
+            car.energy_added_kwh = round(car.session_capacity_kwh, 2)
+        elif soc is not None and car.charge_start_soc is not None:
             delta = (soc - car.charge_start_soc) / 100.0 * snapshot.usable_kwh
             car.energy_added_kwh = round(max(0.0, delta), 2)
         if range_miles is not None and car.charge_start_range_miles is not None:

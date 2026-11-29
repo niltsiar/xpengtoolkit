@@ -312,7 +312,7 @@ if HAVE_AIOHTTP:  # pragma: no branch - the whole suite is skipped without it
                 second["drive_state"]["timestamp"], 1_000_000_000_000
             )
 
-        async def test_charge_energy_is_tracked_across_a_session(self):
+        async def test_a_car_without_the_session_counter_gets_the_soc_estimate(self):
             vehicle = await self.vehicle()
             # Start charging at 64%, climb to 70% on an 87.5 kWh pack.
             charging = json.loads(json.dumps(PARKED_RAW))
@@ -331,6 +331,60 @@ if HAVE_AIOHTTP:  # pragma: no branch - the whole suite is skipped without it
             charge = body["response"]["charge_state"]
             self.assertEqual(charge["charging_state"], "Charging")
             self.assertAlmostEqual(charge["charge_energy_added"], 5.25, places=2)
+
+        async def charge_energy_added(self, raw):
+            self.source.update([snapshot(raw)])
+            vehicle = await self.vehicle()
+            _, _, body = await self.get_json(
+                f"/api/1/vehicles/{vehicle['id']}/vehicle_data"
+            )
+            return body["response"]["charge_state"]["charge_energy_added"]
+
+        def charging_raw(self, counter):
+            charging = json.loads(json.dumps(PARKED_RAW))
+            charging["instant"]["charge"].update(
+                {"charging_state": 2, "charge_gun_status": 4,
+                 "charge_capacity": counter}
+            )
+            charging["interval"]["charge"]["power"] = 11.0
+            return charging
+
+        async def test_the_car_session_counter_is_the_energy_added(self):
+            charging = self.charging_raw(3.2)
+            self.assertEqual(await self.charge_energy_added(charging), 3.2)
+            # 64% -> 70% would estimate 5.25 kWh; the car's own figure wins.
+            charging["instant"]["charge"].update(
+                {"battery_soc": 70, "charge_capacity": 5.8}
+            )
+            self.assertEqual(await self.charge_energy_added(charging), 5.8)
+
+        async def test_a_counter_reset_to_zero_inside_the_grace_keeps_the_session_max(self):
+            await self.charge_energy_added(self.charging_raw(12.4))
+            # The counter reads 0 once the cable is out, while the merged
+            # snapshot can still show the gun and the grace keeps the session.
+            blip = self.charging_raw(0.0)
+            blip["instant"]["charge"]["charging_state"] = 15
+            blip["interval"]["charge"]["power"] = 0
+            self.assertEqual(await self.charge_energy_added(blip), 12.4)
+
+        async def test_a_provider_restart_mid_session_reports_the_car_counter(self):
+            await self.charge_energy_added(self.charging_raw(20.3))
+            await self.provider.async_stop()
+            self.provider = provider_mod.TeslaMateProvider(
+                self.source,
+                provider_mod.ProviderOptions(token=TOKEN, port=0, bind="127.0.0.1"),
+            )
+            await self.provider.async_start()
+            charging = self.charging_raw(20.4)
+            charging["instant"]["charge"]["battery_soc"] = 87
+            self.assertEqual(await self.charge_energy_added(charging), 20.4)
+
+        async def test_a_new_session_starts_from_its_own_counter(self):
+            await self.charge_energy_added(self.charging_raw(31.6))
+            unplugged = json.loads(json.dumps(PARKED_RAW))
+            unplugged["instant"]["charge"]["charge_capacity"] = 0.0
+            await self.charge_energy_added(unplugged)
+            self.assertEqual(await self.charge_energy_added(self.charging_raw(0.4)), 0.4)
 
         async def test_charging_grace_bridges_a_blip_but_not_an_unplug(self):
             vehicle = await self.vehicle()

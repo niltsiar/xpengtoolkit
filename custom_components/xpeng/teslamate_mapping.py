@@ -487,13 +487,11 @@ def build_charge_state(
 ) -> dict[str, Any]:
     """Tesla's ``charge_state``.
 
-    XPENG does publish the live session energy (``instant.charge.charge_capacity``,
-    the inlet energy), but this provider keeps its own SoC-based estimate and
-    passes it in: ``chargeStatistics.usageElectricity`` describes the previous
-    session, and without a value TeslaMate's charging statistics all read nil.
-    The relay forwards the estimate during a session and XpengMate history
-    replaces it afterwards; only the standalone engine maps ``charge_capacity``
-    live.
+    The provider passes in the session energy: the car's own
+    ``instant.charge.charge_capacity`` (the inlet energy), or a SoC-based
+    estimate while the car has not sent it. ``chargeStatistics.usageElectricity``
+    describes the previous session, and without a value TeslaMate's charging
+    statistics all read nil.
     """
     charge = charge_section(snapshot.raw)
     soc, range_miles = _battery(snapshot)
