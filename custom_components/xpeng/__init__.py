@@ -1933,11 +1933,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 f"{now_ts - last_escalation:.0f}s since the last force-upload, "
                 f"one per {MOTION_ESCALATE_BACKOFF_SECONDS:.0f}s",
             )
-        if motion_escalation and coordinator.external_charging_hint:
-            # A charger said current is flowing. Only that vetoes: a stale
-            # is_charging cannot, because a rising odometer is physical motion.
-            _log_refusal("motion", "hint", "an external charging hint is active")
-            motion_escalation = False
         if motion_escalation and not daily_cap_allows("motion", counts):
             _log_refusal(
                 "motion", "cap", f"{counts.get('motion', 0)} motion arms today"

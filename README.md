@@ -237,8 +237,8 @@ arm. A `Standby` vehicle mode is not movement. While motion is suspected (fresh
 evidence, an arm in the last 10 minutes, or a widget that answers with an expired
 login during such an episode) the widget is read every 60 seconds instead of every
 `rest_scan_interval`. Saving new login tokens, or importing credentials, triggers an
-immediate widget read. An active `charging_hint` vetoes a motion arm; a stale
-`is_charging` does not, because a rising odometer is physical movement. A frame
+immediate widget read. Neither an active `charging_hint` nor a stale `is_charging`
+vetoes a motion arm, because a rising odometer is physical movement. A frame
 that carries its own drive block and shows P clears the evidence; a partial update
 without a drive block does not. This is the case behind issue #3 on 2026-10-23: 426
 minutes without meaningful data while the REST odometer advanced 67 km.
@@ -249,8 +249,8 @@ today=<count>`, with reason `cold_start`, `stall`, `motion`, `active` or `user` 
 lock). The polling status sensor reports `force_uploads_today`,
 `parked_wakes_today`, `motion_arms_today`, `last_force_upload_reason`,
 `last_force_upload_at`, `last_motion_evidence_at` and `last_motion_evidence`. A
-refused force-upload is logged at WARNING with its cause (`cap`, `hint`,
-`can_wake` or `backoff`), once per 10 minutes of continuous refusal.
+refused force-upload is logged at WARNING with its cause (`cap`, `can_wake` or
+`backoff`), once per 10 minutes of continuous refusal.
 
 A reconnect while the last reported state is parked is logged at INFO: quiet
 telemetry alone does not establish a cloud routing fault. Active, unknown and

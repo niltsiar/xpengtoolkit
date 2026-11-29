@@ -264,12 +264,10 @@ class WatchdogDiagnosticTests(WatchdogHarness):
         _, driving_calls = await self.tick(connected=False, last_reconnect_age=700, motion_age=60)
         self.assertIn(("reconnect",), driving_calls)
 
-    async def test_charging_hint_vetoes_motion_arming(self):
+    async def test_a_charging_hint_does_not_refuse_a_motion_arm(self):
         logs, calls = await self.tick(stale=200, motion_age=30, hint=True)
-        self.assertFalse(any(c[0] == "command" for c in calls))
-        self.assertIn("cause=hint", " ".join(r.getMessage() for r in logs if r.levelno == logging.WARNING))
-        _, calls = await self.tick(stale=200, motion_age=30, hint=False)
-        self.assertTrue(any(c[0] == "command" for c in calls))
+        self.assertEqual(sum(c[0] == "command" for c in calls), 1)
+        self.assertNotIn("cause=hint", " ".join(r.getMessage() for r in logs if r.levelno == logging.WARNING))
 
     async def test_stale_is_charging_does_not_veto_a_rise(self):
         _, calls = await self.tick(stale=200, motion_age=30, charging=True, hint=False)
