@@ -488,10 +488,11 @@ def build_charge_state(
     """Tesla's ``charge_state``.
 
     The provider passes in the session energy: the car's own
-    ``instant.charge.charge_capacity`` (the inlet energy), or a SoC-based
-    estimate while the car has not sent it. ``chargeStatistics.usageElectricity``
-    describes the previous session, and without a value TeslaMate's charging
-    statistics all read nil.
+    ``instant.charge.charge_capacity`` (the inlet energy) added up across the
+    counter's restarts, or a SoC-based estimate while the counter has not read
+    above 0 in the session. ``chargeStatistics.usageElectricity`` describes the
+    previous session, and without a value TeslaMate's charging statistics all
+    read nil.
     """
     charge = charge_section(snapshot.raw)
     soc, range_miles = _battery(snapshot)
