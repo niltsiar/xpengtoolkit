@@ -29,6 +29,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _component  # noqa: E402
@@ -575,6 +576,10 @@ if HAVE_AIOHTTP:  # pragma: no branch - the whole suite is skipped without it
         integration actually calls - against the real ``XPengDataCoordinator``
         class rather than a duck-typed object, so an attribute rename or a
         changed listener API fails here instead of on a user's install.
+
+        Loaded fresh inside a ``sys.modules`` patch: other test modules load
+        coordinator.py against a stand-in base without ``async_add_listener``,
+        and this one's stand-ins must not leak into them either.
         """
 
         class _CoordinatorBase:
@@ -607,29 +612,25 @@ if HAVE_AIOHTTP:  # pragma: no branch - the whole suite is skipped without it
         storage.Store = type("Store", (), {})
         updater = types.ModuleType("homeassistant.helpers.update_coordinator")
         updater.DataUpdateCoordinator = _CoordinatorBase
-        for name, module in (
-            ("homeassistant", ha),
-            ("homeassistant.core", core),
-            ("homeassistant.helpers", helpers),
-            ("homeassistant.helpers.storage", storage),
-            ("homeassistant.helpers.update_coordinator", updater),
-        ):
-            sys.modules[name] = module
         ha.core = core
         ha.helpers = helpers
-
         const = types.ModuleType("custom_components.xpeng.const")
         const.DOMAIN = "xpeng"
-        sys.modules["custom_components.xpeng.const"] = const
-        for name in ("command_policy", "vin_descriptor", "coordinator"):
-            full = f"custom_components.xpeng.{name}"
-            if full in sys.modules:
-                continue
-            spec = importlib.util.spec_from_file_location(full, PKG / f"{name}.py")
-            module = importlib.util.module_from_spec(spec)
-            sys.modules[full] = module
-            spec.loader.exec_module(module)
-        return sys.modules["custom_components.xpeng.coordinator"]
+        with mock.patch.dict(sys.modules, {
+            "homeassistant": ha,
+            "homeassistant.core": core,
+            "homeassistant.helpers": helpers,
+            "homeassistant.helpers.storage": storage,
+            "homeassistant.helpers.update_coordinator": updater,
+            "custom_components.xpeng.const": const,
+        }):
+            for name in ("command_policy", "vin_descriptor", "coordinator"):
+                full = f"custom_components.xpeng.{name}"
+                spec = importlib.util.spec_from_file_location(full, PKG / f"{name}.py")
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[full] = module
+                spec.loader.exec_module(module)
+            return module
 
     class TestHomeAssistantWiring(unittest.IsolatedAsyncioTestCase):
         """The integration's own start helper, over the real coordinator class."""
