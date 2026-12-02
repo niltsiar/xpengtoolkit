@@ -118,9 +118,10 @@ REAUTH_MIN_FAILING_SECONDS = 600
 # its placeholders, and HA shows a single card per (domain, issue_id).
 _REAUTH_ISSUE_ID = "reauth_required"
 
-#: Version of the small store that carries the watchdog's escalation clock across
-#: a reload (and a restart). See ``_silence_watchdog``: the 12h gap it enforces is
-#: a promise about the car, so it cannot live only in the session's memory.
+#: Version of the small store that carries the watchdog's escalation clock and
+#: the day's force-upload counts across a reload (and a restart). See
+#: ``_silence_watchdog``: the 12h gap and the daily caps it enforces are a
+#: promise about the car, so they cannot live only in the session's memory.
 _WATCHDOG_STORE_VERSION = 1
 
 #: Widget poll cadence while a drive is suspected (see
@@ -1417,11 +1418,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # 5. Initial query.
     # On a genuine HA restart (hass not yet running) we send ONE cmd_type:2
     # force-upload to wake the car, so every boot captures a full state snapshot
-    # into the persisted cache and serves a complete sensor set. On an
-    # integration reload / options change (hass already running) this function
-    # re-runs — we must NOT wake the car then, so we send only the passive
-    # state query (msg_type=4), which a sleeping car answers with a ~248-byte
-    # stub without waking. The periodic timer and watchdog never wake the car.
+    # into the persisted cache and serves a complete sensor set. A passive query
+    # replaces it when waking is switched off (`can_wake`) or the day's parked
+    # wakes are spent (the cap). On an integration reload / options change (hass
+    # already running) this function re-runs - we must NOT wake the car then, so
+    # we send only the passive state query (msg_type=4), which a sleeping car
+    # answers with a ~248-byte stub without waking. The periodic timer never
+    # wakes the car; the watchdog's escalations can (see ``_motion_arm``).
     query_timer_state: dict[str, float] = {"last_sent": time.time()}
     if not hass.is_running:
         if not coordinator.command_policy.can_wake():
@@ -1450,7 +1453,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # 6. Periodic MQTT query — adaptive by car state. The timer ticks every
     # scan_interval; what it sends depends on whether the car is active:
-    #   - charging or driving -> cmd_type:2 force-upload every scan_interval.
+    #   - charging or driving -> cmd_type:2 force-upload every scan_interval
+    #     while the last energy data is under 15 min old, else a passive query.
+    #     Motion evidence alone does not count: the watchdog's motion arm acts
+    #     on it.
     #     The car is already awake, so this is NOT a wake — it just forces a
     #     fresh full-state push. Needed because XPENG's autonomous push stream
     #     / cloud fanout frequently stalls, and a passive query does NOT punch
@@ -1803,9 +1809,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # invisible for up to ~59 minutes.
     #
     # This timer asks for the widget and nothing else, and only while the last
-    # energy-carrying push is older than the merge gate - the exact condition
-    # the fallback exists for. It cannot wake the car (a cloud read) and adds no
-    # load on the other REST endpoints.
+    # energy-carrying push is older than MOTION_ESCALATE_AFTER_SECONDS (2 min),
+    # earlier than the 5 min merge gate: the widget odometer is the evidence of
+    # a drive. It cannot wake the car (a cloud read) and adds no load on the
+    # other REST endpoints.
     cancel_widget_fallback = None
     if api_available:
         widget_timer_state: dict[str, Any] = {
@@ -1912,7 +1919,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # "Don't wake the car" is enforced by the no-scheduled-cmd_type:2 rule and
     # the adaptive query cadence above, not here.
     SILENCE_THRESHOLD = 300  # silence this long with socket up → suspect stuck
-    RECONNECT_BACKOFF = 600  # active/charging: the car is awake, reconnects are cheap
+    # Charging, driving, or recent motion evidence: the car is awake, so
+    # reconnects are cheap.
+    RECONNECT_BACKOFF = 600
     # Parked, a reconnect is close to pointless and not free: the car answers a
     # stub whether or not we tear the session down, so the rebuild buys nothing
     # (measured 2026-10-17: 59 watchdog reconnects overnight, 50 of the day's
@@ -2062,7 +2071,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     # Issue #34: the fallback was polled and its widget came
                     # back behind what we hold. The cloud snapshot is the stale
                     # one, so no merge can repair anything; one wake is the only
-                    # way to refill the state, bounded by its own 30 min cadence.
+                    # way to refill the state, bounded by its own 30 min backoff
+                    # and a daily cap (the parked wakes, or 4 a day while
+                    # charging or hinted).
                     _LOGGER.warning(
                         "Watchdog: %.0fmin without fresh vehicle data and the "
                         "REST fallback's widget is behind the state we hold "
@@ -2162,8 +2173,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # p7+ capture showed what that costs: a force-upload cannot punch through
         # a wedged session - only the reconnect does - so the one thing that would
         # have recovered a 30-minute stall was the reconnect, waiting out the
-        # parked-car backoff. Motion evidence is the same evidence the cadence
-        # already uses, and a moving car is exactly the case where reconnecting is
+        # parked-car backoff. Motion evidence is the same evidence the polling
+        # status uses, and a moving car is exactly the case where reconnecting is
         # cheap and worth it.
         parked = (
             coordinator.vehicle_parked is not False

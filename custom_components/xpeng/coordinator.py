@@ -208,12 +208,14 @@ class XPengDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         #: widget, and not a restored state.
         self.window_data_timestamp: datetime | None = None
         #: When the last accepted state showed the car *moving* (speed, or a
-        #: shift other than P), or when the REST fallback saw it move while the
+        #: shift other than P), when an accepted frame carried an odometer
+        #: ahead of the one held, or when the REST fallback saw it move while the
         #: push stream was silent (odometer ahead, or a drive state that is not
         #: P - see drive_evidence.rest_motion_evidence). A frame that shows P
-        #: resets it to 0.0. The watchdog reads this to justify an escalation a
-        #: force-upload cannot turn into a wake - see
-        #: watchdog_policy.motion_refusal and drive_evidence.py.
+        #: resets it to 0.0, unless the same frame advanced the odometer. The
+        #: watchdog reads this to justify an escalation a force-upload cannot
+        #: turn into a wake - see watchdog_policy.motion_refusal and
+        #: drive_evidence.py.
         self.last_motion_at: float = 0.0
         #: When an accepted frame carried an odometer ahead of the one held
         #: (issue #35). Separate from ``last_motion_at`` because it survives a

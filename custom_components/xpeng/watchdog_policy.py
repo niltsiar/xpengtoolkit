@@ -133,13 +133,16 @@ def should_escalate_cloud_stall(
     (rightly: it would move the state backwards), which leaves the fallback with
     nothing to do, and the sleeping-car budget already spent by earlier
     escalations. The only thing that can refill the state is the car itself, so
-    one bounded wake has to be allowed.
+    one bounded wake has to be allowed. The caller also caps it per day
+    (`daily_cap_allows`): the 2 parked wakes, or 4 a day of its own while the
+    car is charging or hinted. Every cloud stall also counts in the parked sum.
 
-    Same three bounds as `motion_refusal`: the caller's staleness
-    patience still applies (a stall is a reason to skip the 12 h budget, not the
-    30 minute wait); the evidence must be newer than the last escalation, so one
-    observation buys one wake; and `stall_backoff` since that wake, so a cloud
-    snapshot that stays behind is not woken every five minutes.
+    Three bounds, those of `motion_refusal` without its evidence age: the
+    caller's staleness patience still applies (a stall is a reason to skip the
+    12 h budget, not the 30 minute wait); the evidence must be newer than the
+    last escalation, so one observation buys one wake; and `stall_backoff` since
+    that wake, so a cloud snapshot that stays behind is not woken every five
+    minutes.
     """
     if silence_seconds < escalate_after:
         return False

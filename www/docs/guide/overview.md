@@ -66,12 +66,14 @@ is doing:
 
 | Car state | What the integration sends |
 | --- | --- |
-| Charging, or driving | A force-upload request every `scan_interval` (default 60 s). The car is already awake, so this is not a wake-up — and it is necessary, because the cloud's push fan-out stalls often enough to matter. |
+| Charging, or driving | A force-upload request every `scan_interval` (default 60 s) while the last energy data is under 15 minutes old, else a passive query. The car is already awake, so this is not a wake-up - and it is necessary, because the cloud's push fan-out stalls often enough to matter. |
 | Parked and idle | One *passive* query per `parked_scan_interval` (default 1 hour). A sleeping car answers that with a small stub without waking. |
 
-A parked car is **never** force-woken on a schedule. The only force-upload sent to
-a possibly-sleeping car is a single one on a genuine Home Assistant restart, to
-seed the entity values.
+A parked car is **never** force-woken on a schedule. The only force-uploads sent
+to a possibly-sleeping car are a single one on a genuine Home Assistant restart, to
+seed the entity values, and the watchdog's stall and cloud-stall escalations. They
+share a cap of two parked-car wakes a day; while the car is charging or a charging
+hint is active, the cloud stall has its own cap of 4 a day.
 
 Even that can be switched off: **Allow the integration to wake the car**, on the
 same Configure screen, makes the integration strictly passive. It sends queries
@@ -112,8 +114,8 @@ escalates to a single force-upload — which does wake the car — and then wait
 least 12 hours before it may do so again. Both bounds exist so that a wedged
 fan-out cannot turn into a car woken on a schedule. One exception: when the last
 state the integration accepted said the car was **moving**, the force-upload
-cannot wake it, so that escalation is not held to the 12-hour budget — it is
-limited to one per 10 minutes and one per episode of motion, which keeps a
+cannot wake it, so that escalation is not held to the 12-hour budget: it is
+limited to one per 5 minutes, 24 a day, and one per episode of motion, which keeps a
 mid-drive stall from freezing the sensors for the rest of the trip. See
 [Fault finding](./fault-finding#silent-and-parked).
 

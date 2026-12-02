@@ -203,8 +203,9 @@ car is doing:
 
 A parked car is **never** force-woken on a schedule. The only force-uploads sent
 to a possibly-sleeping car are a single one on a genuine Home Assistant restart,
-to seed the entity values, and the watchdog's stall escalation below. Both count
-toward one cap of two parked-car wakes a day.
+to seed the entity values, and the watchdog's stall and cloud-stall escalations
+below. They share one cap of two parked-car wakes a day. While the car is charging
+or a charging hint is active, the cloud stall has its own cap of 4 a day instead.
 
 ### Stuck sessions get unstuck
 
@@ -221,8 +222,13 @@ clients under one account is the failure described in
 If the fan-out stays wedged and nothing meaningful arrives for 30 minutes, the
 watchdog escalates to one `cmd_type: 2` force-upload - the only thing that
 punches through a stalled fan-out - and then waits 12 hours before it may spend
-another. The restart wake and the stall wake share a cap of two a day, so a wedged
-cloud cannot turn into a car woken on a schedule.
+another. The REST widget can also come back behind the state already held: then
+the cloud's own snapshot is the stale one, and the watchdog sends a `cloud_stall`
+force-upload. It needs the same 30 minutes without data, a widget reading newer
+than the last force-upload, and 30 minutes since that force-upload, so it can
+follow a stall wake after 30 minutes. The restart, stall and cloud-stall wakes
+share a cap of two a day (a charging car's cloud stall has its own cap, see
+below), so a wedged cloud cannot turn into a car woken on a schedule.
 
 A car that is already awake cannot be woken, so movement has a faster path of its
 own. While the push stream is silent the REST widget is the only thing still being
@@ -239,15 +245,19 @@ login during such an episode) the widget is read every 60 seconds instead of eve
 `rest_scan_interval`. Saving new login tokens, or importing credentials, triggers an
 immediate widget read. Neither an active `charging_hint` nor a stale `is_charging`
 vetoes a motion arm, because a rising odometer is physical movement. A frame
-that carries its own drive block and shows P clears the evidence; a partial update
-without a drive block does not. This is the case behind issue #3 on 2026-10-23: 426
+that carries its own drive block and shows P clears the evidence, except when its
+odometer is ahead of the one held: that advance sets the evidence again. A partial
+update without a drive block does not clear it. The time of the last odometer
+advance keeps the moving-car reconnect backoff and the polling status `Active` for
+15 minutes, even after a P frame. This is the case behind issue #3 on 2026-10-23: 426
 minutes without meaningful data while the REST odometer advanced 67 km.
 
 Every force-upload is logged as `Force upload: reason=<reason> sent=<bool>
 today=<count>`, with reason `cold_start`, `stall`, `cloud_stall`, `motion`, `active`
 or `user` (the `Wake vehicle` button, and the follow-up refresh of the sentinel
 switch and the lock). A `cloud_stall` shares the two parked wakes a day; while the
-car is charging or a charging hint is active, it has its own cap of 4 a day. The
+car is charging or a charging hint is active, it has its own cap of 4 a day, and it
+still counts toward the parked wakes. The
 polling status sensor reports `force_uploads_today`, `parked_wakes_today`,
 `motion_arms_today`, `cloud_stall_uploads_today`, `last_force_upload_reason`,
 `last_force_upload_at`, `last_motion_evidence_at` and `last_motion_evidence`. A
@@ -1019,7 +1029,8 @@ car report again:
 - **Press `Wake vehicle`** - that request makes the car upload a full state. `Force
   update` will not help: it asks passively, and a sleeping car answers with a stub.
 - **The silence watchdog** does it once automatically after 30 minutes without data,
-  at most one per 12 hours and, with the restart wake, two parked-car wakes a day. A
+  at most one per 12 hours, and two parked-car wakes a day shared with the restart
+  and cloud-stall wakes. A
   car whose widget odometer rises while it is awake is armed separately within about
   2 minutes (see [Stuck sessions get unstuck](#stuck-sessions-get-unstuck)). If the
   parked-car budget was spent earlier, a stalled session can leave the map stale
