@@ -633,5 +633,154 @@ class TheTripOf20261121(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(delays[1:]), {60}, "the fast window stays open all the way")
 
 
+class ThePushedOdometerGoesThroughTheWatchdog(unittest.IsolatedAsyncioTestCase):
+    """Upstream's frame odometer evidence (#35) meets the fork's arm and reconnect.
+
+    The real coordinator takes the frames; the real tick, arm and periodic query
+    closures decide with the real policy and poll_status, on a fake clock. Each
+    frame carries its own drive block P, which clears ``last_motion_at``; only
+    the odometer advance sets it again.
+    """
+
+    START = 1_800_000_000.0
+
+    def setUp(self):
+        import test_energy_guard as eg
+
+        self.eg = eg
+        clock = self.clock = {"now": self.START}
+
+        class FakeDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.fromtimestamp(clock["now"], tz)
+
+        for patcher in (patch.object(eg.coordinator, "datetime", FakeDatetime),
+                        patch("time.time", lambda: clock["now"])):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        coord = self.coord = eg._coordinator_with(eg._state(60, odo=29158))
+        coord.max_odometer = 29158
+        coord.last_motion_arm_at = 0.0
+        coord.command_policy = SimpleNamespace(can_wake=lambda: True)
+        coord.set_poll_status = lambda **kwargs: None
+        self.arms, self.reconnects, self.uploads = [], [], []
+        self.mqtt = SimpleNamespace(
+            connected=True, last_state_msg_ts=self.START, last_msg_ts=self.START,
+            last_meaningful_state_ts=self.START,
+            reconnect=lambda *args: self.reconnects.append(self.minute()) or True,
+            send_query=lambda *args: None,
+            send_command=lambda *args: self.arms.append(self.minute()) or True,
+        )
+        spec = importlib.util.spec_from_file_location(
+            "watchdog_test_poll_status", _component.module_path("poll_status.py"))
+        self.poll_status = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.poll_status)
+        policy = watchdog_policy()
+
+        async def executor(fn, *args):
+            return fn(*args)
+
+        async def save(data):
+            await asyncio.sleep(0)
+
+        self.ns = functions("_silence_watchdog", "_send_periodic_query", *ARM_FUNCTIONS)
+        self.ns.update(
+            time=SimpleNamespace(time=lambda: clock["now"]), vin="TESTVIN", entry=object(),
+            refresh_state={}, coordinator=coord, mqtt_client=self.mqtt,
+            watchdog_state={"tick_count": 0, "last_reconnect": 0.0, "last_escalation": 0.0,
+                "escalations": 0, "day": local_day(clock["now"]), "counts": {}, "refused_at": {}},
+            dt_util=SimpleNamespace(now=lambda: datetime.fromtimestamp(clock["now"], timezone.utc)),
+            SILENCE_THRESHOLD=300, RECONNECT_BACKOFF=600, PARKED_RECONNECT_BACKOFF=1800,
+            hass=SimpleNamespace(async_add_executor_job=executor),
+            watchdog_store=SimpleNamespace(async_save=save),
+            _refresh_creds_sync=lambda *args: None,
+            poll_status=self.poll_status,
+            scan_interval=60, parked_scan_interval=3600,
+            query_timer_state={"last_sent": self.START},
+            ACTIVE_ENERGY_MAX_AGE_SECONDS=policy.ACTIVE_ENERGY_MAX_AGE_SECONDS,
+            **{name: getattr(policy, name) for name in POLICY_NAMES},
+        )
+
+    def minute(self):
+        return round((self.clock["now"] - self.START) / 60)
+
+    def frame(self, odometer):
+        data = self.eg._state(60, odo=odometer)
+        data.update(has_fresh_energy_data=True, has_drive_data=True)
+        self.assertTrue(self.coord.set_vehicle_data(data))
+        self.mqtt.last_state_msg_ts = self.mqtt.last_meaningful_state_ts = self.clock["now"]
+
+    async def drive(self, minutes, frames):
+        """One watchdog tick a minute; ``frames`` maps a minute to its odometer."""
+        with self.assertLogs("xpeng.test", level="DEBUG") as logs:
+            for minute in range(minutes):
+                self.clock["now"] = self.START + minute * 60
+                if minute in frames:
+                    self.frame(frames[minute])
+                await self.ns["_silence_watchdog"](None)
+        return [r.getMessage() for r in logs.records if r.levelno == logging.WARNING]
+
+    async def test_an_odometer_advance_during_silence_arms_once(self):
+        await self.drive(15, {0: 29159})
+        self.assertEqual(self.arms, [2])
+        self.assertEqual(self.ns["watchdog_state"]["counts"], {"motion": 1})
+
+    async def test_advances_inside_the_motion_backoff_do_not_rearm(self):
+        warnings = await self.drive(7, {0: 29159, 3: 29160})
+        self.assertEqual(self.arms, [2])
+        self.assertTrue(any("reason=motion cause=backoff" in m for m in warnings), warnings)
+
+    async def test_a_drive_of_p_frames_with_a_rising_odometer_arms_every_six_minutes(self):
+        """Frames every 3 min hold the energy patience shut until 2 min after each."""
+        await self.drive(30, {minute: 29159 + minute // 3 for minute in range(0, 30, 3)})
+        self.assertEqual(self.arms, [2, 8, 14, 20, 26])
+
+    def disconnect_after_a_p_frame(self, advance):
+        """Disconnected, 700 s after the last reconnect, a minute after a P frame."""
+        self.frame(29158 + advance)
+        self.clock["now"] += 60
+        self.frame(29158 + advance)
+        self.assertEqual(self.coord.last_motion_at, 0.0, "the P frame cleared it")
+        self.mqtt.connected = False
+        self.clock["now"] += 60
+        self.ns["watchdog_state"]["last_reconnect"] = self.clock["now"] - 700
+
+    async def test_odometer_evidence_alone_reconnects_on_the_active_backoff(self):
+        self.disconnect_after_a_p_frame(1)
+        with self.assertLogs("xpeng.test", level="WARNING"):
+            await self.ns["_silence_watchdog"](None)
+        self.assertEqual(self.reconnects, [2])
+
+    async def test_without_an_advance_the_disconnected_car_keeps_the_parked_backoff(self):
+        self.disconnect_after_a_p_frame(0)
+        with self.assertNoLogs("xpeng.test", level="WARNING"):
+            await self.ns["_silence_watchdog"](None)
+        self.assertEqual(self.reconnects, [])
+
+    async def test_motion_evidence_keeps_the_parked_query_interval(self):
+        """Motion picks the kind of query, not how often the parked timer asks."""
+
+        async def force(reason):
+            self.uploads.append((self.minute(), reason))
+            return True
+
+        self.ns["_force_upload"] = force
+        self.mqtt.send_query = lambda *args: self.uploads.append((self.minute(), "passive"))
+        self.frame(29159)
+        self.assertIs(self.coord.vehicle_parked, True)
+        with self.assertLogs("xpeng.test", level="DEBUG"):
+            for minute in range(1, 15):
+                self.clock["now"] = self.START + minute * 60
+                self.assertTrue(self.coord.motion_evidence_recent())
+                await self.ns["_send_periodic_query"](None)
+            self.assertEqual(self.uploads, [])
+            self.clock["now"] = self.START + 59 * 60
+            self.frame(29160)
+            self.clock["now"] = self.START + 60 * 60
+            await self.ns["_send_periodic_query"](None)
+        self.assertEqual(self.uploads, [(60, "active")])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
