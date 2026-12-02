@@ -17,6 +17,7 @@ import importlib.util
 from datetime import datetime, timezone
 import pathlib
 import sys
+import types
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -305,6 +306,23 @@ class TestTheChargingHint(unittest.TestCase):
             ),
             60,
         )
+
+    def test_the_next_poll_sensor_reports_the_hinted_interval(self):
+        import test_startup_watchdog
+
+        sensors = test_startup_watchdog.polling_sensors()
+        last_query = datetime.now(timezone.utc).timestamp()
+        for hint, interval in ((True, 60), (False, 3600)):
+            with self.subTest(hint=hint):
+                coordinator = types.SimpleNamespace(
+                    vehicle_parked=True, is_charging=False, external_charging_hint=hint,
+                    poll_status={"scan_interval_seconds": 60,
+                                 "parked_scan_interval_seconds": 3600,
+                                 "last_query_at": last_query},
+                )
+                sensor = sensors.XPengNextPollSensor(coordinator)
+                self.assertEqual(sensor.extra_state_attributes["query_interval_seconds"], interval)
+                self.assertEqual(sensor.native_value.timestamp(), last_query + interval)
 
 
 if __name__ == "__main__":

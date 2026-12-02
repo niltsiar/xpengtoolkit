@@ -644,6 +644,7 @@ class XPengNextPollSensor(XPengPolledSensor):
             self.coordinator.is_charging,
             float(status.get("scan_interval_seconds") or 0.0),
             float(status.get("parked_scan_interval_seconds") or 0.0),
+            self.coordinator.external_charging_hint,
         )
         if interval <= 0:
             return None
@@ -678,6 +679,7 @@ class XPengNextPollSensor(XPengPolledSensor):
                 self.coordinator.is_charging,
                 float(status.get("scan_interval_seconds") or 0.0),
                 float(status.get("parked_scan_interval_seconds") or 0.0),
+                self.coordinator.external_charging_hint,
             )
         )
         attrs["last_query"] = status.get("last_query_kind")
