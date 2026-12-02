@@ -50,16 +50,16 @@ def is_active(
 ) -> bool:
     """Whether the car is awake and being driven or charged.
 
-    The same expression as `_send_periodic_query`: `vehicle_parked` is a
-    tri-state, and `None` (no data yet) must count as *not* active, because
-    nothing has told us the car is moving.
+    Without ``motion_evidence``, the expression `_send_periodic_query` uses to
+    decide a force-upload: `vehicle_parked` is a tri-state, and `None` (no data
+    yet) must count as *not* active, because nothing has told us the car is
+    moving.
 
-    ``motion_evidence`` is the third signal, and it exists because the parked
-    verdict is read from ``instant.drive``: when that block stops being updated
-    - the car being driven while the payloads carry only charge and odometer
-    (issue #35, 2026-11-25) - the verdict stays "parked" for the whole drive,
-    the timer keeps asking passively once an hour, and the stale sections never
-    get repaired. An odometer that advanced is movement the verdict missed.
+    ``motion_evidence`` is a third signal for the polling status only. The
+    parked verdict is read from ``instant.drive``, and when that block stops
+    being updated (issue #35, 2026-11-25) the verdict stays "parked" for the
+    whole drive. An odometer that advanced is movement the verdict missed. The
+    timer does not read it: the watchdog's motion arm acts on that evidence.
     """
     return bool(is_charging) or parked is False or bool(motion_evidence)
 

@@ -54,8 +54,8 @@ class TestTheParkedReconnectIsRare(unittest.TestCase):
         self.assertEqual(body.count("reconnect_backoff"), 3, body)
 
 
-class TestTheHintNeverWakes(unittest.TestCase):
-    """The cadence may rise on someone else's word; the wake may not."""
+class TestTheHintNeverForcesThePeriodicQuery(unittest.TestCase):
+    """The query cadence may rise on someone else's word; its force-upload may not."""
 
     def test_the_force_upload_still_depends_on_the_car_alone(self):
         tree = ast.parse(INIT)
@@ -65,13 +65,14 @@ class TestTheHintNeverWakes(unittest.TestCase):
             if isinstance(node, ast.AsyncFunctionDef) and node.name == "_send_periodic_query"
         )
         body = ast.unparse(query)
-        # `active` gates the wake, the hint only gates how soon we ask.
-        # The expression moved into poll_status.is_active when issue #35 added
-        # motion evidence as a third reason to be active; the property being
-        # pinned is unchanged: only the car's own state (or an odometer that
-        # moved) may authorise a force-upload, never the charging hint.
-        self.assertIn("active = poll_status.is_active(", body)
-        self.assertIn("coordinator.motion_evidence_recent()", body)
+        # `active` gates the force-upload, the hint only gates how soon we ask.
+        # Only the car's own charging or moving state may authorise it, never the
+        # charging hint and never motion evidence alone.
+        self.assertIn(
+            "active = poll_status.is_active(coordinator.vehicle_parked, coordinator.is_charging)",
+            body,
+        )
+        self.assertNotIn("motion_evidence_recent", body)
         self.assertIn("force = active and energy_age < ACTIVE_ENERGY_MAX_AGE_SECONDS", body)
         self.assertIn("if force:", body)
         self.assertNotIn("if active or hint:", body)

@@ -1464,10 +1464,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     async def _send_periodic_query(_now: Any) -> None:
         now = time.time()
+        # Only a charging or moving car is forced. Motion evidence alone is not
+        # enough: it outlives the drive by 15 min, and the watchdog's motion arm
+        # owns a drive the frames do not describe.
         active = poll_status.is_active(
-            coordinator.vehicle_parked,
-            coordinator.is_charging,
-            coordinator.motion_evidence_recent(),
+            coordinator.vehicle_parked, coordinator.is_charging
         )
         # A lost final P or unplug frame must not leave a minute-by-minute
         # force-upload loop running on a parked car: without recent energy
@@ -1475,12 +1476,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         energy_age = coordinator.energy_data_age_seconds()
         force = active and energy_age < ACTIVE_ENERGY_MAX_AGE_SECONDS
         # An external charging hint raises the cadence but NOT the kind of query:
-        # `active` alone decides whether we may force-upload, because that is the
-        # only thing here that can wake a car, and the hint is someone else's word
-        # for what the car is doing. Asking a genuinely charging car passively is
-        # enough - it is awake, so it answers with a full state (observed
-        # 2026-10-17: the reloads' passive queries returned full states the moment
-        # the session started, after hours of stubs).
+        # `active` alone decides whether we may force-upload, and the hint is
+        # someone else's word for what the car is doing. Asking a genuinely
+        # charging car passively is enough - it is awake, so it answers with a
+        # full state (observed 2026-10-17: the reloads' passive queries returned
+        # full states the moment the session started, after hours of stubs).
         hint = coordinator.external_charging_hint
         min_gap = poll_status.query_interval_seconds(
             coordinator.vehicle_parked,

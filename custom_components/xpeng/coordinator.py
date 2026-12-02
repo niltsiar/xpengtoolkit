@@ -1677,9 +1677,11 @@ class XPengDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         to admit it - this car can take minutes to say so, and says nothing at all
         while it sleeps.
 
-        It raises how often we *ask* and nothing else: the periodic query stays
-        passive while only the hint is set (see ``_send_periodic_query``), so a
-        wrong hint costs a few cloud round trips and never wakes a sleeping car.
+        It raises how often the periodic query asks, but the query stays passive
+        while only the hint is set (see ``_send_periodic_query``). It also lets
+        the parked replay guard accept a SOC rise, and it moves the cloud stall
+        to its charging cap (``watchdog_policy.daily_cap_allows``). That cap can
+        wake a car whose parked wakes are spent, up to 4 times a day.
         """
         return time.time() < self._charging_hint_until
 

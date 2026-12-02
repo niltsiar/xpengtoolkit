@@ -759,7 +759,7 @@ class ThePushedOdometerGoesThroughTheWatchdog(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.reconnects, [])
 
     async def test_motion_evidence_keeps_the_parked_query_interval(self):
-        """Motion picks the kind of query, not how often the parked timer asks."""
+        """Motion changes neither how often the parked timer asks nor what it sends."""
 
         async def force(reason):
             self.uploads.append((self.minute(), reason))
@@ -779,7 +779,42 @@ class ThePushedOdometerGoesThroughTheWatchdog(unittest.IsolatedAsyncioTestCase):
             self.frame(29160)
             self.clock["now"] = self.START + 60 * 60
             await self.ns["_send_periodic_query"](None)
-        self.assertEqual(self.uploads, [(60, "active")])
+        self.assertEqual(self.uploads, [(60, "passive")])
+
+    async def queries_after_a_drive_ends_at_a_charger(self, charging):
+        """A P frame with an odometer advance, a charging hint, then 20 timer ticks."""
+
+        async def force(reason):
+            self.uploads.append((self.minute(), reason))
+            return True
+
+        self.ns["_force_upload"] = force
+        self.mqtt.send_query = lambda *args: self.uploads.append((self.minute(), "passive"))
+        data = self.eg._state(60, odo=29159, charging=charging)
+        data.update(has_fresh_energy_data=True, has_drive_data=True)
+        self.assertTrue(self.coord.set_vehicle_data(data))
+        self.coord.set_charging_hint(3600)
+        self.assertIs(self.coord.vehicle_parked, True)
+        self.assertIs(self.coord.is_charging, charging)
+        with self.assertLogs("xpeng.test", level="DEBUG"):
+            for minute in range(1, 21):
+                self.clock["now"] = self.START + minute * 60
+                if minute < 15:
+                    self.assertTrue(self.coord.motion_evidence_recent())
+                await self.ns["_send_periodic_query"](None)
+        return self.uploads
+
+    async def test_odometer_evidence_and_a_hint_do_not_force_a_parked_car(self):
+        uploads = await self.queries_after_a_drive_ends_at_a_charger(charging=False)
+        self.assertEqual(uploads, [(minute, "passive") for minute in range(1, 21)])
+
+    async def test_a_charging_car_is_forced_while_its_energy_is_fresh(self):
+        uploads = await self.queries_after_a_drive_ends_at_a_charger(charging=True)
+        self.assertEqual(
+            uploads,
+            [(minute, "active") for minute in range(1, 15)]
+            + [(minute, "passive") for minute in range(15, 21)],
+        )
 
 
 if __name__ == "__main__":
