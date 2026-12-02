@@ -546,9 +546,10 @@ class XPengPollingStatusSensor(XPengPolledSensor):
         status = self._poll()
         if not status:
             return {}
-        motion = _motion_evidence(self.coordinator)
         active = poll_status.is_active(
-            self.coordinator.vehicle_parked, self.coordinator.is_charging, motion
+            self.coordinator.vehicle_parked,
+            self.coordinator.is_charging,
+            _motion_evidence(self.coordinator),
         )
         interval = poll_status.query_interval_seconds(
             self.coordinator.vehicle_parked,
@@ -556,9 +557,8 @@ class XPengPollingStatusSensor(XPengPolledSensor):
             float(status.get("scan_interval_seconds") or 0.0),
             float(status.get("parked_scan_interval_seconds") or 0.0),
             # Reported, not acted on: the sensor has to describe the cadence the
-            # timer is actually using, hint included.
+            # timer is actually using, hint included and motion excluded.
             self.coordinator.external_charging_hint,
-            motion,
         )
         attrs: dict[str, Any] = {
             "cadence": "active" if active else "parked",

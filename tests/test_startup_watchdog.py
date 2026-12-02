@@ -142,6 +142,55 @@ def watchdog_policy():
     return policy
 
 
+def polling_sensors():
+    """sensor.py with the real poll_status and import-only HA stubs, loaded in isolation."""
+    def module(name, **attrs):
+        mod = ModuleType(name)
+        mod.__dict__.update(attrs)
+        sys.modules[name] = mod
+        return mod
+
+    def load(name, filename):
+        spec = importlib.util.spec_from_file_location(name, _component.module_path(filename))
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+    class Auto:
+        def __getattr__(self, name):
+            return name
+
+    class Entity:
+        def __init__(self, coordinator):
+            self.coordinator = coordinator
+            self._vin = "TESTVIN"
+
+    pkg = "custom_components.xpeng"
+    with patch.dict(sys.modules):
+        module("homeassistant")
+        module("homeassistant.components")
+        module("homeassistant.components.sensor", SensorDeviceClass=Auto(),
+               SensorEntity=object, SensorStateClass=Auto())
+        module("homeassistant.config_entries", ConfigEntry=object)
+        module("homeassistant.const", EntityCategory=Auto(), UnitOfTemperature=Auto(),
+               UnitOfTime=Auto())
+        module("homeassistant.core", HomeAssistant=object, callback=lambda fn: fn)
+        module("homeassistant.helpers")
+        module("homeassistant.helpers.entity_registry")
+        module("homeassistant.helpers.entity_platform", AddEntitiesCallback=object)
+        module("homeassistant.helpers.event", async_track_time_change=object,
+               async_track_time_interval=object)
+        module("custom_components")
+        module(pkg, __path__=[str(_component.component_dir())])
+        module(f"{pkg}.const", DOMAIN="xpeng", SENSOR_DESCRIPTIONS=(),
+               G6_REVERSE_SHIFT_CODE=3, XPengSensorEntityDescription=object)
+        module(f"{pkg}.coordinator", XPengDataCoordinator=object)
+        module(f"{pkg}.entity", XPengEntity=Entity)
+        load(f"{pkg}.poll_status", "poll_status.py")
+        return load(f"{pkg}.sensor", "sensor.py")
+
+
 def local_day(timestamp):
     return datetime.fromtimestamp(timestamp, timezone.utc).date().isoformat()
 

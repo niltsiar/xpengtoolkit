@@ -81,7 +81,7 @@ class TestTheHintNeverForcesThePeriodicQuery(unittest.TestCase):
     def test_the_interval_helper_takes_the_hint(self):
         source = (_component.component_dir() / "poll_status.py").read_text(encoding="utf-8")
         self.assertIn("charging_hint: bool = False", source)
-        self.assertIn("if is_active(parked, is_charging, motion_evidence) or charging_hint:", source)
+        self.assertIn("if is_active(parked, is_charging) or charging_hint:", source)
 
 
 class TestTheRefusalSaysWhy(unittest.TestCase):

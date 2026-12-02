@@ -130,16 +130,26 @@ class TheCadenceTakesTheThirdSignal(unittest.TestCase):
         # No data is still not "moving", whatever else is true.
         self.assertFalse(poll_status.is_active(None, False, False))
 
-    def test_the_interval_follows(self):
-        active = poll_status.query_interval_seconds(
-            True, False, scan_interval=60, parked_scan_interval=3600,
-            motion_evidence=True,
-        )
-        parked = poll_status.query_interval_seconds(
-            True, False, scan_interval=60, parked_scan_interval=3600,
-        )
-        self.assertEqual(active, 60)
-        self.assertEqual(parked, 3600)
+    def test_the_reported_interval_is_the_timers(self):
+        """Motion makes the status Active; the timer keeps the parked interval."""
+        import test_startup_watchdog
+
+        sensors = test_startup_watchdog.polling_sensors()
+        parked = {"shift_state": 4, "speed": 0}
+        coord = _eg._coordinator_with(_state(odometer=496, drive=parked))
+        coord.door_data_timestamp = None
+        self.assertTrue(coord.set_vehicle_data(_state(odometer=501, drive=parked)))
+        self.assertTrue(coord.motion_evidence_recent())
+        coord.poll_status = {
+            "mqtt_connected": True, "meaningful_silence_seconds": 10,
+            "scan_interval_seconds": 60, "parked_scan_interval_seconds": 3600,
+            "last_query_at": 1000.0,
+        }
+        status = sensors.XPengPollingStatusSensor(coord)
+        self.assertEqual(status.native_value, poll_status.ACTIVE)
+        self.assertEqual(status.extra_state_attributes["mqtt_query_interval_seconds"], 3600)
+        next_poll = sensors.XPengNextPollSensor(coord)
+        self.assertEqual(next_poll.extra_state_attributes["query_interval_seconds"], 3600)
 
 
 class TheWidgetBehindTheHeldStateIsEvidence(unittest.TestCase):

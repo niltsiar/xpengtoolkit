@@ -14,10 +14,11 @@ no Home Assistant import, so they can be tested. The rest is in
 Two things are deliberately separate here:
 
   * **the cadence** — which of the two intervals the periodic timer is using,
-    decided exactly as `_send_periodic_query` decides it (`is_charging`, or
-    `vehicle_parked is False`). If this ever disagrees with the timer, the sensor
-    is lying about the thing it exists to report, so it takes the same inputs and
-    is pinned by test against the same rule.
+    decided exactly as `_send_periodic_query` decides it (`is_charging`,
+    `vehicle_parked is False`, or the charging hint; never motion evidence). If
+    this ever disagrees with the timer, the sensor is lying about the thing it
+    exists to report, so it takes the same inputs and is pinned by test against
+    the same rule.
   * **the health** — whether the connection is up, and whether anything has
     actually arrived.
 """
@@ -70,7 +71,6 @@ def query_interval_seconds(
     scan_interval: float,
     parked_scan_interval: float,
     charging_hint: bool = False,
-    motion_evidence: bool = False,
 ) -> float:
     """How often the periodic MQTT query is allowed to fire right now.
 
@@ -78,9 +78,10 @@ def query_interval_seconds(
     how an external charger says a session may be starting, so we ask more often
     instead of waiting for the car to admit it. Whether those asks may *wake* the
     car is the caller's decision and is not this function's business - see
-    ``_send_periodic_query``, which keeps them passive.
+    ``_send_periodic_query``, which keeps them passive. Motion evidence does
+    not shorten it: the watchdog's motion arm acts on that evidence.
     """
-    if is_active(parked, is_charging, motion_evidence) or charging_hint:
+    if is_active(parked, is_charging) or charging_hint:
         return scan_interval
     return parked_scan_interval
 
