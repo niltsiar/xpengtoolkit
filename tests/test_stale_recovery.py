@@ -102,6 +102,16 @@ class TheOdometerCountsAsMovement(unittest.TestCase):
         # "parked" must not be rewritten by a cadence fix.
         self.assertIs(coord.vehicle_parked, True)
 
+    def test_a_pushed_odometer_advance_is_named_on_the_polling_status(self):
+        coord = self._coord(_state(odometer=496))
+        self.assertTrue(coord.set_vehicle_data(_state(odometer=501.5)))
+        self.assertTrue(coord.last_odometer_advance_at)
+        self.assertEqual(coord.last_motion_evidence_at, coord.last_odometer_advance_at)
+        self.assertEqual(
+            coord.last_motion_evidence,
+            "odometer 501.5 km is 5.5 km ahead of the held 496 km in a pushed frame",
+        )
+
     def test_the_evidence_expires(self):
         coord = self._coord(_state(odometer=496))
         coord.set_vehicle_data(_state(odometer=501))

@@ -229,9 +229,10 @@ class XPengDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         #: evidence. A P frame right after an arm clears ``last_motion_at``, so
         #: this is what keeps the fast widget poll open through a short stop.
         self.last_motion_arm_at: float = 0.0
-        #: When the REST widget last showed motion, and what it said; for the
-        #: polling-status sensor, because ``last_motion_at`` is also moved by
-        #: frames and cleared by a P frame.
+        #: When the REST widget or a pushed odometer advance last showed
+        #: motion, and what it said; for the polling-status sensor, because
+        #: ``last_motion_at`` is also moved by drive blocks and cleared by a P
+        #: frame.
         self.last_motion_evidence_at: float = 0.0
         self.last_motion_evidence: str | None = None
         #: Set by the integration to its counted force-upload sender, which the
@@ -556,6 +557,12 @@ class XPengDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # note_drive_evidence so a "P" in that stale block cannot clear it.
             self.last_odometer_advance_at = time.time()
             self.last_motion_at = self.last_odometer_advance_at
+            self.last_motion_evidence_at = self.last_odometer_advance_at
+            before, after = odometer_from_state(previous), odometer_from_state(data)
+            self.last_motion_evidence = (
+                f"odometer {after:g} km is {after - before:g} km ahead of "
+                f"the held {before:g} km in a pushed frame"
+            )
         if has_fresh_energy_data and energy_moved(data, previous):
             # A repeated full snapshot is the fan-out replaying itself, not the
             # car reporting: do not let it hold the fallback gate shut (#34).
