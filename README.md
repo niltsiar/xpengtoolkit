@@ -244,10 +244,12 @@ without a drive block does not. This is the case behind issue #3 on 2026-10-23: 
 minutes without meaningful data while the REST odometer advanced 67 km.
 
 Every force-upload is logged as `Force upload: reason=<reason> sent=<bool>
-today=<count>`, with reason `cold_start`, `stall`, `motion`, `active` or `user` (the
-`Wake vehicle` button, and the follow-up refresh of the sentinel switch and the
-lock). The polling status sensor reports `force_uploads_today`,
-`parked_wakes_today`, `motion_arms_today`, `last_force_upload_reason`,
+today=<count>`, with reason `cold_start`, `stall`, `cloud_stall`, `motion`, `active`
+or `user` (the `Wake vehicle` button, and the follow-up refresh of the sentinel
+switch and the lock). A `cloud_stall` shares the two parked wakes a day; while the
+car is charging or a charging hint is active, it has its own cap of 4 a day. The
+polling status sensor reports `force_uploads_today`, `parked_wakes_today`,
+`motion_arms_today`, `cloud_stall_uploads_today`, `last_force_upload_reason`,
 `last_force_upload_at`, `last_motion_evidence_at` and `last_motion_evidence`. A
 refused force-upload is logged at WARNING with its cause (`cap`, `can_wake` or
 `backoff`), once per 10 minutes of continuous refusal.

@@ -1339,6 +1339,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             force_uploads_today=sum(counts.values()),
             parked_wakes_today=sum(counts.get(r, 0) for r in PARKED_WAKE_REASONS),
             motion_arms_today=counts.get("motion", 0),
+            cloud_stall_uploads_today=counts.get("cloud_stall", 0),
         )
 
     async def _save_watchdog_state() -> None:
@@ -1381,8 +1382,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         Every force-upload goes through here, so the counts and the daily caps
         see all of them. The caller decides whether it is allowed; ``reason`` is
-        one of ``cold_start``, ``stall``, ``motion``, ``active`` or ``user``. A
-        publish that did not go out is logged but not counted.
+        one of ``cold_start``, ``stall``, ``cloud_stall``, ``motion``, ``active``
+        or ``user``. A publish that did not go out is logged but not counted.
         """
         sent = bool(
             await hass.async_add_executor_job(
@@ -1973,16 +1974,35 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 "parked-car wakes today",
             )
             pending_escalation = False
-        if motion_escalation and not pending_escalation and not mqtt_client.connected:
-            # A publish that cannot go out must not spend the arm. The tick
-            # retries once the client is connected again.
-            return False
         # Issue #34: the fallback's widget came back *behind* what we hold,
         # so the cloud snapshot is the stale one and no merge can repair it.
         # One bounded wake is the only thing that refills the state.
         cloud_stall_escalation = should_escalate_cloud_stall(
             stale, last_escalation, now_ts, coordinator.last_widget_behind_at
         )
+        charging = coordinator.is_charging or coordinator.external_charging_hint
+        if (
+            cloud_stall_escalation
+            and not motion_escalation
+            and not pending_escalation
+            and not daily_cap_allows("cloud_stall", counts, charging)
+        ):
+            _log_refusal(
+                "cloud_stall", "cap",
+                f"{counts.get('cloud_stall', 0)} cloud-stall wakes today while charging"
+                if charging
+                else f"{sum(counts.get(r, 0) for r in PARKED_WAKE_REASONS)} "
+                "parked-car wakes today",
+            )
+            cloud_stall_escalation = False
+        if (
+            (motion_escalation or cloud_stall_escalation)
+            and not pending_escalation
+            and not mqtt_client.connected
+        ):
+            # A publish that cannot go out must not spend the arm. The tick
+            # retries once the client is connected again.
+            return False
         escalation_allowed = (
             pending_escalation or motion_escalation or cloud_stall_escalation
         )
@@ -2016,7 +2036,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # (a refused client is exactly when a wake attempt is most likely to be
         # spent and least likely to have done anything).
         await _save_watchdog_state()
-        reason = "motion" if motion_escalation else "stall"
+        reason = (
+            "motion" if motion_escalation
+            else "stall" if pending_escalation
+            else "cloud_stall"
+        )
         try:
             if coordinator.command_policy.can_wake():
                 if motion_escalation:
@@ -2030,7 +2054,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         (now_ts - motion_evidence_at) / 60,
                         ESCALATE_BACKOFF_SECONDS / 3600,
                     )
-                elif cloud_stall_escalation:
+                elif reason == "cloud_stall":
                     # Issue #34: the fallback was polled and its widget came
                     # back behind what we hold. The cloud snapshot is the stale
                     # one, so no merge can repair anything; one wake is the only

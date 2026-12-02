@@ -387,6 +387,54 @@ class TheForceUploadsAreCountedAndCapped(WatchdogHarness):
         self.assertEqual(len(warnings), 1)
         self.assertIn("cause=backoff", warnings[0])
 
+    async def cloud_stall_minutes(self, hours, **kwargs):
+        """Arm once a minute while the widget poll finds the widget behind every 5 min.
+
+        Returns the harness and the minutes at which a force-upload went out.
+        """
+        ns, calls, clock = self.build(stale=31 * 60, **kwargs)
+        sent = []
+        with self.assertLogs("xpeng.test", level="DEBUG") as logs:
+            for minute in range(hours * 60):
+                if minute % 5 == 0:
+                    ns["coordinator"].last_widget_behind_at = clock["now"]
+                before = len(calls)
+                await ns["_motion_arm"]("watchdog")
+                if any(c[0] == "command" for c in calls[before:]):
+                    sent.append(minute)
+                clock["now"] += 60
+        self.logs = [r.getMessage() for r in logs.records if r.levelno == logging.WARNING]
+        return ns, sent
+
+    async def test_a_parked_car_with_a_behind_widget_gets_only_the_parked_wakes(self):
+        ns, sent = await self.cloud_stall_minutes(6)
+        self.assertEqual(len(sent), watchdog_policy().PARKED_WAKES_PER_DAY)
+        self.assertEqual(ns["watchdog_state"]["counts"], {"stall": 1, "cloud_stall": 1})
+        self.assertEqual(self.poll["parked_wakes_today"], 2)
+        self.assertEqual(self.poll["cloud_stall_uploads_today"], 1)
+        self.assertTrue(any("reason=cloud_stall cause=cap" in m for m in self.logs), self.logs)
+
+    async def test_a_charging_car_recovers_from_a_cloud_stall_after_the_parked_wakes(self):
+        for awake in ({"charging": True}, {"hint": True}):
+            with self.subTest(**awake):
+                ns, sent = await self.cloud_stall_minutes(
+                    6, counts={"cold_start": 1, "stall": 1}, **awake
+                )
+                self.assertEqual(sent, [0, 30, 60, 90])
+                self.assertEqual(
+                    ns["watchdog_state"]["counts"],
+                    {"cold_start": 1, "stall": 1, "cloud_stall": 4},
+                )
+                self.assertEqual(self.poll["cloud_stall_uploads_today"], 4)
+
+    async def test_a_cloud_stall_is_not_spent_while_disconnected(self):
+        ns, calls, _ = self.build(stale=31 * 60, connected=False)
+        ns["watchdog_state"]["last_escalation"] = self.NOW - 3600
+        ns["coordinator"].last_widget_behind_at = self.NOW - 60
+        self.assertFalse(await ns["_motion_arm"]("watchdog"))
+        self.assertEqual(ns["watchdog_state"]["last_escalation"], self.NOW - 3600)
+        self.assertEqual(calls, [])
+
     def test_the_cold_start_is_counted_and_capped_after_the_store_loads(self):
         setup = SOURCE[SOURCE.index("async def async_setup_entry"):]
         self.assertLess(setup.index("await watchdog_store.async_load()"), setup.index("# 5. Initial query."))
@@ -412,7 +460,7 @@ class TheForceUploadsAreCountedAndCapped(WatchdogHarness):
         start = sensor.index("class XPengPollingStatusSensor")
         block = sensor[start:sensor.index("class XPengNextPollSensor", start)]
         for key in ("force_uploads_today", "parked_wakes_today", "motion_arms_today",
-                    "last_force_upload_reason", "last_force_upload_at",
+                    "cloud_stall_uploads_today", "last_force_upload_reason", "last_force_upload_at",
                     "last_motion_evidence_at", "last_motion_evidence"):
             self.assertIn(f'attrs["{key}"]', block)
 
