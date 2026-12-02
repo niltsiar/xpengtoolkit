@@ -72,7 +72,8 @@ class TestTheHintNeverWakes(unittest.TestCase):
         # moved) may authorise a force-upload, never the charging hint.
         self.assertIn("active = poll_status.is_active(", body)
         self.assertIn("coordinator.motion_evidence_recent()", body)
-        self.assertIn("if active:", body)
+        self.assertIn("force = active and energy_age < ACTIVE_ENERGY_MAX_AGE_SECONDS", body)
+        self.assertIn("if force:", body)
         self.assertNotIn("if active or hint:", body)
         self.assertNotIn("hint or active", body)
 
