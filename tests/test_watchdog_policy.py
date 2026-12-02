@@ -544,10 +544,11 @@ class TestTheCallSiteAsksEveryQuestion(unittest.TestCase):
     def test_the_watchdog_asks_every_question_it_has(self):
         """Pinned at the call site: the sleeping-car rule is never replaced.
 
-        Three reasons can authorise a wake outside the 12 h budget, and each has
-        to be asked separately: motion the pushes never delivered (#3), and a
-        widget that came back behind what we hold (#34). An `or` that dropped one
-        of them would still read fine, which is why the assignment is pinned.
+        Three reasons can authorise a wake, and each has to be asked separately:
+        a stall within the 12 h budget, motion the pushes never delivered (#3),
+        and a widget that came back behind what we hold (#34). An `or` that
+        dropped one of them would still read fine, which is why the assignment
+        is pinned.
         """
         source = (_component.component_dir() / "__init__.py").read_text(encoding="utf-8")
         self.assertIn("should_escalate(", source)

@@ -221,8 +221,6 @@ class WatchdogHarness(unittest.IsolatedAsyncioTestCase):
             last_motion_at=evidence_at, last_motion_arm_at=0.0,
             external_charging_hint=hint,
             energy_data_age_seconds=lambda: stale if energy_age is None else energy_age,
-            motion_evidence_fresh=lambda max_age: bool(coordinator.last_motion_at)
-            and clock["now"] - coordinator.last_motion_at <= max_age,
             motion_evidence_recent=lambda seconds=900: motion_evidence or (
                 bool(newest := max(coordinator.last_motion_at,
                                    coordinator.last_odometer_advance_at))
@@ -484,6 +482,12 @@ class TheForceUploadsAreCountedAndCapped(WatchdogHarness):
         self.assertEqual(ns["watchdog_state"]["last_escalation"], self.NOW - 3600)
         self.assertEqual(calls, [])
 
+        ns["mqtt_client"].connected = True
+        with self.assertLogs("xpeng.test", level="INFO"):
+            self.assertTrue(await ns["_motion_arm"]("watchdog"))
+        self.assertEqual(ns["watchdog_state"]["last_escalation"], self.NOW)
+        self.assertEqual(ns["watchdog_state"]["counts"], {"cloud_stall": 1})
+
     def test_the_cold_start_is_counted_and_capped_after_the_store_loads(self):
         setup = SOURCE[SOURCE.index("async def async_setup_entry"):]
         self.assertLess(setup.index("await watchdog_store.async_load()"), setup.index("# 5. Initial query."))
@@ -504,14 +508,29 @@ class TheForceUploadsAreCountedAndCapped(WatchdogHarness):
     def test_no_other_site_sends_the_force_upload(self):
         self.assertEqual(SOURCE.count('{"cmd_type": 2}, 2'), 1)
 
-    def test_the_polling_status_exposes_the_counts_and_the_evidence(self):
-        sensor = (_component.component_dir() / "sensor.py").read_text(encoding="utf-8")
-        start = sensor.index("class XPengPollingStatusSensor")
-        block = sensor[start:sensor.index("class XPengNextPollSensor", start)]
-        for key in ("force_uploads_today", "parked_wakes_today", "motion_arms_today",
-                    "cloud_stall_uploads_today", "last_force_upload_reason", "last_force_upload_at",
-                    "last_motion_evidence_at", "last_motion_evidence"):
-            self.assertIn(f'attrs["{key}"]', block)
+    async def test_the_polling_status_reports_the_counts_and_the_evidence(self):
+        ns, _, clock = self.build()
+        with self.assertLogs("xpeng.test", level="INFO"):
+            for reason in ("motion", "motion", "motion", "stall", "cloud_stall",
+                           "active", "active", "user"):
+                self.assertTrue(await ns["_force_upload"](reason))
+        coordinator = ns["coordinator"]
+        coordinator.poll_status = dict(self.poll, mqtt_connected=True)
+        coordinator.last_motion_evidence_at = self.NOW - 30
+        coordinator.last_motion_evidence = "odometer 501 km is 5 km ahead"
+        sensors = polling_sensors()
+        attrs = sensors.XPengPollingStatusSensor(coordinator).extra_state_attributes
+        self.assertEqual(
+            {key: attrs[key] for key in (
+                "force_uploads_today", "parked_wakes_today", "motion_arms_today",
+                "cloud_stall_uploads_today", "last_force_upload_reason",
+                "last_force_upload_at", "last_motion_evidence_at", "last_motion_evidence")},
+            {"force_uploads_today": 8, "parked_wakes_today": 2, "motion_arms_today": 3,
+             "cloud_stall_uploads_today": 1, "last_force_upload_reason": "user",
+             "last_force_upload_at": sensors._iso(clock["now"]),
+             "last_motion_evidence_at": sensors._iso(self.NOW - 30),
+             "last_motion_evidence": "odometer 501 km is 5 km ahead"},
+        )
 
     async def test_active_force_uploads_stop_after_fifteen_minutes_without_data(self):
         for energy_age, kind in ((899, "command"), (901, "query")):

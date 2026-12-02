@@ -103,12 +103,19 @@ class TheOdometerCountsAsMovement(unittest.TestCase):
         self.assertIs(coord.vehicle_parked, True)
 
     def test_a_pushed_odometer_advance_is_named_on_the_polling_status(self):
+        import test_startup_watchdog
+
+        sensors = test_startup_watchdog.polling_sensors()
         coord = self._coord(_state(odometer=496))
         self.assertTrue(coord.set_vehicle_data(_state(odometer=501.5)))
         self.assertTrue(coord.last_odometer_advance_at)
-        self.assertEqual(coord.last_motion_evidence_at, coord.last_odometer_advance_at)
+        coord.poll_status = {"mqtt_connected": True}
+        attrs = sensors.XPengPollingStatusSensor(coord).extra_state_attributes
         self.assertEqual(
-            coord.last_motion_evidence,
+            attrs["last_motion_evidence_at"], sensors._iso(coord.last_odometer_advance_at)
+        )
+        self.assertEqual(
+            attrs["last_motion_evidence"],
             "odometer 501.5 km is 5.5 km ahead of the held 496 km in a pushed frame",
         )
 
