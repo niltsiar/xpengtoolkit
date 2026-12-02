@@ -870,8 +870,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # first watchdog tick must be allowed to wake the car. Its own timestamp is
     # the honest age, so it seeds the "data arrived" clock; a fresh cache (an
     # options reload minutes after real data) is left alone, and the 12 h
-    # escalation backoff still bounds what this can spend.
-    if coordinator.state_is_restored and coordinator.last_data_timestamp is not None:
+    # escalation backoff still bounds what this can spend. Only once HA runs: at
+    # HA start the cold-start force upload asks already, and a seed would spend
+    # the second parked wake about a minute later.
+    if coordinator.state_is_restored and hass.is_running and (
+        coordinator.last_data_timestamp is not None
+    ):
         restored_age = (
             datetime.now(timezone.utc) - coordinator.last_data_timestamp
         ).total_seconds()

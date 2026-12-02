@@ -22,6 +22,7 @@ All three came out of the 2026-11-25..29 reports:
 
 from __future__ import annotations
 
+import ast
 import importlib
 import importlib.util
 import pathlib
@@ -201,6 +202,27 @@ class TheDataClockCanStartFromTheCache(unittest.TestCase):
         block = source[start : source.index("seed_meaningful_state_clock(", start)]
         self.assertIn("restored_age", block)
         self.assertIn("ESCALATE_BACKOFF_SECONDS", block)
+
+    def test_a_restored_cache_does_not_seed_the_wake_clock_at_ha_start(self):
+        """At HA start the cold-start force upload already asks for a fresh state.
+
+        A seed there makes the stall wake fire about a minute later, so both
+        parked wakes of the day go at once. A reload sends no wake and seeds.
+        """
+        tree = ast.parse(
+            (_component.component_dir() / "__init__.py").read_text(encoding="utf-8")
+        )
+        seeds = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.If)
+            and "state_is_restored" in ast.unparse(node.test)
+            and "seed_meaningful_state_clock(" in ast.unparse(node)
+        ]
+        self.assertEqual(len(seeds), 1)
+        test = seeds[0].test
+        self.assertIsInstance(test, ast.BoolOp)
+        self.assertIsInstance(test.op, ast.And)
+        self.assertIn("hass.is_running", [ast.unparse(value) for value in test.values])
 
 
 class TheStatusSaysWhenItIsACache(unittest.TestCase):
