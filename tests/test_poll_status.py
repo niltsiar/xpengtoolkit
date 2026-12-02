@@ -276,8 +276,9 @@ class TestTheChargingHint(unittest.TestCase):
 
     Measured 2026-10-17: charging for ~15 minutes, the car sent nothing until a
     passive query was answered; the charger knew about the 7.4 kW the whole time. So
-    the hint has to make us *ask* sooner - and nothing else, because the periodic
-    query is the only thing here that can wake a car.
+    the hint makes us *ask* sooner. It also guards the parked energy replay and
+    selects the charging cloud-stall cap, but it never forces the periodic query
+    on a parked car that is not charging.
     """
 
     def test_a_hint_raises_the_cadence(self):
