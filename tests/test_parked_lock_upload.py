@@ -159,7 +159,9 @@ class ParkedLockHarness(WatchdogHarness):
 class TheLockIsSeenFromEverySource(ParkedLockHarness):
     async def test_a_pushed_lock_asks_for_a_full_state_once_after_three_minutes(self):
         self.locked()
-        self.assertEqual([t["delay"] for t in self.live_timers()], [180])
+        self.assertEqual(
+            [t["delay"] for t in self.timers], [180], "a repeated lock is not a new lock"
+        )
         await self.elapse(179)
         self.assertEqual(self.uploads(), [])
         await self.elapse(1)
@@ -355,6 +357,7 @@ class TheTriggerIsTheLockItself(ParkedLockHarness):
 
 class TheUploadIsRefused(ParkedLockHarness):
     async def test_an_unlock_that_lands_as_the_timer_fires_still_stops_it(self):
+        """HA cannot cancel a job it has already queued, so the job checks the lock."""
         coord = self.locked()
         (timer,) = self.live_timers()
         timer["live"] = False  # HA has queued the job: a cancel no longer reaches it
