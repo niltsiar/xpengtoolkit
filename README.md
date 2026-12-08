@@ -208,17 +208,21 @@ below. They share one cap of two parked-car wakes a day. While the car is chargi
 or a charging hint is active, the cloud stall has its own cap of 4 a day instead.
 
 The integration sends one force-upload, reason `parked_lock`, 3 minutes after the
-driver lock changes from unlocked to locked. A parked car sends partial frames
-without the `ext` block, and the next full frame can be hours away, so a state
-that arms on lock (X-Guard) otherwise stays out of Home Assistant. The lock can
+driver lock changes from unlocked to locked. Only a full frame carries the `ext`
+block, a parked car does not send one on its own, and the next one can be hours
+away, so a state that arms on lock (X-Guard) otherwise stays out of Home
+Assistant. The lock can
 arrive in a pushed frame, a widget read or the reply to a lock command. The
 force-upload goes out only when the car is still in P and the integration has
-accepted a pushed state after the lock, which proves the car is still awake. It
-waits for that state until 10 minutes after the lock, then drops the upload. So a
-car whose lock arrives only through the widget while it already sleeps gets no
-upload. An unlock before the upload cancels it. A model without X-Guard never
-schedules it, and a state restored from disk at startup never counts as the state
-before the lock. It has a cap of 8 a day and never spends the parked-car wakes.
+accepted a pushed state after the lock, which proves the car is still awake. A
+widget read does not count, and a parked car can send nothing else for an hour.
+So when no such state has arrived after the 3 minutes, the integration sends one
+passive query (it cannot wake the car) and waits up to `parked_scan_interval`
+plus 5 minutes for an accepted state, then sends the force-upload. A car that
+only answers with a stub gets nothing. An unlock before the upload cancels it. A
+model without X-Guard never schedules it, and a state restored from disk at
+startup never counts as the state before the lock. It has a cap of 8 a day and
+never spends the parked-car wakes.
 The log shows `Driver lock locked: parked_lock force upload due in 180s`, then
 `Force upload: reason=parked_lock sent=True`; the next `Full state:` line carries
 the `ext` block with `soldier_camera_status`, the X-Guard state.
