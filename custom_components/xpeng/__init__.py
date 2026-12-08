@@ -32,8 +32,8 @@ from .watchdog_policy import (
     CAPPED_REASONS,
     ESCALATE_AFTER_SECONDS,
     ESCALATE_BACKOFF_SECONDS,
+    LOCK_SETTLE_ANSWER_MARGIN_SECONDS,
     LOCK_SETTLE_DELAY_SECONDS,
-    LOCK_SETTLE_WINDOW_SECONDS,
     MOTION_ESCALATE_AFTER_SECONDS,
     MOTION_ESCALATE_BACKOFF_SECONDS,
     MOTION_EVIDENCE_MAX_AGE_SECONDS,
@@ -1462,7 +1462,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # locked, for what arms on lock (X-Guard): only a full frame carries it. A
     # coordinator listener sees the lock from every source: a pushed frame, the
     # widget merge and the reply to a lock command. It is sent only once a state
-    # accepted after the lock shows the car is still awake.
+    # accepted after the lock shows the car is still awake; without one, the car
+    # is asked passively first.
     lock_settle: dict[str, Any] = {
         "locked": None, "stamp": None, "waiting": False, "cancel": None,
     }
@@ -1510,8 +1511,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 hass, LOCK_SETTLE_DELAY_SECONDS, _parked_lock_upload
             )
             _LOGGER.info(
-                "Driver lock locked: parked_lock force upload due in %.0fs, "
-                "once the car sends a newer state",
+                "Driver lock locked: parked_lock force upload due in %.0fs; "
+                "without a newer state by then it asks the car passively and "
+                "sends once the car answers with a state",
                 LOCK_SETTLE_DELAY_SECONDS,
             )
         elif lock_settle["waiting"] and _awake_since_lock():
@@ -1529,12 +1531,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 "parked_lock", "unlocked", "the car unlocked before the upload"
             )
         elif not _awake_since_lock():
+            # Waiting before the query, so an answer during it is not missed.
             lock_settle["waiting"] = True
             lock_settle["cancel"] = async_call_later(
                 hass,
-                LOCK_SETTLE_WINDOW_SECONDS - LOCK_SETTLE_DELAY_SECONDS,
+                parked_scan_interval + LOCK_SETTLE_ANSWER_MARGIN_SECONDS,
                 _parked_lock_give_up,
             )
+            if mqtt_client.connected:
+                await hass.async_add_executor_job(mqtt_client.send_query, vin)
         elif coordinator.vehicle_parked is not True:
             _LOGGER.debug(
                 "Force upload refused: reason=parked_lock cause=not_parked "
@@ -1562,8 +1567,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         lock_settle["waiting"] = False
         _LOGGER.debug(
             "Force upload refused: reason=parked_lock cause=asleep (no state "
-            "accepted in the %.0fs after the lock; the car may be asleep)",
-            LOCK_SETTLE_WINDOW_SECONDS,
+            "accepted in the %.0fs after the upload was due; the car may be "
+            "asleep)",
+            parked_scan_interval + LOCK_SETTLE_ANSWER_MARGIN_SECONDS,
         )
 
     entry.async_on_unload(coordinator.async_add_listener(_on_parked_lock_update))
