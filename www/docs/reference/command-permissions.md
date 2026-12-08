@@ -117,8 +117,9 @@ Waking a sleeping car costs a little of its 12V battery, so it is a separate tog
 rather than part of any group. With **Allow the integration to wake the car** off, the
 integration is strictly passive: it sends queries only, and the sensors are staler for
 it - see [The car is not woken up](../guide/overview#the-car-is-not-woken-up). The
-internal watchdog honours it too, degrading to a passive query instead of a
-force-upload. Charge and drive polls are unaffected, because the car is already awake.
+internal watchdog and the force-upload after parking and locking honour it too,
+degrading to a passive query instead of a force-upload. Charge and drive polls are
+unaffected, because the car is already awake.
 
 ## What this does not protect against
 

@@ -207,6 +207,16 @@ to seed the entity values, and the watchdog's stall and cloud-stall escalations
 below. They share one cap of two parked-car wakes a day. While the car is charging
 or a charging hint is active, the cloud stall has its own cap of 4 a day instead.
 
+The integration sends one force-upload 3 minutes after the car reads parked (P)
+and its driver lock reads locked. A parked car sends partial frames without the
+`ext` block, and the next full frame can be hours away, so a state that arms on
+lock (X-Guard) otherwise stays out of Home Assistant. This force-upload, reason
+`parked_lock`, goes only to a car that sent a state in the last 6 minutes, so the
+car is normally still awake. A model without X-Guard does not get it. It has a
+cap of 8 a day and never spends the parked-car wakes. An unlock or a shift out of
+P during the 3 minutes cancels it. A state restored from disk at startup never
+counts as the state before the lock.
+
 ### Stuck sessions get unstuck
 
 XPENG's cloud push fan-out sometimes goes quiet while the TCP connection still
@@ -253,16 +263,17 @@ advance keeps the moving-car reconnect backoff and the polling status `Active` f
 minutes without meaningful data while the REST odometer advanced 67 km.
 
 Every force-upload is logged as `Force upload: reason=<reason> sent=<bool>
-today=<count>`, with reason `cold_start`, `stall`, `cloud_stall`, `motion`, `active`
-or `user` (the `Wake vehicle` button, and the follow-up refresh of the sentinel
-switch and the lock). A `cloud_stall` shares the two parked wakes a day; while the
-car is charging or a charging hint is active, it has its own cap of 4 a day, and it
-still counts toward the parked wakes. The
+today=<count>`, with reason `cold_start`, `stall`, `cloud_stall`, `motion`,
+`parked_lock`, `active` or `user` (the `Wake vehicle` button, and the follow-up
+refresh of the sentinel switch and the lock). A `cloud_stall` shares the two
+parked wakes a day; while the car is charging or a charging hint is active, it has
+its own cap of 4 a day, and it still counts toward the parked wakes. The
 polling status sensor reports `force_uploads_today`, `parked_wakes_today`,
 `motion_arms_today`, `cloud_stall_uploads_today`, `last_force_upload_reason`,
 `last_force_upload_at`, `last_motion_evidence_at` and `last_motion_evidence`. A
 refused force-upload is logged at WARNING with its cause (`cap`, `can_wake` or
-`backoff`), once per 10 minutes of continuous refusal.
+`backoff`; for `parked_lock` also `unlocked`, `sentinel`, `asleep` or
+`disconnected`), once per 10 minutes of continuous refusal.
 
 A reconnect while the last reported state is parked is logged at INFO: quiet
 telemetry alone does not establish a cloud routing fault. Active, unknown and
