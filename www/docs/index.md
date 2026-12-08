@@ -25,8 +25,9 @@ features:
 - icon: "😴"
   title: The car is not woken
   details: |
-    A parked car gets one passive query an hour. The integration wakes a sleeping
-    car at most twice a day, after a restart or when the push stream stalls.
+    A parked car gets one passive query an hour, and one more after each lock. The
+    integration wakes a sleeping car at most twice a day, after a restart or when
+    the push stream stalls.
 - icon: "🔁"
   title: Self-renewing credentials
   details: |

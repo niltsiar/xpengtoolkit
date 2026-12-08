@@ -79,7 +79,7 @@ connection doing?":
 | Value | Meaning |
 | --- | --- |
 | `Active` | Charging or driving: a force-upload is sent on the `scan_interval` cadence. |
-| `Parked` | Parked and quiet: one passive query per `parked_scan_interval`. The normal quiet state. |
+| `Parked` | Parked and quiet: one passive query per `parked_scan_interval`, and one more 3 minutes after each lock. The normal quiet state. |
 | `Silent` | Connected, but nothing has arrived for longer than the silence threshold (300 s). This is the state the watchdog reconnects for. |
 | `Reconnecting` | The socket is down and is being re-established. |
 | `Escalated` | The watchdog has already sent a force-upload after 30 minutes of silence; at most once every 12 hours. A stall where the last accepted state said the car was **moving** bypasses that 12-hour budget (one per 5 minutes, 24 a day, one per episode of motion) because a moving car cannot be woken. |
