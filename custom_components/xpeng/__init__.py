@@ -1349,6 +1349,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             force_uploads_today=sum(counts.values()),
             parked_wakes_today=sum(counts.get(r, 0) for r in PARKED_WAKE_REASONS),
             motion_arms_today=counts.get("motion", 0),
+            parked_lock_uploads_today=counts.get("parked_lock", 0),
             cloud_stall_uploads_today=counts.get("cloud_stall", 0),
         )
 
@@ -1492,11 +1493,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             lock_settle["locked"], _driver_lock(), coordinator.state_is_restored
         )
         if action == "cancel":
+            if lock_settle["cancel"]:
+                _LOGGER.info(
+                    "Driver lock unlocked: parked_lock force upload cancelled"
+                )
             _cancel_lock_settle()
         elif action == "schedule":
+            if from_coordinator(coordinator).support("sentinel") is False:
+                _LOGGER.debug(
+                    "Driver lock locked: no parked_lock force upload, this "
+                    "model has no X-Guard"
+                )
+                return
             lock_settle["stamp"] = coordinator.last_data_timestamp
             lock_settle["cancel"] = async_call_later(
                 hass, LOCK_SETTLE_DELAY_SECONDS, _parked_lock_upload
+            )
+            _LOGGER.info(
+                "Driver lock locked: parked_lock force upload due in %.0fs, "
+                "once the car sends a newer state",
+                LOCK_SETTLE_DELAY_SECONDS,
             )
         elif lock_settle["waiting"] and _awake_since_lock():
             _cancel_lock_settle()
@@ -1524,8 +1540,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 "Force upload refused: reason=parked_lock cause=not_parked "
                 "(the car is not in P)"
             )
-        elif from_coordinator(coordinator).support("sentinel") is False:
-            _log_refusal("parked_lock", "sentinel", "this model has no X-Guard")
         elif not mqtt_client.connected:
             _log_refusal("parked_lock", "disconnected", "the MQTT client is down")
         elif not coordinator.command_policy.can_wake():
