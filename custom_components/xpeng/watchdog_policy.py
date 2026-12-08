@@ -219,23 +219,21 @@ PARKED_WAKES_PER_DAY: int = 2
 MOTION_ARMS_PER_DAY: int = 24
 CLOUD_STALL_CHARGING_PER_DAY: int = 4
 
-#: ``parked_lock``: one force-upload this long after the car reads parked (P)
-#: and locked. What arms on lock (X-Guard) reaches Home Assistant only in a full
+#: ``parked_lock``: one force-upload this long after the driver lock reads
+#: locked. What arms on lock (X-Guard) reaches Home Assistant only in a full
 #: frame (``instant.ext``), and a parked car sends partials without it: measured
 #: on a G6 on firmware 5.12, the next full frame came 12 h later.
 LOCK_SETTLE_DELAY_SECONDS: float = 3 * 60
-#: The upload is sent only while the last accepted state is this recent, so it
-#: goes to a car that is still awake and never spends the parked wakes.
-LOCK_SETTLE_AWAKE_SECONDS: float = 6 * 60
+#: The upload needs a state accepted after the lock, as proof that the car is
+#: still awake; without one by this long after the lock it is dropped. The lock
+#: frame cannot be the proof: it stamps the data clock itself. Ten minutes
+#: covers the 5-minute cadence of a parked car's partials.
+LOCK_SETTLE_WINDOW_SECONDS: float = 10 * 60
 #: Bounds a lock/unlock loop.
 LOCK_SETTLE_PER_DAY: int = 8
 
 #: The reasons with a cap; their counts are stored, the others are not.
 CAPPED_REASONS: tuple[str, ...] = (*PARKED_WAKE_REASONS, "motion", "parked_lock")
-
-#: (parked, locked) as the coordinator reads them, None where unreadable.
-ParkedLock = tuple[bool | None, bool | None]
-PARKED_AND_LOCKED: ParkedLock = (True, True)
 
 #: ``active`` force-uploads (every scan interval while charging or driving) need
 #: energy data this recent. A lost final P or unplug frame would otherwise leave
@@ -269,23 +267,21 @@ def daily_cap_allows(
 
 
 def lock_settle_step(
-    previous: ParkedLock | None, current: ParkedLock, restored: bool
-) -> tuple[ParkedLock | None, str | None]:
-    """The (parked, locked) baseline to keep, and what to do with the upload timer.
+    previous: bool | None, current: bool | None, restored: bool
+) -> tuple[bool | None, str | None]:
+    """The driver-lock baseline to keep, and what to do with the upload timer.
 
-    ``schedule`` when a known pair becomes parked and locked, ``cancel`` when
-    parked and locked ends, else None. A pair read from a restored cache is no
-    baseline: it can be hours old, so the next live pair is compared with nothing.
+    ``schedule`` when a known unlock becomes a lock, ``cancel`` on an unlock,
+    else None. An unreadable lock (None) keeps the baseline and the timer. A
+    reading from a restored cache is no baseline: it can be hours old.
     """
     if restored:
         return None, None
-    if (
-        previous is not None
-        and previous != PARKED_AND_LOCKED
-        and current == PARKED_AND_LOCKED
-    ):
+    if current is None:
+        return previous, None
+    if previous is False and current:
         return current, "schedule"
-    if previous == PARKED_AND_LOCKED and current != PARKED_AND_LOCKED:
+    if previous and not current:
         return current, "cancel"
     return current, None
 
