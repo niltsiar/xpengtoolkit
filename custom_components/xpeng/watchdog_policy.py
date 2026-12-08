@@ -221,8 +221,8 @@ CLOUD_STALL_CHARGING_PER_DAY: int = 4
 
 #: ``parked_lock``: one force-upload this long after the driver lock reads
 #: locked. What arms on lock (X-Guard) reaches Home Assistant only in a full
-#: frame (``instant.ext``), and a parked car sends partials without it: measured
-#: on a G6 on firmware 5.12, the next full frame came 12 h later.
+#: frame (``instant.ext``), and a parked car does not send one on its own:
+#: measured on a G6 on firmware 5.12, the next full frame came 12 h later.
 LOCK_SETTLE_DELAY_SECONDS: float = 3 * 60
 #: The upload needs a state accepted after the lock, as proof that the car is
 #: still awake. The lock frame cannot be the proof (it stamps the data clock

@@ -2,9 +2,9 @@
 # -*- coding: utf-8 -*-
 """One force-upload a few minutes after the car locks, while it is still awake.
 
-A parked car sends partial frames without ``instant.ext``, so a state that arms
-on lock (X-Guard) reaches Home Assistant only with the next full frame: measured
-on a G6 on firmware 5.12, 12 h later. These run the real setup closures against
+Only a full frame carries ``instant.ext``, and a parked car does not send one on
+its own, so a state that arms on lock (X-Guard) reaches Home Assistant only with
+the next full frame: measured on a G6 on firmware 5.12, 12 h later. These run the real setup closures against
 a real coordinator, so the lock arrives the way each source delivers it: a
 pushed frame, the REST widget merge and the reply to a lock command.
 
