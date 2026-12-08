@@ -25,8 +25,8 @@ features:
 - icon: "😴"
   title: The car is not woken
   details: |
-    A parked car gets one passive query an hour. Only a genuine Home Assistant
-    restart asks for a fresh frame.
+    A parked car gets one passive query an hour. The integration wakes a sleeping
+    car at most twice a day, after a restart or when the push stream stalls.
 - icon: "🔁"
   title: Self-renewing credentials
   details: |

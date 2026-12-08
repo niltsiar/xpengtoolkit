@@ -207,15 +207,21 @@ to seed the entity values, and the watchdog's stall and cloud-stall escalations
 below. They share one cap of two parked-car wakes a day. While the car is charging
 or a charging hint is active, the cloud stall has its own cap of 4 a day instead.
 
-The integration sends one force-upload 3 minutes after the car reads parked (P)
-and its driver lock reads locked. A parked car sends partial frames without the
-`ext` block, and the next full frame can be hours away, so a state that arms on
-lock (X-Guard) otherwise stays out of Home Assistant. This force-upload, reason
-`parked_lock`, goes only to a car that sent a state in the last 6 minutes, so the
-car is normally still awake. A model without X-Guard does not get it. It has a
-cap of 8 a day and never spends the parked-car wakes. An unlock or a shift out of
-P during the 3 minutes cancels it. A state restored from disk at startup never
-counts as the state before the lock.
+The integration sends one force-upload, reason `parked_lock`, 3 minutes after the
+driver lock changes from unlocked to locked. A parked car sends partial frames
+without the `ext` block, and the next full frame can be hours away, so a state
+that arms on lock (X-Guard) otherwise stays out of Home Assistant. The lock can
+arrive in a pushed frame, a widget read or the reply to a lock command. The
+force-upload goes out only when the car is still in P and the integration has
+accepted a pushed state after the lock, which proves the car is still awake. It
+waits for that state until 10 minutes after the lock, then drops the upload. So a
+car whose lock arrives only through the widget while it already sleeps gets no
+upload. An unlock before the upload cancels it. A model without X-Guard never
+schedules it, and a state restored from disk at startup never counts as the state
+before the lock. It has a cap of 8 a day and never spends the parked-car wakes.
+The log shows `Driver lock locked: parked_lock force upload due in 180s`, then
+`Force upload: reason=parked_lock sent=True`; the next `Full state:` line carries
+the `ext` block with `soldier_camera_status`, the X-Guard state.
 
 ### Stuck sessions get unstuck
 
@@ -269,11 +275,14 @@ refresh of the sentinel switch and the lock). A `cloud_stall` shares the two
 parked wakes a day; while the car is charging or a charging hint is active, it has
 its own cap of 4 a day, and it still counts toward the parked wakes. The
 polling status sensor reports `force_uploads_today`, `parked_wakes_today`,
-`motion_arms_today`, `cloud_stall_uploads_today`, `last_force_upload_reason`,
-`last_force_upload_at`, `last_motion_evidence_at` and `last_motion_evidence`. A
+`motion_arms_today`, `parked_lock_uploads_today`, `cloud_stall_uploads_today`,
+`last_force_upload_reason`, `last_force_upload_at`, `last_motion_evidence_at` and
+`last_motion_evidence`. A
 refused force-upload is logged at WARNING with its cause (`cap`, `can_wake` or
-`backoff`; for `parked_lock` also `unlocked`, `sentinel`, `asleep` or
-`disconnected`), once per 10 minutes of continuous refusal.
+`backoff`; for `parked_lock` also `unlocked` or `disconnected`), once per 10
+minutes of continuous refusal. A `parked_lock` that finds no newer state
+(`asleep`) or a car out of P (`not_parked`) is logged at DEBUG, because both are
+expected outcomes.
 
 A reconnect while the last reported state is parked is logged at INFO: quiet
 telemetry alone does not establish a cloud routing fault. Active, unknown and

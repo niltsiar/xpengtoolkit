@@ -75,10 +75,11 @@ seed the entity values, and the watchdog's stall and cloud-stall escalations. Th
 share a cap of two parked-car wakes a day; while the car is charging or a charging
 hint is active, the cloud stall has its own cap of 4 a day.
 
-The integration sends one force-upload 3 minutes after the car reads parked (P)
-and locked, so that a state that arms on lock (X-Guard) reaches Home Assistant.
-It goes only to a car that sent a state in the last 6 minutes, so the car is
-normally still awake. It has a cap of 8 a day and never spends the parked-car
+The integration sends one force-upload 3 minutes after the driver lock changes
+from unlocked to locked, so that a state that arms on lock (X-Guard) reaches Home
+Assistant. It goes out only when the car is still in P and has sent a state after
+the lock, which shows it is still awake; without one within 10 minutes of the
+lock, nothing is sent. It has a cap of 8 a day and never spends the parked-car
 wakes.
 
 Even that can be switched off: **Allow the integration to wake the car**, on the
