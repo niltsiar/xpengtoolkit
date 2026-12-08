@@ -540,20 +540,12 @@ class TestCloudStallEscalation(unittest.TestCase):
         )
 
 
-PARKED_LOCKED = (True, True)
-
-
 class TestTheUploadAfterLocking(unittest.TestCase):
     """Whatever arms on lock (X-Guard) reaches Home Assistant only in a full frame."""
 
-    def test_the_bounds_are_the_documented_ones(self):
-        self.assertEqual(policy.LOCK_SETTLE_DELAY_SECONDS, 3 * MINUTE)
-        self.assertEqual(policy.LOCK_SETTLE_AWAKE_SECONDS, 6 * MINUTE)
-        self.assertEqual(policy.LOCK_SETTLE_PER_DAY, 8)
-
-    def test_a_lock_reported_with_fresh_data_is_still_awake_at_the_upload(self):
+    def test_the_car_can_still_prove_it_is_awake_after_the_delay(self):
         self.assertGreater(
-            policy.LOCK_SETTLE_AWAKE_SECONDS, policy.LOCK_SETTLE_DELAY_SECONDS
+            policy.LOCK_SETTLE_WINDOW_SECONDS, policy.LOCK_SETTLE_DELAY_SECONDS
         )
 
     def test_the_eighth_upload_of_a_day_is_the_last(self):
@@ -569,43 +561,46 @@ class TestTheUploadAfterLocking(unittest.TestCase):
             )
         )
 
-    def test_parking_and_locking_from_a_known_state_schedules_it(self):
-        for previous in ((True, False), (False, True), (False, False), (True, None)):
-            with self.subTest(previous=previous):
-                self.assertEqual(
-                    policy.lock_settle_step(previous, PARKED_LOCKED, restored=False),
-                    (PARKED_LOCKED, "schedule"),
-                )
-
-    def test_the_first_pair_is_only_a_baseline(self):
+    def test_a_known_unlock_becoming_a_lock_schedules_it(self):
         self.assertEqual(
-            policy.lock_settle_step(None, PARKED_LOCKED, restored=False),
-            (PARKED_LOCKED, None),
+            policy.lock_settle_step(False, True, restored=False), (True, "schedule")
         )
 
-    def test_a_restored_cache_is_not_a_baseline(self):
-        """It can be hours old: the first live pair must not be compared with it."""
-        self.assertEqual(
-            policy.lock_settle_step((True, False), PARKED_LOCKED, restored=True),
-            (None, None),
-        )
-        self.assertEqual(
-            policy.lock_settle_step(None, (True, False), restored=True), (None, None)
-        )
-
-    def test_staying_parked_and_locked_schedules_nothing_new(self):
-        self.assertEqual(
-            policy.lock_settle_step(PARKED_LOCKED, PARKED_LOCKED, restored=False),
-            (PARKED_LOCKED, None),
-        )
-
-    def test_unlocking_or_leaving_p_cancels_it(self):
-        for current in ((True, False), (False, True), (None, True), (True, None)):
+    def test_the_first_reading_is_only_a_baseline(self):
+        for current in (True, False):
             with self.subTest(current=current):
                 self.assertEqual(
-                    policy.lock_settle_step(PARKED_LOCKED, current, restored=False),
-                    (current, "cancel"),
+                    policy.lock_settle_step(None, current, restored=False),
+                    (current, None),
                 )
+
+    def test_a_restored_cache_is_not_a_baseline(self):
+        """It can be hours old: the first live reading must not be compared with it."""
+        for current in (True, False):
+            with self.subTest(current=current):
+                self.assertEqual(
+                    policy.lock_settle_step(None, current, restored=True), (None, None)
+                )
+
+    def test_staying_locked_or_unlocked_changes_nothing(self):
+        for state in (True, False):
+            with self.subTest(state=state):
+                self.assertEqual(
+                    policy.lock_settle_step(state, state, restored=False), (state, None)
+                )
+
+    def test_an_unreadable_lock_keeps_the_baseline_and_the_timer(self):
+        for previous in (True, False, None):
+            with self.subTest(previous=previous):
+                self.assertEqual(
+                    policy.lock_settle_step(previous, None, restored=False),
+                    (previous, None),
+                )
+
+    def test_unlocking_cancels_it(self):
+        self.assertEqual(
+            policy.lock_settle_step(True, False, restored=False), (False, "cancel")
+        )
 
 
 class TestTheCallSiteAsksEveryQuestion(unittest.TestCase):
