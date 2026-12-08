@@ -671,7 +671,7 @@ class TheMintedCredentialsAreSaved(unittest.TestCase):
                 "async_setup_entry",
                 "_mint_for_connect",
                 "_refresh_mqtt_creds",
-                "_silence_watchdog",
+                "_reconnect_and_query",
                 "_handle_auth_failure",
             },
             "a new mint caller must be added here and must save the tokens",

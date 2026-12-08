@@ -1330,6 +1330,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "counts": {},
         # When each (reason, cause) refusal was last logged.
         "refused_at": {},
+        # When the cloud-stall path last spent a reconnect on the current stall.
+        # Cleared as soon as data flows again, so each stall gets one cheap
+        # reconnect before it is allowed to wake the car. See the tick below.
+        "cloud_stall_reconnect_at": 0.0,
     }
     watchdog_state["counts"] = counts_for_day(
         saved_watchdog.get("day"), saved_watchdog.get("counts"), watchdog_state["day"]
@@ -1602,6 +1606,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # force-upload loop running on a parked car: without recent energy
         # data, `active` falls back to passive.
         energy_age = coordinator.energy_data_age_seconds()
+        if energy_age is None:
+            energy_age = float("inf")
         force = active and energy_age < ACTIVE_ENERGY_MAX_AGE_SECONDS
         # An external charging hint raises the cadence but NOT the kind of query:
         # `active` alone decides whether we may force-upload, and the hint is
@@ -2052,14 +2058,59 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # is why 30 minutes here costs the car nothing at all.
     PARKED_RECONNECT_BACKOFF = 1800
 
-    async def _motion_arm(trigger: str) -> bool:
+    async def _reconnect_and_query(reason: str) -> None:
+        """Rebuild the MQTT session and send a passive query (cloud-side only)."""
+        watchdog_state["last_reconnect"] = time.time()
+        # Mint before tearing down. The resubscribe is what unsticks the
+        # cloud fan-out, so the reconnect has to happen — but the rebuilt
+        # client presents whatever password we hold, and the ~45s rotation
+        # retires it, which is what produced "Not authorized" refusals. One
+        # API call per reconnect (a few an hour) buys a reconnect that is
+        # not refused on the way up.
+        try:
+            fresh = await hass.async_add_executor_job(
+                _refresh_creds_sync, entry, refresh_state
+            )
+            if fresh:
+                _persist_minted_credentials(fresh)
+            if fresh and fresh.get("password"):
+                from .mqtt_client import expires_at_from_account
+
+                new_cid = fresh.get("clientId") or ""
+                mqtt_client.stage_credentials(
+                    client_id=new_cid,
+                    password=fresh["password"],
+                    expires_at=expires_at_from_account(fresh),
+                )
+                # INFO, not DEBUG: this is the evidence that the safety
+                # step before a teardown actually ran.
+                _LOGGER.info(
+                    "Minted a fresh credential ahead of the reconnect"
+                )
+        except Exception as err:
+            _LOGGER.debug("Pre-reconnect credential mint failed", exc_info=True)
+            _record_credential_failure(
+                refresh_state, f"pre-reconnect credential mint failed: {err}"
+            )
+        try:
+            did = await hass.async_add_executor_job(
+                mqtt_client.reconnect, reason
+            )
+            if did:
+                # Kick a query so we know whether the fresh session is receiving
+                await hass.async_add_executor_job(mqtt_client.send_query, vin)
+        except Exception:
+            _LOGGER.exception("Watchdog reconnect failed")
+
+    async def _motion_arm(trigger: str, reconnected: bool = False) -> bool:
         """Send the escalating force-upload when the policy allows it.
 
         Two callers: the watchdog tick, which retries every minute, and the
         widget poll, which calls it the moment new motion evidence arrives so a
         drive does not wait for the next tick. ``last_escalation`` is written
         before the first await, so the two cannot both send. Returns whether an
-        escalation was spent.
+        escalation was spent. ``reconnected``: the tick rebuilt the session
+        this minute.
         """
         now_ts = time.time()
         silence = now_ts - mqtt_client.last_state_msg_ts
@@ -2078,8 +2129,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # that budget while driving, and 46 minutes of frozen telemetry. See
         # watchdog_policy.motion_refusal.
         motion_evidence_at = coordinator.last_motion_at
+        energy_age = coordinator.energy_data_age_seconds()
+        if energy_age is None:
+            energy_age = float("inf")
         refusal = motion_refusal(
-            coordinator.energy_data_age_seconds(),
+            energy_age,
             last_escalation,
             now_ts,
             motion_evidence_at,
@@ -2115,6 +2169,35 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         cloud_stall_escalation = should_escalate_cloud_stall(
             stale, last_escalation, now_ts, coordinator.last_widget_behind_at
         )
+        if (
+            cloud_stall_escalation
+            and not pending_escalation
+            and not motion_escalation
+            and not watchdog_state["cloud_stall_reconnect_at"]
+            and mqtt_client.connected
+            and (
+                reconnected
+                or now_ts - watchdog_state["last_reconnect"] >= RECONNECT_BACKOFF
+            )
+        ):
+            # A wedged session is fixed by re-routing it, which costs the car
+            # nothing; the wake is what costs. So each stall episode gets ONE
+            # reconnect plus a passive query first, and the wake is what a later
+            # tick falls back to. The reporter's capture shows why both are
+            # needed: the reconnect at 13:30:52 got a 283 B stub, and the wake a
+            # minute later got the full state. The widget poll leaves the
+            # reconnect to the tick.
+            if trigger != "watchdog":
+                return False
+            watchdog_state["cloud_stall_reconnect_at"] = now_ts
+            _LOGGER.info(
+                "Watchdog: the REST fallback's widget is behind the state we "
+                "hold (%.0fmin) - reconnecting before spending a wake",
+                (now_ts - coordinator.last_widget_behind_at) / 60,
+            )
+            if not reconnected:
+                await _reconnect_and_query("watchdog: cloud stall")
+            return False
         charging = coordinator.is_charging or coordinator.external_charging_hint
         if (
             cloud_stall_escalation
@@ -2185,7 +2268,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         "sending ONE force-upload (may wake the car; bounded "
                         "motion recovery outside the %.0fh parked-car budget)",
                         trigger,
-                        coordinator.energy_data_age_seconds(),
+                        energy_age,
                         (now_ts - motion_evidence_at) / 60,
                         ESCALATE_BACKOFF_SECONDS / 3600,
                     )
@@ -2243,6 +2326,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             # hide behind the reconnect cycle. This is the clock the escalation
             # below is keyed on.
             stale = time.time() - mqtt_client.last_meaningful_state_ts
+            if stale < ESCALATE_AFTER_SECONDS:
+                # Data is flowing again; the next stall may spend a reconnect.
+                watchdog_state["cloud_stall_reconnect_at"] = 0.0
             escalated_now = poll_status.is_escalated(
                 stale,
                 watchdog_state["last_escalation"],
@@ -2324,6 +2410,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             except Exception:
                 _LOGGER.exception("Watchdog reconnect (disconnected state) failed")
             return
+        reconnected = False
         if silence < SILENCE_THRESHOLD:
             # A parked car answers every query with a stub, so `silence` stays
             # small while no data arrives. Skipping the reconnect is right - an
@@ -2359,47 +2446,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 "(last reported state: %s) — reconnecting and sending a passive query",
                 silence, last_reported_state,
             )
-            watchdog_state["last_reconnect"] = time.time()
-            # Mint before tearing down. The resubscribe is what unsticks the
-            # cloud fan-out, so the reconnect has to happen — but the rebuilt
-            # client presents whatever password we hold, and the ~45s rotation
-            # retires it, which is what produced "Not authorized" refusals. One
-            # API call per reconnect (a few an hour) buys a reconnect that is
-            # not refused on the way up.
-            try:
-                fresh = await hass.async_add_executor_job(
-                    _refresh_creds_sync, entry, refresh_state
-                )
-                if fresh:
-                    _persist_minted_credentials(fresh)
-                if fresh and fresh.get("password"):
-                    from .mqtt_client import expires_at_from_account
-
-                    new_cid = fresh.get("clientId") or ""
-                    mqtt_client.stage_credentials(
-                        client_id=new_cid,
-                        password=fresh["password"],
-                        expires_at=expires_at_from_account(fresh),
-                    )
-                    # INFO, not DEBUG: this is the evidence that the safety
-                    # step before a teardown actually ran.
-                    _LOGGER.info(
-                        "Minted a fresh credential ahead of the reconnect"
-                    )
-            except Exception as err:
-                _LOGGER.debug("Pre-reconnect credential mint failed", exc_info=True)
-                _record_credential_failure(
-                    refresh_state, f"pre-reconnect credential mint failed: {err}"
-                )
-            try:
-                did = await hass.async_add_executor_job(
-                    mqtt_client.reconnect, f"watchdog: {silence:.0f}s silent"
-                )
-                if did:
-                    # Kick a query so we know whether the fresh session is receiving
-                    await hass.async_add_executor_job(mqtt_client.send_query, vin)
-            except Exception:
-                _LOGGER.exception("Watchdog reconnect failed")
+            await _reconnect_and_query(f"watchdog: {silence:.0f}s silent")
+            reconnected = True
 
         # Escalate to a single force-upload once passive recovery has clearly
         # failed. Reached whether or not this tick reconnected, so the
@@ -2410,7 +2458,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # Keyed on `stale`, not `silence`. `silence` is the reconnect trigger and
         # a stub answers it, so it can be reset every reconnect cycle while no
         # data arrives; staleness only clears when a message carries something.
-        await _motion_arm("watchdog")
+        await _motion_arm("watchdog", reconnected=reconnected)
 
     cancel_watchdog = async_track_time_interval(
         hass, _silence_watchdog, timedelta(seconds=60),

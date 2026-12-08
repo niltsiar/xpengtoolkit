@@ -183,6 +183,22 @@ class TestTheEscalationIsReachable(unittest.TestCase):
 
     def _silence_branch(self) -> ast.If:
         tree = ast.parse(self.SOURCE)
+
+        def tests_silence(node: ast.AST) -> bool:
+            """Whether the condition compares `silence` with a `<`.
+
+            A BoolOp is allowed: the condition has since grown a second term
+            (`and not cloud_stall_reconnect`, issue #34), and the property this
+            class pins is that the branch falls through, not its exact shape.
+            """
+            return any(
+                isinstance(sub, ast.Compare)
+                and isinstance(sub.left, ast.Name)
+                and sub.left.id == "silence"
+                and any(isinstance(op, ast.Lt) for op in sub.ops)
+                for sub in ast.walk(node)
+            )
+
         for node in ast.walk(tree):
             if not (
                 isinstance(node, ast.AsyncFunctionDef)
@@ -190,15 +206,7 @@ class TestTheEscalationIsReachable(unittest.TestCase):
             ):
                 continue
             for sub in ast.walk(node):
-                if not isinstance(sub, ast.If):
-                    continue
-                test = sub.test
-                if (
-                    isinstance(test, ast.Compare)
-                    and isinstance(test.left, ast.Name)
-                    and test.left.id == "silence"
-                    and any(isinstance(op, ast.Lt) for op in test.ops)
-                ):
+                if isinstance(sub, ast.If) and tests_silence(sub.test):
                     return sub
         raise AssertionError("the silence branch is gone from _silence_watchdog")
 
@@ -222,10 +230,10 @@ class TestTheEscalationIsReachable(unittest.TestCase):
         self.assertIn("sending ONE", arm, "the force-upload escalation is gone")
         self.assertIn("_force_upload(reason)", arm, "the escalation no longer sends")
         self.assertIn("send_command", nodes["_force_upload"])
-        self.assertIn("_motion_arm('watchdog')", tick, "the tick no longer escalates")
+        self.assertIn("_motion_arm('watchdog', reconnected=reconnected)", tick, "the tick no longer escalates")
         self.assertLess(
             tick.index("if silence < SILENCE_THRESHOLD"),
-            tick.index("_motion_arm('watchdog')"),
+            tick.index("_motion_arm('watchdog', reconnected=reconnected)"),
             "the escalation must not sit before the silence branch",
         )
 

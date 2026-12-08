@@ -246,11 +246,14 @@ watchdog escalates to one `cmd_type: 2` force-upload - the only thing that
 punches through a stalled fan-out - and then waits 12 hours before it may spend
 another. The REST widget can also come back behind the state already held: then
 the cloud's own snapshot is the stale one, and the watchdog sends a `cloud_stall`
-force-upload. It needs the same 30 minutes without data, a widget reading newer
-than the last force-upload, and 30 minutes since that force-upload, so it can
-follow a stall wake after 30 minutes. The restart, stall and cloud-stall wakes
-share a cap of two a day (a charging car's cloud stall has its own cap, see
-below), so a wedged cloud cannot turn into a car woken on a schedule.
+force-upload. The first chance in a stall goes to a reconnect plus a passive query
+instead: it costs the car nothing and re-routes a wedged session. The wake follows
+on a later tick only if no data arrives. It needs the same 30 minutes without data,
+a widget reading newer than the last force-upload, and 30 minutes since that
+force-upload, so it can follow a stall wake after 30 minutes. The restart, stall
+and cloud-stall wakes share a cap of two a day (a charging car's cloud stall has
+its own cap, see below), so a wedged cloud cannot turn into a car woken on a
+schedule.
 
 A car that is already awake cannot be woken, so movement has a faster path of its
 own. While the push stream is silent the REST widget is the only thing still being

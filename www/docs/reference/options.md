@@ -124,6 +124,8 @@ The reconnect that `Silent` triggers is cloud-side only and never wakes the car.
 Waking it is a separate escalation that needs **30 minutes of unbroken silence**
 first, and is capped at one force-upload per **12 hours**. A REST widget that is
 behind the state already held adds a cloud-stall wake, at most one per 30 minutes.
+The first chance in each stall goes to a cloud-side reconnect plus a passive query,
+and the wake follows on a later tick only if no data arrives.
 These wakes and the restart wake share a cap of **two a day** (while the car is
 charging or hinted, the cloud stall has its own cap of 4), so a car parked and
 asleep all day is woken at most twice, and one that answers the passive query is

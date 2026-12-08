@@ -125,7 +125,8 @@ class IdentityIOTests(unittest.IsolatedAsyncioTestCase):
 
 
 ARM_FUNCTIONS = ("_motion_arm", "_force_upload", "_counts_today",
-                 "_publish_force_upload_counts", "_save_watchdog_state", "_log_refusal")
+                 "_publish_force_upload_counts", "_save_watchdog_state", "_log_refusal",
+                 "_reconnect_and_query")
 POLICY_NAMES = (
     "ESCALATE_AFTER_SECONDS", "ESCALATE_BACKOFF_SECONDS", "MOTION_ESCALATE_AFTER_SECONDS",
     "MOTION_ESCALATE_BACKOFF_SECONDS", "MOTION_EVIDENCE_MAX_AGE_SECONDS",
@@ -201,7 +202,8 @@ class WatchdogHarness(unittest.IsolatedAsyncioTestCase):
     def build(self, *, parked=True, charging=False, connected=True, stale=350,
               motion_age=None, can_wake=True, park_during_save=False,
               energy_age=None, hint=False, last_reconnect_age=None, counts=None,
-              motion_evidence=False, extra=()):
+              motion_evidence=False, state_silence=350, last_escalation_age=None,
+              widget_behind_age=None, cloud_stall_reconnect_age=None, extra=()):
         """The real tick and arm closures, with a car and a clock around them.
 
         ``extra`` names more closures to run in the same namespace.
@@ -229,23 +231,40 @@ class WatchdogHarness(unittest.IsolatedAsyncioTestCase):
                                    coordinator.last_odometer_advance_at))
                 and clock["now"] - newest < seconds),
             last_odometer_advance_at=0.0,
-            last_widget_behind_at=0.0,
+            last_widget_behind_at=(
+                0.0 if widget_behind_age is None else self.NOW - widget_behind_age
+            ),
             command_policy=SimpleNamespace(can_wake=lambda: can_wake),
             set_poll_status=lambda **kwargs: poll.update(kwargs))
         ns.update(
             time=SimpleNamespace(time=lambda: clock["now"]), vin="TESTVIN", entry=object(),
             refresh_state={},
-            watchdog_state={"tick_count": 0,
-                "last_reconnect": self.NOW - last_reconnect_age if last_reconnect_age is not None else 0.0,
-                "last_escalation": 0.0, "escalations": 0,
-                "day": local_day(self.NOW), "counts": dict(counts or {}), "refused_at": {}},
+            watchdog_state={
+                "tick_count": 0,
+                "last_reconnect": (
+                    0.0 if last_reconnect_age is None
+                    else self.NOW - last_reconnect_age
+                ),
+                "last_escalation": (
+                    0.0 if last_escalation_age is None
+                    else self.NOW - last_escalation_age
+                ),
+                "escalations": 0,
+                "day": local_day(self.NOW), "counts": dict(counts or {}), "refused_at": {},
+                "cloud_stall_reconnect_at": (
+                    0.0 if cloud_stall_reconnect_age is None
+                    else self.NOW - cloud_stall_reconnect_age
+                ),
+            },
             dt_util=SimpleNamespace(now=lambda: datetime.fromtimestamp(clock["now"], timezone.utc)),
             SILENCE_THRESHOLD=300, RECONNECT_BACKOFF=600, PARKED_RECONNECT_BACKOFF=1800,
             **{name: getattr(policy, name) for name in POLICY_NAMES},
             poll_status=SimpleNamespace(is_escalated=lambda *args, **kwargs: False),
             coordinator=coordinator,
-            mqtt_client=SimpleNamespace(connected=connected, last_state_msg_ts=self.NOW - 350,
-                last_msg_ts=self.NOW - 350, last_meaningful_state_ts=self.NOW - stale,
+            mqtt_client=SimpleNamespace(connected=connected,
+                last_state_msg_ts=self.NOW - state_silence,
+                last_msg_ts=self.NOW - state_silence,
+                last_meaningful_state_ts=self.NOW - stale,
                 reconnect=lambda *args: calls.append(("reconnect",)) or True,
                 send_query=lambda *args: calls.append(("query",)),
                 send_command=lambda *args: calls.append(("command", *args)) or True),
@@ -254,8 +273,14 @@ class WatchdogHarness(unittest.IsolatedAsyncioTestCase):
         )
         return ns, calls, clock
 
-    async def tick(self, **kwargs):
+    async def tick(self, *, expect_logs=True, **kwargs):
         ns, calls, _ = self.build(**kwargs)
+        if not expect_logs:
+            # A quiet steady-state tick logs nothing at INFO, and assertLogs
+            # treats that as a failure - not what a test about a silent state is
+            # asserting.
+            await ns["_silence_watchdog"](None)
+            return [], calls
         with self.assertLogs("xpeng.test", level="INFO") as logs:
             await ns["_silence_watchdog"](None)
         self.assertFalse(any(r.levelno >= logging.ERROR for r in logs.records))
@@ -270,6 +295,51 @@ class WatchdogDiagnosticTests(WatchdogHarness):
         self.assertIn(("reconnect",), calls)
         self.assertIn(("query",), calls)
         self.assertNotIn("cloud-side", " ".join(r.getMessage() for r in logs))
+
+    async def test_a_wedged_cloud_reconnects_before_spending_a_wake(self):
+        """Issue #34's follow-up: the cheap recovery comes first.
+
+        The reporter's 21-hour stall showed the pattern: a reconnect at
+        13:30:52 got a 283 B stub, and a force-upload a minute later got the full
+        state. Both are needed - but the reconnect costs the car nothing, so the
+        first cloud-stall opportunity of a stall goes on re-routing the session
+        and the wake is held back for the next tick.
+        """
+        _logs, calls = await self.tick(
+            stale=1900,
+            state_silence=60,
+            last_escalation_age=3600,
+            widget_behind_age=60,
+        )
+        kinds = [call[0] for call in calls]
+        self.assertIn("reconnect", kinds)
+        self.assertNotIn("command", kinds, "the wake must wait for the reconnect")
+
+    async def test_the_wake_follows_a_reconnect_that_did_not_help(self):
+        """One reconnect per stall; after that the wake is allowed again."""
+        _logs, calls = await self.tick(
+            stale=1900,
+            state_silence=60,
+            last_escalation_age=3600,
+            widget_behind_age=60,
+            cloud_stall_reconnect_age=60,
+        )
+        kinds = [call[0] for call in calls]
+        self.assertIn("command", kinds)
+
+    async def test_a_stall_that_recovers_gets_its_reconnect_back(self):
+        """Data flowing again clears the marker, so the next stall is cheap too."""
+        _logs, calls = await self.tick(
+            stale=60,
+            state_silence=60,
+            last_escalation_age=3600,
+            widget_behind_age=60,
+            cloud_stall_reconnect_age=60,
+            expect_logs=False,
+        )
+        kinds = [call[0] for call in calls]
+        self.assertNotIn("command", kinds)
+        self.assertNotIn("reconnect", kinds)
 
     async def test_a_moving_car_reconnects_on_the_active_backoff(self):
         """Issue #35's remaining half: the reconnect is what unsticks a wedge.
@@ -470,7 +540,7 @@ class TheForceUploadsAreCountedAndCapped(WatchdogHarness):
                 ns, sent = await self.cloud_stall_minutes(
                     6, counts={"cold_start": 1, "stall": 1}, **awake
                 )
-                self.assertEqual(sent, [0, 30, 60, 90])
+                self.assertEqual(sent, [1, 31, 61, 91])
                 self.assertEqual(
                     ns["watchdog_state"]["counts"],
                     {"cold_start": 1, "stall": 1, "cloud_stall": 4},
@@ -487,7 +557,14 @@ class TheForceUploadsAreCountedAndCapped(WatchdogHarness):
 
         ns["mqtt_client"].connected = True
         with self.assertLogs("xpeng.test", level="INFO"):
+            # Once connected, the first chance spends the stall's one
+            # reconnect, the next one the wake.
+            self.assertFalse(await ns["_motion_arm"]("watchdog"))
             self.assertTrue(await ns["_motion_arm"]("watchdog"))
+        self.assertEqual(
+            [c[0] for c in calls if c[0] in ("reconnect", "command")],
+            ["reconnect", "command"],
+        )
         self.assertEqual(ns["watchdog_state"]["last_escalation"], self.NOW)
         self.assertEqual(ns["watchdog_state"]["counts"], {"cloud_stall": 1})
 
@@ -630,7 +707,8 @@ class TheTripOf20261121(unittest.IsolatedAsyncioTestCase):
             time=SimpleNamespace(time=lambda: clock["now"]), vin="TESTVIN", entry=object(),
             refresh_state={}, coordinator=coord, mqtt_client=mqtt,
             watchdog_state={"tick_count": 0, "last_reconnect": 0.0, "last_escalation": 0.0,
-                "escalations": 0, "day": local_day(clock["now"]), "counts": {}, "refused_at": {}},
+                "escalations": 0, "day": local_day(clock["now"]), "counts": {}, "refused_at": {},
+                "cloud_stall_reconnect_at": 0.0},
             dt_util=SimpleNamespace(now=lambda: datetime.fromtimestamp(clock["now"], timezone.utc)),
             SILENCE_THRESHOLD=300, RECONNECT_BACKOFF=600, PARKED_RECONNECT_BACKOFF=1800,
             hass=SimpleNamespace(async_add_executor_job=executor),
