@@ -540,6 +540,74 @@ class TestCloudStallEscalation(unittest.TestCase):
         )
 
 
+PARKED_LOCKED = (True, True)
+
+
+class TestTheUploadAfterLocking(unittest.TestCase):
+    """Whatever arms on lock (X-Guard) reaches Home Assistant only in a full frame."""
+
+    def test_the_bounds_are_the_documented_ones(self):
+        self.assertEqual(policy.LOCK_SETTLE_DELAY_SECONDS, 3 * MINUTE)
+        self.assertEqual(policy.LOCK_SETTLE_AWAKE_SECONDS, 6 * MINUTE)
+        self.assertEqual(policy.LOCK_SETTLE_PER_DAY, 8)
+
+    def test_a_lock_reported_with_fresh_data_is_still_awake_at_the_upload(self):
+        self.assertGreater(
+            policy.LOCK_SETTLE_AWAKE_SECONDS, policy.LOCK_SETTLE_DELAY_SECONDS
+        )
+
+    def test_the_eighth_upload_of_a_day_is_the_last(self):
+        self.assertTrue(policy.daily_cap_allows("parked_lock", {"parked_lock": 7}))
+        self.assertFalse(policy.daily_cap_allows("parked_lock", {"parked_lock": 8}))
+
+    def test_it_neither_spends_nor_needs_the_parked_wakes(self):
+        self.assertTrue(policy.daily_cap_allows("stall", {"parked_lock": 8}))
+        self.assertTrue(policy.daily_cap_allows("cold_start", {"parked_lock": 8}))
+        self.assertTrue(
+            policy.daily_cap_allows(
+                "parked_lock", {"stall": 2, "cold_start": 2, "motion": 24}
+            )
+        )
+
+    def test_parking_and_locking_from_a_known_state_schedules_it(self):
+        for previous in ((True, False), (False, True), (False, False), (True, None)):
+            with self.subTest(previous=previous):
+                self.assertEqual(
+                    policy.lock_settle_step(previous, PARKED_LOCKED, restored=False),
+                    (PARKED_LOCKED, "schedule"),
+                )
+
+    def test_the_first_pair_is_only_a_baseline(self):
+        self.assertEqual(
+            policy.lock_settle_step(None, PARKED_LOCKED, restored=False),
+            (PARKED_LOCKED, None),
+        )
+
+    def test_a_restored_cache_is_not_a_baseline(self):
+        """It can be hours old: the first live pair must not be compared with it."""
+        self.assertEqual(
+            policy.lock_settle_step((True, False), PARKED_LOCKED, restored=True),
+            (None, None),
+        )
+        self.assertEqual(
+            policy.lock_settle_step(None, (True, False), restored=True), (None, None)
+        )
+
+    def test_staying_parked_and_locked_schedules_nothing_new(self):
+        self.assertEqual(
+            policy.lock_settle_step(PARKED_LOCKED, PARKED_LOCKED, restored=False),
+            (PARKED_LOCKED, None),
+        )
+
+    def test_unlocking_or_leaving_p_cancels_it(self):
+        for current in ((True, False), (False, True), (None, True), (True, None)):
+            with self.subTest(current=current):
+                self.assertEqual(
+                    policy.lock_settle_step(PARKED_LOCKED, current, restored=False),
+                    (current, "cancel"),
+                )
+
+
 class TestTheCallSiteAsksEveryQuestion(unittest.TestCase):
     def test_the_watchdog_asks_every_question_it_has(self):
         """Pinned at the call site: the sleeping-car rule is never replaced.
