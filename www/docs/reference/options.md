@@ -546,6 +546,8 @@ have a source, and so "what wakes my car?" has one answer in one place.
 | Unbroken silence before an escalating force-upload | `1800 s` (30 min) |
 | Minimum gap between escalating force-uploads | `43200 s` (12 h) |
 | Minimum gap between force-upload escalations justified by motion (the last state said the car was moving, so it cannot be woken) | `300 s` (5 min), one per episode of motion, and 24 a day |
+| Delay from the car reading parked (P) and locked to the `parked_lock` force-upload | `180 s` (3 min), 8 a day |
+| Oldest last accepted state that still lets the `parked_lock` force-upload go out (older: the car may be asleep, and it is skipped) | `360 s` (6 min) |
 | Quiet CONNECT grace after a session takeover (a renewal login) | `300 s` |
 | Settle window after the integration's own reconnect | `120 s` |
 | Settle retry delays | `10 s`, `20 s` |
@@ -555,7 +557,10 @@ have a source, and so "what wakes my car?" has one answer in one place.
 unless the car is already charging or driving. A sleeping car is only ever woken
 by one of three actions, all gated by `allow_wake`: the cold-start snapshot on a
 Home Assistant start, the 30-minute silence escalation (capped at one per 12 h),
-and an explicit press of `button.xpeng_<vehicle>_wake_vehicle`.
+and an explicit press of `button.xpeng_<vehicle>_wake_vehicle`. `allow_wake` also
+gates the `parked_lock` force-upload, 3 minutes after the car parks and locks.
+It goes only to a car that sent a state in the last 6 minutes, so the car is
+normally still awake, and it never spends the parked-car wakes.
 
 See also [Services](./services) for the commands that act on the car, and
 [App options](./app-options) for the two companion apps.
