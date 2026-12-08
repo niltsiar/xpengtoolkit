@@ -27,7 +27,12 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _component  # noqa: E402
 import test_command_state_merge as _csm  # noqa: E402,F401
 import test_energy_guard as _eg  # noqa: E402
-from test_startup_watchdog import SOURCE, WatchdogHarness, watchdog_policy  # noqa: E402
+from test_startup_watchdog import (  # noqa: E402
+    SOURCE,
+    WatchdogHarness,
+    polling_sensors,
+    watchdog_policy,
+)
 
 _component.assert_is_default_target()
 
@@ -297,6 +302,31 @@ class TheTriggerIsTheLockItself(ParkedLockHarness):
         await self.elapse(180)
         self.assertEqual(self.uploads(), [UPLOAD])
 
+    async def test_a_model_without_x_guard_is_not_scheduled(self):
+        coord = self.car()
+        coord.vehicle_hardware = {"AVM": False}
+        coord.set_vehicle_data(_frame(UNLOCKED))
+        with self.assertLogs("xpeng.test", level="DEBUG") as logs:
+            coord.set_vehicle_data(_frame(LOCKED))
+        self.assertIn("no X-Guard", logs.output[0])
+        self.assertFalse([r for r in logs.records if r.levelno >= logging.INFO])
+        self.assertEqual(self.timers, [])
+
+    async def test_the_lock_and_a_cancel_are_logged(self):
+        coord = self.car()
+        coord.set_vehicle_data(_frame(UNLOCKED))
+        with self.assertLogs("xpeng.test", level="INFO") as logs:
+            coord.set_vehicle_data(_frame(LOCKED))
+            coord.set_vehicle_data(_frame(UNLOCKED))
+        self.assertEqual(len(logs.records), 2)
+        self.assertIn("parked_lock force upload due in 180s", logs.output[0])
+        self.assertIn("cancelled", logs.output[1])
+        coord.set_vehicle_data(_frame(LOCKED))
+        coord.set_vehicle_data(_frame(LOCKED))
+        await self.elapse(180)
+        with self.assertNoLogs("xpeng.test", level="INFO"):
+            coord.set_vehicle_data(_frame(UNLOCKED))
+
     async def test_a_car_that_drives_off_locked_is_not_asked(self):
         coord = self.locked()
         coord.set_vehicle_data(_frame(LOCKED, parked=False))
@@ -335,11 +365,6 @@ class TheUploadIsRefused(ParkedLockHarness):
         self.assertIn("reason=parked_lock cause=unlocked", logs.output[0])
         self.assertEqual(self.uploads(), [])
 
-    async def test_a_model_without_x_guard_is_not_asked(self):
-        coord = self.locked()
-        coord.vehicle_hardware = {"AVM": False}
-        await self.refused("sentinel")
-
     async def test_a_disconnected_client_sends_nothing(self):
         self.locked(connected=False)
         await self.refused("disconnected")
@@ -354,6 +379,20 @@ class TheUploadIsRefused(ParkedLockHarness):
         self.locked(counts={"parked_lock": 8})
         await self.refused("cap")
         self.assertEqual(self.ns["watchdog_state"]["counts"], {"parked_lock": 8})
+
+
+class ThePollingStatusCountsThem(WatchdogHarness):
+    async def test_the_uploads_after_locking_have_their_own_count(self):
+        ns, _, _ = self.build(counts={"parked_lock": 2})
+        with self.assertLogs("xpeng.test", level="INFO"):
+            await ns["_force_upload"]("parked_lock")
+        coordinator = ns["coordinator"]
+        coordinator.poll_status = dict(self.poll, mqtt_connected=True)
+        coordinator.last_motion_evidence_at = 0.0
+        sensors = polling_sensors()
+        attrs = sensors.XPengPollingStatusSensor(coordinator).extra_state_attributes
+        self.assertEqual(attrs["parked_lock_uploads_today"], 3)
+        self.assertEqual(attrs["parked_wakes_today"], 0)
 
 
 if __name__ == "__main__":

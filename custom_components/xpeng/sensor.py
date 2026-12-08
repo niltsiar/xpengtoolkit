@@ -597,6 +597,9 @@ class XPengPollingStatusSensor(XPengPolledSensor):
         attrs["force_uploads_today"] = int(status.get("force_uploads_today") or 0)
         attrs["parked_wakes_today"] = int(status.get("parked_wakes_today") or 0)
         attrs["motion_arms_today"] = int(status.get("motion_arms_today") or 0)
+        attrs["parked_lock_uploads_today"] = int(
+            status.get("parked_lock_uploads_today") or 0
+        )
         attrs["cloud_stall_uploads_today"] = int(
             status.get("cloud_stall_uploads_today") or 0
         )
