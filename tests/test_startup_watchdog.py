@@ -201,11 +201,14 @@ class WatchdogHarness(unittest.IsolatedAsyncioTestCase):
     def build(self, *, parked=True, charging=False, connected=True, stale=350,
               motion_age=None, can_wake=True, park_during_save=False,
               energy_age=None, hint=False, last_reconnect_age=None, counts=None,
-              motion_evidence=False):
-        """The real tick and arm closures, with a car and a clock around them."""
+              motion_evidence=False, extra=()):
+        """The real tick and arm closures, with a car and a clock around them.
+
+        ``extra`` names more closures to run in the same namespace.
+        """
         clock = {"now": self.NOW}
         calls = []
-        ns = functions("_silence_watchdog", *ARM_FUNCTIONS)
+        ns = functions("_silence_watchdog", *ARM_FUNCTIONS, *extra)
         policy = watchdog_policy()
         async def executor(fn, *args):
             return fn(*args)
