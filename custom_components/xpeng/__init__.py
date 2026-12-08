@@ -22,21 +22,28 @@ from homeassistant.util import dt as dt_util
 from . import poll_status
 from .capture import open_recorder
 from .command_gate import policy_for_entry
+from .door_guard import lock_is_locked
 from .energy_guard import soc_of
 from .replay_guard import is_replay, odometer_from_state
 from .sentinel_guard import with_previous_unreported
+from .vehicle_capabilities import from_coordinator
 from .watchdog_policy import (
     ACTIVE_ENERGY_MAX_AGE_SECONDS,
     CAPPED_REASONS,
     ESCALATE_AFTER_SECONDS,
     ESCALATE_BACKOFF_SECONDS,
+    LOCK_SETTLE_AWAKE_SECONDS,
+    LOCK_SETTLE_DELAY_SECONDS,
     MOTION_ESCALATE_AFTER_SECONDS,
     MOTION_ESCALATE_BACKOFF_SECONDS,
     MOTION_EVIDENCE_MAX_AGE_SECONDS,
+    PARKED_AND_LOCKED,
     PARKED_WAKE_REASONS,
     REFUSAL_LOG_INTERVAL_SECONDS,
+    ParkedLock,
     counts_for_day,
     daily_cap_allows,
+    lock_settle_step,
     motion_refusal,
     should_escalate,
     should_escalate_cloud_stall,
@@ -1387,8 +1394,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         Every force-upload goes through here, so the counts and the daily caps
         see all of them. The caller decides whether it is allowed; ``reason`` is
-        one of ``cold_start``, ``stall``, ``cloud_stall``, ``motion``, ``active``
-        or ``user``. A publish that did not go out is logged but not counted.
+        one of ``cold_start``, ``stall``, ``cloud_stall``, ``motion``,
+        ``parked_lock``, ``active`` or ``user``. A publish that did not go out is
+        logged but not counted.
         """
         sent = bool(
             await hass.async_add_executor_job(
@@ -1450,6 +1458,80 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     else:
         _LOGGER.info("Reload while running — passive query only, not waking the car")
         await hass.async_add_executor_job(mqtt_client.send_query, vin)
+
+    # 5b. One force-upload LOCK_SETTLE_DELAY_SECONDS after the car reads parked
+    # and locked, for what arms on lock (X-Guard): only a full frame carries it.
+    # A coordinator listener sees the lock from every source: a pushed frame,
+    # the widget merge and the reply to a lock command.
+    lock_settle: dict[str, Any] = {"pair": None, "cancel": None}
+
+    def _parked_lock_pair() -> ParkedLock:
+        door = (
+            (coordinator.last_full_data or {})
+            .get("msg_content", {})
+            .get("instant", {})
+            .get("door", {})
+        )
+        return coordinator.vehicle_parked, lock_is_locked(
+            door.get("driver_door_lock_st")
+        )
+
+    def _cancel_lock_settle() -> None:
+        if lock_settle["cancel"]:
+            lock_settle["cancel"]()
+            lock_settle["cancel"] = None
+
+    def _on_parked_lock_update() -> None:
+        lock_settle["pair"], action = lock_settle_step(
+            lock_settle["pair"], _parked_lock_pair(), coordinator.state_is_restored
+        )
+        if action:
+            _cancel_lock_settle()
+        if action == "schedule":
+            lock_settle["cancel"] = async_call_later(
+                hass, LOCK_SETTLE_DELAY_SECONDS, _parked_lock_upload
+            )
+
+    async def _parked_lock_upload(_now: Any) -> None:
+        lock_settle["cancel"] = None
+        # The listener cancels on unlock, but one that lands while this job is
+        # already queued is only seen here.
+        parked, locked = _parked_lock_pair()
+        last_data = coordinator.last_data_timestamp
+        data_age = time.time() - last_data.timestamp() if last_data else None
+        counts = _counts_today()
+        if (parked, locked) != PARKED_AND_LOCKED:
+            _log_refusal(
+                "parked_lock", "unlocked",
+                f"parked={parked} locked={locked} when the upload was due",
+            )
+        elif from_coordinator(coordinator).support("sentinel") is False:
+            _log_refusal("parked_lock", "sentinel", "this model has no X-Guard")
+        elif data_age is None or data_age > LOCK_SETTLE_AWAKE_SECONDS:
+            _log_refusal(
+                "parked_lock", "asleep",
+                "no state accepted in the last "
+                f"{LOCK_SETTLE_AWAKE_SECONDS:.0f}s; the car may be asleep",
+            )
+        elif not mqtt_client.connected:
+            _log_refusal("parked_lock", "disconnected", "the MQTT client is down")
+        elif not coordinator.command_policy.can_wake():
+            _log_refusal(
+                "parked_lock", "can_wake",
+                "waking is disabled by the command permissions; sending a "
+                "passive query instead",
+            )
+            await hass.async_add_executor_job(mqtt_client.send_query, vin)
+        elif not daily_cap_allows("parked_lock", counts):
+            _log_refusal(
+                "parked_lock", "cap",
+                f"{counts.get('parked_lock', 0)} uploads after locking today",
+            )
+        else:
+            await _force_upload("parked_lock")
+
+    entry.async_on_unload(coordinator.async_add_listener(_on_parked_lock_update))
+    entry.async_on_unload(_cancel_lock_settle)
 
     # 6. Periodic MQTT query — adaptive by car state. The timer ticks every
     # scan_interval; what it sends depends on whether the car is active:
