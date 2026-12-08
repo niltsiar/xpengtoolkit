@@ -207,22 +207,24 @@ to seed the entity values, and the watchdog's stall and cloud-stall escalations
 below. They share one cap of two parked-car wakes a day. While the car is charging
 or a charging hint is active, the cloud stall has its own cap of 4 a day instead.
 
-The integration sends one force-upload, reason `parked_lock`, 3 minutes after the
-driver lock changes from unlocked to locked. Only a full frame carries the `ext`
-block, a parked car does not send one on its own, and the next one can be hours
-away, so a state that arms on lock (X-Guard) otherwise stays out of Home
-Assistant. The lock can
-arrive in a pushed frame, a widget read or the reply to a lock command. The
-force-upload goes out only when the car is still in P and the integration has
-accepted a pushed state after the lock, which proves the car is still awake. A
-widget read does not count, and a parked car can send nothing else for an hour.
-So when no such state has arrived after the 3 minutes, the integration sends one
-passive query (it cannot wake the car) and waits up to `parked_scan_interval`
-plus 5 minutes for an accepted state, then sends the force-upload. A car that
-only answers with a stub gets nothing. An unlock before the upload cancels it. A
-model without X-Guard never schedules it, and a state restored from disk at
-startup never counts as the state before the lock. It has a cap of 8 a day and
-never spends the parked-car wakes.
+The integration sends one force-upload, reason `parked_lock`, after the driver
+lock changes from unlocked to locked. Only a full frame carries the `ext` block, a
+parked car does not send one on its own, and the next one can be hours away, so a
+state that arms on lock (X-Guard) otherwise stays out of Home Assistant. The lock
+can arrive in a pushed frame, a widget read or the reply to a lock command. When
+the upload is due, 3 minutes after the lock, the integration sends one passive
+query (it cannot wake the car), but only while the MQTT client is connected. The
+force-upload goes out only when the integration then accepts a pushed state that
+the car sent after that moment, and the car is still in P. A state from before
+that moment does not count, and a widget read never counts. The integration waits
+up to `parked_scan_interval` plus 5 minutes for that state, then drops the upload.
+A car that only answers with a stub gets nothing. An unlock before the upload
+cancels it. A model without X-Guard never schedules it, and neither does an
+install with **Allow wake** off. A state restored from disk at startup never
+counts as the state before the lock: after such a restart, a lock seen only in a
+widget read is ignored until the first pushed state arrives. That upload is
+missed, and the car is not woken. It has a cap of 8 a day and never spends the
+parked-car wakes.
 The log shows `Driver lock locked: parked_lock force upload due in 180s`, then
 `Force upload: reason=parked_lock sent=True`; the next `Full state:` line carries
 the `ext` block with `soldier_camera_status`, the X-Guard state.
@@ -284,7 +286,7 @@ polling status sensor reports `force_uploads_today`, `parked_wakes_today`,
 `last_motion_evidence`. A
 refused force-upload is logged at WARNING with its cause (`cap`, `can_wake` or
 `backoff`; for `parked_lock` also `unlocked` or `disconnected`), once per 10
-minutes of continuous refusal. A `parked_lock` that finds no newer state
+minutes of continuous refusal. A `parked_lock` that gets no state after its query
 (`asleep`) or a car out of P (`not_parked`) is logged at DEBUG, because both are
 expected outcomes.
 
@@ -1234,7 +1236,8 @@ code and a test fails if the two disagree.
 **Allow wake** is a separate toggle. Waking a sleeping car costs a little of its 12V
 battery and is only used to pull a fresh full state; with it off the integration is
 strictly passive and sends queries only, at the price of staler sensors. The internal
-watchdog honours it too, degrading to a passive query instead of a force-upload.
+watchdog honours it too, degrading to a passive query instead of a force-upload, and
+a lock schedules no `parked_lock` force-upload and no query for it.
 
 **Window and charge-port controls are separate.** Window opening vents. The
 0.6.26 release uses the official app's service-12 close command. A P7+ owner

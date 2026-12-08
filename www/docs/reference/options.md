@@ -547,7 +547,7 @@ have a source, and so "what wakes my car?" has one answer in one place.
 | Minimum gap between escalating force-uploads | `43200 s` (12 h) |
 | Minimum gap between force-upload escalations justified by motion (the last state said the car was moving, so it cannot be woken) | `300 s` (5 min), one per episode of motion, and 24 a day |
 | Delay from the driver lock changing to locked to the `parked_lock` force-upload | `180 s` (3 min), 8 a day |
-| Wait for a state accepted after the lock (proof that the car is awake) after the one passive query the `parked_lock` force-upload sends without it; then the upload is dropped | `parked_scan_interval` + `300 s` |
+| Wait for a state the car sent after the `parked_lock` force-upload was due, after the one passive query sent at that moment (only while the MQTT client is connected); then the upload is dropped | `parked_scan_interval` + `300 s` |
 | Quiet CONNECT grace after a session takeover (a renewal login) | `300 s` |
 | Settle window after the integration's own reconnect | `120 s` |
 | Settle retry delays | `10 s`, `20 s` |
@@ -558,10 +558,11 @@ unless the car is already charging or driving. A sleeping car is only ever woken
 by one of three actions, all gated by `allow_wake`: the cold-start snapshot on a
 Home Assistant start, the 30-minute silence escalation (capped at one per 12 h),
 and an explicit press of `button.xpeng_<vehicle>_wake_vehicle`. `allow_wake` also
-gates the `parked_lock` force-upload, 3 minutes after the driver lock locks. It
-goes out only once the car, still in P, has sent a state after the lock (it asks
-with one passive query when none has come), so the car is normally still awake,
-and it never spends the parked-car wakes.
+gates the `parked_lock` force-upload: with it off, a lock schedules nothing. With it
+on, 3 minutes after the driver lock locks, the integration sends one passive query
+while the MQTT client is connected. The force-upload goes out only once the car,
+still in P, answers with a state sent after that moment, so it goes only to a car
+that has just sent a state, and it never spends the parked-car wakes.
 
 See also [Services](./services) for the commands that act on the car, and
 [App options](./app-options) for the two companion apps.
