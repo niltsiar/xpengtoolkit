@@ -224,12 +224,11 @@ CLOUD_STALL_CHARGING_PER_DAY: int = 4
 #: frame (``instant.ext``), and a parked car does not send one on its own:
 #: measured on a G6 on firmware 5.12, the next full frame came 12 h later.
 LOCK_SETTLE_DELAY_SECONDS: float = 3 * 60
-#: The upload needs a state accepted after the lock, as proof that the car is
-#: still awake. The lock frame cannot be the proof (it stamps the data clock
-#: itself), and a parked car's widget frames do not stamp it: measured on a G6
-#: on firmware 5.12, only the answers to the passive queries did. So without
-#: proof at the delay the upload sends one passive query and waits one
-#: ``parked_scan_interval`` plus this margin for an accepted state.
+#: When the upload is due it sends one passive query and goes out only on a
+#: state accepted after that moment, waiting one ``parked_scan_interval`` plus
+#: this margin. The lock frame stamps the data clock itself, and a parked car's
+#: widget frames do not stamp it: measured on a G6 on firmware 5.12, only the
+#: answers to the passive queries did.
 LOCK_SETTLE_ANSWER_MARGIN_SECONDS: float = 5 * 60
 #: Bounds a lock/unlock loop.
 LOCK_SETTLE_PER_DAY: int = 8

@@ -1461,9 +1461,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # 5b. One force-upload LOCK_SETTLE_DELAY_SECONDS after the driver lock reads
     # locked, for what arms on lock (X-Guard): only a full frame carries it. A
     # coordinator listener sees the lock from every source: a pushed frame, the
-    # widget merge and the reply to a lock command. It is sent only once a state
-    # accepted after the lock shows the car is still awake; without one, the car
-    # is asked passively first.
+    # widget merge and the reply to a lock command. When the upload is due it
+    # sends one passive query, and it goes out only on a state the car sent after
+    # that moment.
     lock_settle: dict[str, Any] = {
         "locked": None, "stamp": None, "waiting": False, "cancel": None,
     }
@@ -1477,11 +1477,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
         return lock_is_locked(door.get("driver_door_lock_st"))
 
-    def _awake_since_lock() -> bool:
+    def _state_since_due() -> bool:
         stamp = coordinator.last_data_timestamp
-        return stamp is not None and (
-            lock_settle["stamp"] is None or stamp > lock_settle["stamp"]
-        )
+        return stamp is not None and stamp > lock_settle["stamp"]
 
     def _cancel_lock_settle() -> None:
         lock_settle["waiting"] = False
@@ -1506,23 +1504,40 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     "model has no X-Guard"
                 )
                 return
-            lock_settle["stamp"] = coordinator.last_data_timestamp
+            if not coordinator.command_policy.can_wake():
+                _LOGGER.debug(
+                    "Driver lock locked: no parked_lock force upload, waking "
+                    "is disabled by the command permissions"
+                )
+                return
             lock_settle["cancel"] = async_call_later(
-                hass, LOCK_SETTLE_DELAY_SECONDS, _parked_lock_upload
+                hass, LOCK_SETTLE_DELAY_SECONDS, _parked_lock_due
             )
             _LOGGER.info(
                 "Driver lock locked: parked_lock force upload due in %.0fs; "
-                "without a newer state by then it asks the car passively and "
-                "sends once the car answers with a state",
+                "then it asks the car passively and sends once the car "
+                "answers with a state",
                 LOCK_SETTLE_DELAY_SECONDS,
             )
-        elif lock_settle["waiting"] and _awake_since_lock():
+        elif lock_settle["waiting"] and _state_since_due():
             _cancel_lock_settle()
             lock_settle["cancel"] = async_call_later(hass, 0, _parked_lock_upload)
 
+    async def _parked_lock_due(_now: Any) -> None:
+        # Anchored on the clock the coordinator stamps accepted states with. The
+        # wait starts before the query, so an answer during it is not missed.
+        lock_settle["stamp"] = datetime.now(timezone.utc)
+        lock_settle["waiting"] = True
+        lock_settle["cancel"] = async_call_later(
+            hass,
+            parked_scan_interval + LOCK_SETTLE_ANSWER_MARGIN_SECONDS,
+            _parked_lock_give_up,
+        )
+        if mqtt_client.connected:
+            await hass.async_add_executor_job(mqtt_client.send_query, vin)
+
     async def _parked_lock_upload(_now: Any) -> None:
         lock_settle["cancel"] = None
-        lock_settle["waiting"] = False
         counts = _counts_today()
         # The listener cancels on unlock, but one that lands while this job is
         # already queued is only seen here.
@@ -1530,16 +1545,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             _log_refusal(
                 "parked_lock", "unlocked", "the car unlocked before the upload"
             )
-        elif not _awake_since_lock():
-            # Waiting before the query, so an answer during it is not missed.
-            lock_settle["waiting"] = True
-            lock_settle["cancel"] = async_call_later(
-                hass,
-                parked_scan_interval + LOCK_SETTLE_ANSWER_MARGIN_SECONDS,
-                _parked_lock_give_up,
-            )
-            if mqtt_client.connected:
-                await hass.async_add_executor_job(mqtt_client.send_query, vin)
         elif coordinator.vehicle_parked is not True:
             _LOGGER.debug(
                 "Force upload refused: reason=parked_lock cause=not_parked "
@@ -1547,13 +1552,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             )
         elif not mqtt_client.connected:
             _log_refusal("parked_lock", "disconnected", "the MQTT client is down")
-        elif not coordinator.command_policy.can_wake():
-            _log_refusal(
-                "parked_lock", "can_wake",
-                "waking is disabled by the command permissions; sending a "
-                "passive query instead",
-            )
-            await hass.async_add_executor_job(mqtt_client.send_query, vin)
         elif not daily_cap_allows("parked_lock", counts):
             _log_refusal(
                 "parked_lock", "cap",
