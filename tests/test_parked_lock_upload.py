@@ -51,7 +51,7 @@ FUNCTIONS = (
 )
 POLICY_NAMES = (
     "LOCK_SETTLE_DELAY_SECONDS",
-    "LOCK_SETTLE_WINDOW_SECONDS",
+    "LOCK_SETTLE_ANSWER_MARGIN_SECONDS",
     "lock_settle_step",
 )
 LOCKED, UNLOCKED = 1, 0
@@ -75,7 +75,7 @@ class ParkedLockHarness(WatchdogHarness):
         # The coordinator stamps accepted frames with the real clock.
         self.NOW = time.time()
 
-    def car(self, *, restored=False, **kwargs):
+    def car(self, *, restored=False, parked_scan_interval=3600, **kwargs):
         ns, calls, clock = self.build(extra=FUNCTIONS, **kwargs)
         self.clock = clock
         policy = watchdog_policy()
@@ -104,6 +104,7 @@ class ParkedLockHarness(WatchdogHarness):
             lock_is_locked=door_guard.lock_is_locked,
             from_coordinator=vehicle_capabilities.from_coordinator,
             lock_settle={"locked": None, "stamp": None, "waiting": False, "cancel": None},
+            parked_scan_interval=parked_scan_interval,
             **{name: getattr(policy, name) for name in POLICY_NAMES},
         )
         self.ns, self.calls = ns, calls
@@ -215,23 +216,88 @@ class TheLockIsSeenFromEverySource(ParkedLockHarness):
 
 
 class TheCarMustProveItIsAwake(ParkedLockHarness):
-    """The lock frame stamps the data clock itself, so only a later state proves anything."""
+    """Only a state accepted after the lock proves the car is awake.
 
-    async def test_a_car_that_sends_nothing_after_the_lock_is_left_asleep(self):
+    The lock frame stamps the data clock itself, and a parked car's widget
+    frames do not stamp it at all: on a G6 on firmware 5.12 only the answers to
+    the passive queries did. So without proof the upload asks once, passively.
+    """
+
+    def widget_lock(self, coord):
+        coord.last_energy_data_timestamp = _ago(3600)
+        coord.door_data_timestamp = _ago(4 * 3600)
+        coord.observe_widget_soc = lambda widget: None  # the drain estimate
+        coord.xos_version = coord.vehicle_image_url = coord.vehicle_type_code = None
+        coord.set_rest_data(
+            {
+                "widget_state": {
+                    "odometer": {"total_mileage": 62234},
+                    "charge": {"battery_soc": 49},
+                    "door": {"driver_door_lock_st": LOCKED},
+                }
+            }
+        )
+
+    async def test_without_proof_it_asks_once_passively_and_does_not_upload(self):
         coord = self.car()
         coord.set_vehicle_data(_frame(UNLOCKED))
         coord.set_vehicle_data(_frame(LOCKED))
         await self.elapse(180)
+        self.assertEqual(len(self.queries()), 1)
         self.assertEqual(self.uploads(), [])
-        await self.skipped_quietly(420, "asleep")
-        self.assertEqual(self.live_timers(), [])
 
-    async def test_a_state_after_the_delay_sends_at_once(self):
+    async def test_the_answer_forty_minutes_later_sends_the_upload(self):
+        coord = self.car()
+        coord.set_vehicle_data(_frame(UNLOCKED))
+        self.widget_lock(coord)
+        await self.elapse(180)
+        await self.elapse(40 * 60)
+        self.assertEqual(self.uploads(), [])
+        coord.set_vehicle_data(_frame(LOCKED))
+        await self.elapse(0)
+        self.assertEqual(self.uploads(), [UPLOAD])
+        self.assertEqual(len(self.queries()), 1)
+
+    async def test_an_answer_that_lands_while_the_query_is_sent_counts(self):
         coord = self.car()
         coord.set_vehicle_data(_frame(UNLOCKED))
         coord.set_vehicle_data(_frame(LOCKED))
-        await self.elapse(300)
-        self.assertEqual(self.uploads(), [])
+        self.ns["mqtt_client"].send_query = (
+            lambda *args: coord.set_vehicle_data(_frame(LOCKED))
+        )
+        await self.elapse(180)
+        self.assertEqual(self.uploads(), [UPLOAD])
+
+    async def test_a_car_that_only_answers_with_stubs_is_left_asleep(self):
+        coord = self.car()
+        coord.set_vehicle_data(_frame(UNLOCKED))
+        self.widget_lock(coord)
+        await self.elapse(180)
+        await self.elapse(3600 + 300 - 1)
+        self.assertEqual(len(self.live_timers()), 1, "still waiting")
+        await self.skipped_quietly(1, "asleep")
+        self.assertEqual(self.live_timers(), [])
+        coord.set_vehicle_data(_frame(LOCKED))
+        await self.elapse(0)
+        self.assertEqual(self.uploads(), [], "an answer after the window is too late")
+
+    async def test_the_window_follows_the_parked_query_interval(self):
+        coord = self.car(parked_scan_interval=1800)
+        coord.set_vehicle_data(_frame(UNLOCKED))
+        coord.set_vehicle_data(_frame(LOCKED))
+        await self.elapse(180)
+        await self.elapse(35 * 60 - 1)
+        self.assertEqual(len(self.live_timers()), 1)
+        await self.skipped_quietly(1, "asleep")
+
+    async def test_a_disconnected_client_does_not_query_but_still_waits(self):
+        coord = self.car(connected=False)
+        coord.set_vehicle_data(_frame(UNLOCKED))
+        coord.set_vehicle_data(_frame(LOCKED))
+        await self.elapse(180)
+        self.assertEqual(self.queries(), [])
+        self.ns["mqtt_client"].connected = True
+        await self.elapse(30 * 60)
         coord.set_vehicle_data(_frame(LOCKED))
         await self.elapse(0)
         self.assertEqual(self.uploads(), [UPLOAD])
@@ -248,32 +314,6 @@ class TheCarMustProveItIsAwake(ParkedLockHarness):
         self.assertEqual(self.uploads(), [], "the new lock waits its own delay")
         await self.elapse(180)
         self.assertEqual(self.uploads(), [UPLOAD])
-
-    async def test_a_state_after_the_window_sends_nothing(self):
-        coord = self.car()
-        coord.set_vehicle_data(_frame(UNLOCKED))
-        coord.set_vehicle_data(_frame(LOCKED))
-        await self.elapse(600)
-        coord.set_vehicle_data(_frame(LOCKED))
-        await self.elapse(0)
-        self.assertEqual(self.uploads(), [])
-
-    async def test_a_lock_seen_only_by_the_widget_while_the_car_sleeps_sends_nothing(self):
-        coord = self.car()
-        coord.set_vehicle_data(_frame(UNLOCKED))
-        coord.last_energy_data_timestamp = _ago(3600)
-        coord.door_data_timestamp = _ago(4 * 3600)
-        coord.observe_widget_soc = lambda widget: None
-        coord.xos_version = coord.vehicle_image_url = coord.vehicle_type_code = None
-        widget = {
-            "odometer": {"total_mileage": 62234},
-            "charge": {"battery_soc": 49},
-            "door": {"driver_door_lock_st": LOCKED},
-        }
-        coord.set_rest_data({"widget_state": widget})
-        coord.set_rest_data({"widget_state": widget})
-        await self.elapse(600)
-        self.assertEqual(self.uploads(), [])
 
 
 class TheTriggerIsTheLockItself(ParkedLockHarness):

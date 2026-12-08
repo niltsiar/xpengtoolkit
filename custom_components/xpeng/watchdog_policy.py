@@ -225,10 +225,12 @@ CLOUD_STALL_CHARGING_PER_DAY: int = 4
 #: on a G6 on firmware 5.12, the next full frame came 12 h later.
 LOCK_SETTLE_DELAY_SECONDS: float = 3 * 60
 #: The upload needs a state accepted after the lock, as proof that the car is
-#: still awake; without one by this long after the lock it is dropped. The lock
-#: frame cannot be the proof: it stamps the data clock itself. Ten minutes
-#: covers the 5-minute cadence of a parked car's partials.
-LOCK_SETTLE_WINDOW_SECONDS: float = 10 * 60
+#: still awake. The lock frame cannot be the proof (it stamps the data clock
+#: itself), and a parked car's widget frames do not stamp it: measured on a G6
+#: on firmware 5.12, only the answers to the passive queries did. So without
+#: proof at the delay the upload sends one passive query and waits one
+#: ``parked_scan_interval`` plus this margin for an accepted state.
+LOCK_SETTLE_ANSWER_MARGIN_SECONDS: float = 5 * 60
 #: Bounds a lock/unlock loop.
 LOCK_SETTLE_PER_DAY: int = 8
 

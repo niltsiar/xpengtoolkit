@@ -543,11 +543,6 @@ class TestCloudStallEscalation(unittest.TestCase):
 class TestTheUploadAfterLocking(unittest.TestCase):
     """Whatever arms on lock (X-Guard) reaches Home Assistant only in a full frame."""
 
-    def test_the_car_can_still_prove_it_is_awake_after_the_delay(self):
-        self.assertGreater(
-            policy.LOCK_SETTLE_WINDOW_SECONDS, policy.LOCK_SETTLE_DELAY_SECONDS
-        )
-
     def test_the_eighth_upload_of_a_day_is_the_last(self):
         self.assertTrue(policy.daily_cap_allows("parked_lock", {"parked_lock": 7}))
         self.assertFalse(policy.daily_cap_allows("parked_lock", {"parked_lock": 8}))
