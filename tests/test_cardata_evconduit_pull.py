@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -243,6 +244,50 @@ class SkipTest(PullTest):
         self.assertEqual(self.files(), [])
         with store.opened(self.store_path) as conn:
             self.assertEqual(len(store.trips_between(conn, VIN, 0, 2**40)), 1)
+
+
+class WatermarkTest(PullTest):
+    """The next listing must still hold every export not taken yet."""
+
+    def set_meta(self, key, value):
+        with store.opened(self.store_path) as conn:
+            store.set_meta(conn, key, value)
+
+    def test_an_older_export_that_failed_is_fetched_again(self):
+        self.server.rows = [
+            row("a", updated="2026-12-10T03:00:00Z"),
+            row("b", updated="2026-12-10T08:55:00Z"),
+        ]
+        self.server.broken_downloads["a"] = (b"", TimeoutError("read timed out"))
+        runner = self.runner()
+        runner.pull_evconduit()
+        self.assertEqual(self.meta("evconduit_watermark"), "2026-12-10T02:55:00Z")
+        del self.server.broken_downloads["a"]
+        runner.pull_evconduit()
+        self.assertEqual(self.server.downloads, ["a", "b", "a"])
+
+    def test_a_listing_that_ends_early_keeps_the_watermark(self):
+        self.set_meta("evconduit_watermark", "2026-12-01T00:00:00Z")
+        self.server.rows = [
+            row("a", updated="2026-12-10T10:00:00Z"),
+            row("b", updated="2026-12-10T11:00:00Z"),
+        ]
+        self.server.page_size = 1
+        self.server.broken_listings[1] = urllib.error.HTTPError(
+            "https://backend.test", 500, "Server Error", {}, io.BytesIO(b"{}")
+        )
+        result = self.runner().pull_evconduit()
+        self.assertEqual(result["error"], "HTTP 500")
+        self.assertEqual(self.meta("evconduit_watermark"), "2026-12-01T00:00:00Z")
+
+    def test_the_seen_list_keeps_the_newest_ids(self):
+        older = [f"z{n:03d}" for n in range(500)]
+        self.set_meta("evconduit_seen", json.dumps(older))
+        self.server.rows = [row("a")]
+        self.runner().pull_evconduit()
+        self.assertEqual(
+            json.loads(self.meta("evconduit_seen")), older[1:] + ["a"]
+        )
 
 
 class LeftoverTest(PullTest):

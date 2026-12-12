@@ -541,10 +541,11 @@ class CardataImporter:
                     days=cardata_evconduit.INITIAL_LOOKBACK_DAYS
                 )
                 watermark = start.strftime("%Y-%m-%dT%H:%M:%SZ")
+            # Insertion order, so the newest ids are the ones kept.
             try:
-                seen = set(json.loads(raw_seen))
+                seen = dict.fromkeys(json.loads(raw_seen))
             except (TypeError, ValueError):
-                seen = set()
+                seen = {}
         except Exception as err:  # noqa: BLE001 - store trouble is reported
             result["error"] = f"{type(err).__name__}: {err}"
             self._evconduit_last = {**result, "at": int(time.time())}
@@ -552,6 +553,8 @@ class CardataImporter:
 
         cursor: str | None = None
         seen_items: list[cardata_evconduit.ExportFile] = []
+        failed: list[cardata_evconduit.ExportFile] = []
+        complete = False
         for _ in range(cardata_evconduit.MAX_PAGES):
             try:
                 items, has_more, cursor = cardata_evconduit.fetch_page(
@@ -579,7 +582,7 @@ class CardataImporter:
                     except Exception:  # noqa: BLE001 - fall through and import
                         covered = False
                     if covered:
-                        seen.add(item.id)
+                        seen[item.id] = None
                         result["skipped"] += 1
                         continue
 
@@ -600,9 +603,11 @@ class CardataImporter:
                     os.replace(target, final)
                 except cardata_evconduit.EvconduitError as err:
                     result["error"] = str(err)
+                    failed.append(item)
                     continue
                 except OSError as err:
                     result["error"] = f"{type(err).__name__}: {err}"
+                    failed.append(item)
                     continue
                 finally:
                     try:
@@ -612,19 +617,29 @@ class CardataImporter:
 
                 # The normal import path, with GPS. EVConduit keeps the source.
                 self._process(final, keep_imported=False)
-                seen.add(item.id)
+                seen[item.id] = None
                 result["downloaded"] += 1
 
-            if not has_more or not cursor:
+            if not has_more:
+                complete = True
+                break
+            if not cursor:
                 break
 
-        new_watermark = cardata_evconduit.watermark_after(seen_items)
+        # The listing filters on updated_since, so the watermark must not pass
+        # an export that was not listed or not taken.
+        new_watermark = None
+        if complete:
+            stamps = [cardata_evconduit.watermark_after(seen_items)] + [
+                cardata_evconduit.watermark_after([item]) for item in failed
+            ]
+            new_watermark = min((stamp for stamp in stamps if stamp), default=None)
         try:
             with cardata_store.opened(self.store_path) as conn:
                 if new_watermark:
                     cardata_store.set_meta(conn, _WATERMARK_KEY, new_watermark)
                 cardata_store.set_meta(
-                    conn, _SEEN_KEY, json.dumps(sorted(seen)[-500:])
+                    conn, _SEEN_KEY, json.dumps(list(seen)[-500:])
                 )
         except Exception as err:  # noqa: BLE001
             result["error"] = result["error"] or f"{type(err).__name__}: {err}"
