@@ -385,10 +385,12 @@ class CardataImporter:
         tz: timezone,
         gps_db: str | None = None,
         gps_device: str | None = None,
+        directory_is_default: bool = False,
     ) -> None:
         self.store_path = store_path
         self.vin = vin
         self.directory = directory
+        self.directory_is_default = directory_is_default
         self.tz = tz
         self.gps_db = gps_db
         self.gps_device = gps_device
@@ -407,14 +409,20 @@ class CardataImporter:
     # lifecycle
 
     def start(self) -> None:
+        beside_database = os.path.join(os.path.dirname(self.store_path), "imports")
+        if self.directory_is_default and not os.path.ismount(
+            os.path.dirname(self.directory)
+        ):
+            # A Container install without a /share mount: a container running
+            # as root creates /share in its own layer, outside the config
+            # backup and gone with the next image.
+            self.directory = beside_database
         try:
             os.makedirs(self.directory, exist_ok=True)
         except OSError:
             # A Container install has no /share. Keep the feature working by
             # falling back beside the database, which is always writable.
-            self.directory = os.path.join(
-                os.path.dirname(self.store_path), "imports"
-            )
+            self.directory = beside_database
             os.makedirs(self.directory, exist_ok=True)
         os.makedirs(os.path.join(self.directory, "imported"), exist_ok=True)
         os.makedirs(os.path.join(self.directory, "failed"), exist_ok=True)

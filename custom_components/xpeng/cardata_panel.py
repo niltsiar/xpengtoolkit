@@ -73,7 +73,7 @@ async def async_register_panel(hass: HomeAssistant) -> None:
                 sidebar_icon=PANEL_ICON,
                 module_url=module_url,
                 config={},
-                require_admin=False,
+                require_admin=True,
                 embed_iframe=False,
             )
             state["panel_registered"] = True

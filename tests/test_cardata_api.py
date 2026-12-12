@@ -331,6 +331,35 @@ class PanelTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(REMOVED, [panel.PANEL_URL])
         self.assertFalse(self._shown(hass))
 
+    async def test_the_panel_is_for_administrators_only(self):
+        hass, (recording,) = self._hass(True)
+        hass.load(recording)
+        await panel.async_sync_panel(hass)
+        self.assertIs(PANELS[0]["require_admin"], True)
+
+
+class AdminOnlyTest(unittest.IsolatedAsyncioTestCase):
+    """Trips, charge locations and the VIN are location history."""
+
+    async def test_every_view_refuses_anyone_but_an_administrator(self):
+        from aiohttp import web
+
+        anonymous = _Request({})
+        del anonymous["hass_user"]
+        view_methods = [
+            (view_class, method)
+            for view_class in api.VIEWS
+            for method in ("get", "post")
+            if hasattr(view_class, method)
+        ]
+        self.assertGreaterEqual(len(view_methods), len(api.VIEWS))
+        for view_class, method in view_methods:
+            handler = getattr(view_class(_Hass()), method)
+            for request in (_Request({}, admin=False), anonymous):
+                with self.subTest(view=view_class.__name__, method=method):
+                    with self.assertRaises(web.HTTPForbidden):
+                        await handler(request)
+
 
 importlib.import_module("custom_components.xpeng.cardata_importer")
 

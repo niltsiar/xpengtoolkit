@@ -362,6 +362,37 @@ class AFreshBrokenFileTest(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(self.watch, "failed", "export.zip")))
 
 
+class DefaultFolderTest(unittest.TestCase):
+    """``/share`` outside a mount is the container's own layer: not backed up."""
+
+    def _start(self, *, default, mounted):
+        from unittest import mock
+
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        os.makedirs(f"{tmp}/db")
+        runner = importer.CardataImporter(
+            store_path=f"{tmp}/db/cardata.db", vin=VIN,
+            directory=f"{tmp}/share/xpeng-data", tz=timezone.utc,
+            directory_is_default=default,
+        )
+        with mock.patch.object(importer.os.path, "ismount", return_value=mounted):
+            runner.start()
+        runner.stop()
+        return tmp, runner.directory
+
+    def test_the_default_folder_moves_beside_the_database_without_a_mount(self):
+        tmp, directory = self._start(default=True, mounted=False)
+        self.assertEqual(directory, f"{tmp}/db/imports")
+
+    def test_the_default_folder_is_used_on_a_mounted_share(self):
+        tmp, directory = self._start(default=True, mounted=True)
+        self.assertEqual(directory, f"{tmp}/share/xpeng-data")
+
+    def test_a_folder_the_owner_set_is_kept(self):
+        tmp, directory = self._start(default=False, mounted=False)
+        self.assertEqual(directory, f"{tmp}/share/xpeng-data")
+
+
 class UploadLeftoversTest(unittest.TestCase):
     def test_start_removes_stale_upload_files_and_keeps_a_live_one(self):
         import time

@@ -6,7 +6,8 @@ no caching here, so what the panel shows is exactly what the store holds.
 
 All views require a Home Assistant session (``requires_auth``); there is no
 token of their own to leak, and the frontend calls them with the session it
-already has.
+already has. Every view also requires an administrator: trips, charge locations
+and the VIN are location history.
 """
 from __future__ import annotations
 
@@ -82,6 +83,12 @@ class _CardataView(HomeAssistantView):
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
 
+    @staticmethod
+    def _require_admin(request: web.Request) -> None:
+        user = request.get("hass_user")
+        if user is None or not getattr(user, "is_admin", False):
+            raise web.HTTPForbidden(reason="Administrator only")
+
     def _recorder(self, request: web.Request):
         recorder = recorder_for(self.hass)
         if recorder is None:
@@ -102,6 +109,7 @@ class CardataOverviewView(_CardataView):
     name = "api:xpeng:cardata:overview"
 
     async def get(self, request: web.Request) -> web.Response:
+        self._require_admin(request)
         recorder = self._recorder(request)
         days = _days(request, 30)
         payload = await self._read(self._overview, recorder, days)
@@ -146,6 +154,7 @@ class CardataTripsView(_CardataView):
     name = "api:xpeng:cardata:trips"
 
     async def get(self, request: web.Request) -> web.Response:
+        self._require_admin(request)
         recorder = self._recorder(request)
         trip_id = request.query.get("id", "").strip()
         days = _days(request, 90)
@@ -211,6 +220,7 @@ class CardataChargingView(_CardataView):
     name = "api:xpeng:cardata:charging"
 
     async def get(self, request: web.Request) -> web.Response:
+        self._require_admin(request)
         recorder = self._recorder(request)
         charge_id = request.query.get("id", "").strip()
         days = _days(request, 90)
@@ -269,6 +279,7 @@ class CardataBatteryView(_CardataView):
     name = "api:xpeng:cardata:battery"
 
     async def get(self, request: web.Request) -> web.Response:
+        self._require_admin(request)
         recorder = self._recorder(request)
         days = _days(request, 90)
         return web.json_response(await self._read(self._battery, recorder, days))
@@ -336,6 +347,7 @@ class CardataReportView(_CardataView):
     name = "api:xpeng:cardata:report"
 
     async def get(self, request: web.Request) -> web.Response:
+        self._require_admin(request)
         recorder = self._recorder(request)
         days = _days(request, 365)
         return web.json_response(await self._read(self._report, recorder, days))
@@ -365,6 +377,7 @@ class CardataMetaView(_CardataView):
     name = "api:xpeng:cardata:meta"
 
     async def get(self, request: web.Request) -> web.Response:
+        self._require_admin(request)
         recorder = recorder_for(self.hass)
         if recorder is None:
             return web.json_response({"enabled": False})
@@ -417,6 +430,7 @@ class CardataImportView(_CardataView):
     name = "api:xpeng:cardata:import"
 
     async def get(self, request: web.Request) -> web.Response:
+        self._require_admin(request)
         importer = importer_for(self.hass)
         if importer is None:
             return web.json_response({"enabled": False})
@@ -424,9 +438,7 @@ class CardataImportView(_CardataView):
         return web.json_response({"enabled": True, **stats})
 
     async def post(self, request: web.Request) -> web.Response:
-        user = request.get("hass_user")
-        if user is not None and not getattr(user, "is_admin", False):
-            raise web.HTTPForbidden(reason="Administrator only")
+        self._require_admin(request)
         importer = importer_for(self.hass)
         if importer is None:
             raise web.HTTPServiceUnavailable(reason="Local recording is not enabled")
@@ -501,9 +513,7 @@ class CardataImportScanView(_CardataView):
     name = "api:xpeng:cardata:import:scan"
 
     async def post(self, request: web.Request) -> web.Response:
-        user = request.get("hass_user")
-        if user is not None and not getattr(user, "is_admin", False):
-            raise web.HTTPForbidden(reason="Administrator only")
+        self._require_admin(request)
         importer = importer_for(self.hass)
         if importer is None:
             raise web.HTTPServiceUnavailable(reason="Local recording is not enabled")
@@ -518,9 +528,7 @@ class CardataGpsView(_CardataView):
     name = "api:xpeng:cardata:import:gps"
 
     async def post(self, request: web.Request) -> web.Response:
-        user = request.get("hass_user")
-        if user is not None and not getattr(user, "is_admin", False):
-            raise web.HTTPForbidden(reason="Administrator only")
+        self._require_admin(request)
         importer = importer_for(self.hass)
         if importer is None:
             raise web.HTTPServiceUnavailable(reason="Local recording is not enabled")
@@ -542,9 +550,7 @@ class CardataSettingsView(_CardataView):
     name = "api:xpeng:cardata:settings"
 
     async def post(self, request: web.Request) -> web.Response:
-        user = request.get("hass_user")
-        if user is not None and not getattr(user, "is_admin", False):
-            raise web.HTTPForbidden(reason="Administrator only")
+        self._require_admin(request)
 
         entry = next(
             iter(self.hass.config_entries.async_entries(DOMAIN)), None

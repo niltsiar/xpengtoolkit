@@ -2625,11 +2625,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     auto_refresh = (
         f"API (every {mqtt_refresh_interval}s)" if api_available else "disabled"
     )
-    # 10. The local XPENG Data panel. The panel and its API are registered
-    # unconditionally: recording is opt-in, and the panel's own empty state is
-    # how a fresh install turns it on. Registering them only when recording was
-    # already enabled left a new install with no sidebar entry at all - the one
-    # state in which the switch could never be reached.
+    # 10. The local XPENG Data panel. Its API views are registered always and
+    # answer "not enabled" while recording is off; the sidebar entry exists only
+    # while a loaded entry records. Recording is turned on in the options flow.
     cardata_enabled = bool(
         entry.options.get(CONF_CARDATA_ENABLED, DEFAULT_CARDATA_ENABLED)
     )
@@ -2691,16 +2689,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             )
             await recorder.async_start()
             hass.data[DOMAIN][entry.entry_id]["cardata"] = recorder
-            import_dir = str(
-                entry.options.get(CONF_CARDATA_IMPORT_DIR)
-                or DEFAULT_CARDATA_IMPORT_DIR
-            )
+            owner_import_dir = entry.options.get(CONF_CARDATA_IMPORT_DIR)
             gps_db = str(
                 entry.options.get(CONF_CARDATA_GPS_DB)
                 or _os.path.join(hass.config.config_dir, "gps", "gpslogger.db")
             )
             importer = CardataImporter(
-                store_path=store_path, vin=vin, directory=import_dir, tz=tz,
+                store_path=store_path, vin=vin,
+                directory=str(owner_import_dir or DEFAULT_CARDATA_IMPORT_DIR),
+                directory_is_default=not owner_import_dir, tz=tz,
                 gps_db=gps_db,
                 gps_device=str(entry.options.get(CONF_CARDATA_GPS_DEVICE) or "") or None,
             )

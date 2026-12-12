@@ -12,6 +12,10 @@ install there is no **XPENG Data** sidebar entry: open
 it records from that moment on. Turning recording off removes the sidebar entry
 again. Nothing else in the integration changes either way.
 
+The panel and its API are for administrators only. Trips, charge locations and
+the VIN are location history, so a user without admin rights (a wall tablet, a
+family account) gets no sidebar entry and a 403 from the API.
+
 ## What it records
 
 One row per state the integration accepts, throttled so a drive is not a million
@@ -80,6 +84,9 @@ the ZIP you already have.
 1. **Upload** it on the Backfill tab of the panel (max 250 MB).
 2. **Drop it in the watched folder**, default `/share/xpeng-data/`. The folder is
    scanned at startup and every 15 minutes, and a **Scan now** button forces it.
+   When `/share` is not a mount point (a Container install without a `/share`
+   volume), the default is `/config/xpeng-cardata/imports/` instead, so the files
+   stay in the config backup. A folder you set yourself is always kept.
 
 For a Google Drive archive, sync that folder into the watched path with any tool
 you already run, for example:

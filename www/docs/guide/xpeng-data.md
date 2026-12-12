@@ -15,6 +15,9 @@ recording off removes the entry again but keeps every trip, charge and sample
 already recorded; the car's entities are never affected. The setting is stored as
 `cardata_enabled`.
 
+The panel and its API are for administrators only, because trips, charge
+locations and the VIN are location history.
+
 ## What it records
 
 One row per accepted vehicle state, throttled by activity:
@@ -42,7 +45,9 @@ integration runs on is a shared user, and XPENG delivers the archive to the
 owner. The importer needs no XPENG login at all.
 
 Put the ZIP in the watched folder (`/share/xpeng-data` by default) or upload it
-on the **Backfill** tab. The importer:
+on the **Backfill** tab. When `/share` is not a mount point, the default folder is
+`/config/xpeng-cardata/imports` instead; a folder you set yourself is kept. The
+importer:
 
 * takes the newest export first and skips a file whose 31-day window already has
   25 or more archived days, so a Drive folder of daily rolling exports does not

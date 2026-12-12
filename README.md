@@ -340,7 +340,7 @@ relays this provider rather than talking to the car itself.
 throttled samples to a SQLite file under `/config/xpeng-cardata/`, derives trips,
 charging sessions, efficiency and monthly reports, and renders them in a panel
 shaped like the xpengcardata app. It is opt-in — enable **Local recording** in
-the integration's Configure dialog and the sidebar entry appears — and needs no
+the integration's Configure dialog and the sidebar entry appears for administrators — and needs no
 extra credentials and no cloud. A Data Act ZIP can be uploaded or dropped in a watched folder to
 backfill the period before recording began. See [docs/CARDATA.md](docs/CARDATA.md).
 
