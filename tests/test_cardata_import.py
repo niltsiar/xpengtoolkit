@@ -318,6 +318,10 @@ class WatcherTest(unittest.TestCase):
 class AFreshBrokenFileTest(unittest.TestCase):
     """A just-written ZIP that fails may still be arriving, so it stays in place."""
 
+    #: The corrupt byte sits 200 bytes after this text: here in the power member,
+    #: which the session parse reads.
+    CORRUPT_AFTER = b"timer,vin"
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.store_path = f"{self.tmp.name}/cardata.db"
@@ -325,7 +329,7 @@ class AFreshBrokenFileTest(unittest.TestCase):
         os.makedirs(self.watch)
         data = bytearray(export_zip())
         # One flipped byte in a stored member: still a zip, but its CRC fails.
-        data[data.index(b"timer,vin") + 200] ^= 0x01
+        data[data.index(self.CORRUPT_AFTER) + 200] ^= 0x01
         self.path = os.path.join(self.watch, "export.zip")
         with open(self.path, "wb") as handle:
             handle.write(bytes(data))
@@ -359,6 +363,12 @@ class AFreshBrokenFileTest(unittest.TestCase):
             self.runner._process(self.path)
         self.assertEqual(self._parses(), 1)
         self.assertTrue(os.path.isfile(os.path.join(self.watch, "failed", "export.zip")))
+
+
+class AFreshFileWithABrokenArchivePartTest(AFreshBrokenFileTest):
+    """Sessions import, the archive pass fails: the file is held the same way."""
+
+    CORRUPT_AFTER = b"timer,vin,ldcu"
 
 
 class DefaultFolderTest(unittest.TestCase):
