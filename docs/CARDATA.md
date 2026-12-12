@@ -84,8 +84,8 @@ the ZIP you already have.
 1. **Upload** it on the Backfill tab of the panel (max 250 MB).
 2. **Drop it in the watched folder**, default `/share/xpeng-data/`. The folder is
    scanned at startup and every 15 minutes, and a **Scan now** button forces it.
-   When `/share` is not a mount point (a Container install without a `/share`
-   volume), the default is `/config/xpeng-cardata/imports/` instead, so the files
+   When neither `/share` nor the folder itself is a mount point (a Container
+   install without such a volume), the default is `/config/xpeng-cardata/imports/` instead, so the files
    stay in the config backup. A folder you set yourself is always kept.
 
 For a Google Drive archive, sync that folder into the watched path with any tool

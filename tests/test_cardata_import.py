@@ -365,31 +365,37 @@ class AFreshBrokenFileTest(unittest.TestCase):
 class DefaultFolderTest(unittest.TestCase):
     """``/share`` outside a mount is the container's own layer: not backed up."""
 
-    def _start(self, *, default, mounted):
+    def _start(self, *, default, mounted=()):
+        """Start with *mounted* (paths under the temp dir) as mount points."""
         from unittest import mock
 
         tmp = self.enterContext(tempfile.TemporaryDirectory())
+        mounts = {f"{tmp}/{path}" for path in mounted}
         os.makedirs(f"{tmp}/db")
         runner = importer.CardataImporter(
             store_path=f"{tmp}/db/cardata.db", vin=VIN,
             directory=f"{tmp}/share/xpeng-data", tz=timezone.utc,
             directory_is_default=default,
         )
-        with mock.patch.object(importer.os.path, "ismount", return_value=mounted):
+        with mock.patch.object(importer.os.path, "ismount", side_effect=mounts.__contains__):
             runner.start()
         runner.stop()
         return tmp, runner.directory
 
     def test_the_default_folder_moves_beside_the_database_without_a_mount(self):
-        tmp, directory = self._start(default=True, mounted=False)
+        tmp, directory = self._start(default=True)
         self.assertEqual(directory, f"{tmp}/db/imports")
 
     def test_the_default_folder_is_used_on_a_mounted_share(self):
-        tmp, directory = self._start(default=True, mounted=True)
+        tmp, directory = self._start(default=True, mounted=("share",))
+        self.assertEqual(directory, f"{tmp}/share/xpeng-data")
+
+    def test_the_default_folder_is_used_when_it_is_a_mount_itself(self):
+        tmp, directory = self._start(default=True, mounted=("share/xpeng-data",))
         self.assertEqual(directory, f"{tmp}/share/xpeng-data")
 
     def test_a_folder_the_owner_set_is_kept(self):
-        tmp, directory = self._start(default=False, mounted=False)
+        tmp, directory = self._start(default=False)
         self.assertEqual(directory, f"{tmp}/share/xpeng-data")
 
 

@@ -410,12 +410,13 @@ class CardataImporter:
 
     def start(self) -> None:
         beside_database = os.path.join(os.path.dirname(self.store_path), "imports")
-        if self.directory_is_default and not os.path.ismount(
-            os.path.dirname(self.directory)
+        if self.directory_is_default and not (
+            os.path.ismount(self.directory)
+            or os.path.ismount(os.path.dirname(self.directory))
         ):
-            # A Container install without a /share mount: a container running
-            # as root creates /share in its own layer, outside the config
-            # backup and gone with the next image.
+            # A Container install with neither /share nor the folder mounted: a
+            # container running as root creates them in its own layer, outside
+            # the config backup and gone with the next image.
             self.directory = beside_database
         try:
             os.makedirs(self.directory, exist_ok=True)

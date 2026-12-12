@@ -46,7 +46,7 @@ integration runs on is a shared user, and XPENG delivers the archive to the
 owner. The importer needs no XPENG login at all.
 
 Put the ZIP in the watched folder (`/share/xpeng-data` by default) or upload it
-on the **Backfill** tab. When `/share` is not a mount point, the default folder is
+on the **Backfill** tab. When neither `/share` nor the folder itself is a mount point, the default folder is
 `/config/xpeng-cardata/imports` instead; a folder you set yourself is kept. The
 importer:
 
