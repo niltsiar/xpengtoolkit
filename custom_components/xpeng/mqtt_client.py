@@ -1103,6 +1103,7 @@ class XPengMQTTClient:
             self._connected = True
             self._last_msg_ts = time.time()
             self._settle_refusals = 0
+            self._connect_fail_logged_at = None
             self._cancel_settle_retry()
             self._notify_session_ok()
             client.subscribe(self.recv_topic, qos=1)

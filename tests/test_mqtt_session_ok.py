@@ -196,6 +196,7 @@ class TestConnectFailuresAreLogged(unittest.TestCase):
         ) as logs:
             try:
                 client.connect()
+                paho = client._client
                 # paho's own thread reports the failure; on a loaded host that
                 # can come after connect()'s shortened wait.
                 deadline = time.monotonic() + 10
@@ -208,6 +209,8 @@ class TestConnectFailuresAreLogged(unittest.TestCase):
                 client.disconnect()
         warnings = _connect_failure_warnings(logs.records)
         self.assertEqual(len(warnings), 1, logs.output)
+        # A paho thread that outlives disconnect() must not log for this client.
+        self.assertIsNone(paho.on_connect_fail)
         self.assertIn("refused", warnings[0].lower())
 
     def test_repeated_failures_warn_once_per_interval(self):
@@ -231,6 +234,26 @@ class TestConnectFailuresAreLogged(unittest.TestCase):
         warnings = _connect_failure_warnings(logs.records)
         self.assertEqual(len(warnings), 2, logs.output)
         self.assertIn("Try again", warnings[0])
+
+    def test_a_new_outage_after_a_connect_warns_at_once(self):
+        client = _client()
+        clock = [1000.0]
+
+        def fail():
+            try:
+                raise OSError(-3, "Try again")
+            except OSError:
+                client._on_connect_fail(client._client, None)
+
+        with mock.patch.object(
+            mqtt_client, "time", _FastTime(lambda: clock[0])
+        ), self.assertLogs(mqtt_client._LOGGER, logging.DEBUG) as logs:
+            fail()
+            clock[0] += 60
+            client._on_connect(client._client, None, {}, 0)
+            clock[0] += 60
+            fail()
+        self.assertEqual(len(_connect_failure_warnings(logs.records)), 2, logs.output)
 
 
 class TestFirstConnectRetries(unittest.TestCase):
