@@ -162,12 +162,10 @@ def fetch_page(
     url = export_files_url(base, updated_since=updated_since, cursor=cursor)
     request = urllib.request.Request(
         url,
-        headers={
-            "Authorization": f"Bearer {api_key.strip()}",
-            "Accept": "application/json",
-            "User-Agent": user_agent,
-        },
+        headers={"Accept": "application/json", "User-Agent": user_agent},
     )
+    # urllib copies normal headers to a redirect target, also on another host.
+    request.add_unredirected_header("Authorization", f"Bearer {api_key.strip()}")
     try:
         with _open(opener)(request, timeout=REQUEST_TIMEOUT) as response:
             body = response.read()

@@ -9,6 +9,7 @@ box; here the contract in docs/xpeng-data-api.md §11 is what is pinned.
 """
 from __future__ import annotations
 
+import email.message
 import importlib.util
 import io
 import json
@@ -17,6 +18,8 @@ import sys
 import tempfile
 import unittest
 import urllib.error
+import urllib.request
+import urllib.response
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _component  # noqa: E402
@@ -145,6 +148,33 @@ class ParseTest(unittest.TestCase):
         opener = FakeOpener(b"<html>cloudflare</html>")
         with self.assertRaises(evc.EvconduitError):
             evc.fetch_page("https://x.test", "key", opener=opener)
+
+    def test_the_key_is_not_sent_to_a_redirect_target(self):
+        requests = []
+
+        class Server(urllib.request.BaseHandler):
+            handler_order = 100  # before the real HTTPS handler
+
+            def https_open(self, request):
+                requests.append((request.host, dict(request.header_items())))
+                headers = email.message.Message()
+                if request.host == "x.test":
+                    headers["Location"] = "https://other.test/export-files"
+                    response = urllib.response.addinfourl(
+                        io.BytesIO(b""), headers, request.full_url, 302
+                    )
+                else:
+                    response = urllib.response.addinfourl(
+                        io.BytesIO(b'{"data": []}'), headers, request.full_url, 200
+                    )
+                response.msg = "OK"
+                return response
+
+        opener = urllib.request.build_opener(Server)
+        evc.fetch_page("https://x.test", "key", opener=opener.open)
+        self.assertEqual([host for host, _ in requests], ["x.test", "other.test"])
+        self.assertEqual(requests[0][1].get("Authorization"), "Bearer key")
+        self.assertNotIn("Authorization", requests[1][1])
 
 
 class WatermarkTest(unittest.TestCase):
