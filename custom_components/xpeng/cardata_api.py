@@ -58,9 +58,15 @@ def recorder_for(hass: HomeAssistant) -> Any | None:
     the panel has a vehicle switch, rather than pretending to aggregate two
     cars into numbers that describe neither.
     """
-    for data in (hass.data.get(DOMAIN) or {}).values():
+    entry_id = _recording_entry_id(hass)
+    return None if entry_id is None else hass.data[DOMAIN][entry_id][DATA_KEY]
+
+
+def _recording_entry_id(hass: HomeAssistant) -> str | None:
+    """The entry whose recorder the panel shows, or None when none records."""
+    for entry_id, data in (hass.data.get(DOMAIN) or {}).items():
         if isinstance(data, dict) and data.get(DATA_KEY) is not None:
-            return data[DATA_KEY]
+            return entry_id
     return None
 
 
@@ -552,8 +558,12 @@ class CardataSettingsView(_CardataView):
     async def post(self, request: web.Request) -> web.Response:
         self._require_admin(request)
 
+        # The car the panel shows; the first entry when none records yet.
+        entries = self.hass.config_entries.async_entries(DOMAIN)
+        shown = _recording_entry_id(self.hass)
         entry = next(
-            iter(self.hass.config_entries.async_entries(DOMAIN)), None
+            (e for e in entries if e.entry_id == shown),
+            entries[0] if entries else None,
         )
         if entry is None:
             raise web.HTTPNotFound(reason="No XPENG entry")

@@ -200,6 +200,20 @@ class SettingsSaveTest(unittest.IsolatedAsyncioTestCase):
         await _settle()
         self.assertEqual(self.hass.config_entries.reloads, ["E1", "E1"])
 
+    async def test_with_two_cars_a_save_changes_the_car_the_panel_shows(self):
+        idle = _Entry("A", {CONST.CONF_CARDATA_ENABLED: False})
+        recording = _Entry("B", {CONST.CONF_CARDATA_ENABLED: True})
+        hass = _Hass([idle, recording])
+        hass.load(idle)
+        hass.load(recording)
+        hass.data[CONST.DOMAIN]["B"][api.DATA_KEY] = types.SimpleNamespace(vin="B")
+        self.assertEqual(api.recorder_for(hass).vin, "B")
+        await api.CardataSettingsView(hass).post(_Request({"enabled": False}))
+        await _settle()
+        self.assertFalse(recording.options[CONST.CONF_CARDATA_ENABLED])
+        self.assertEqual(idle.options, {CONST.CONF_CARDATA_ENABLED: False})
+        self.assertEqual(hass.config_entries.reloads, ["B"])
+
 
 class _Part:
     name = "file"

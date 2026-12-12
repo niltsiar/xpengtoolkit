@@ -174,7 +174,8 @@ the recorder, removes the sidebar entry and leaves every existing entity and all
 recorded data alone. Re-enabling it restores the panel.
 
 With two cars, the sidebar entry stays while recording is on for at least one
-of them. The panel shows the first car that records.
+of them. The panel shows the first car that records, and its settings change
+that car.
 
 ## Limits, stated plainly
 
