@@ -752,14 +752,19 @@
 
     async _pullEvconduit() {
       try {
+        const before = this._data()?.evconduit?.last?.at || 0;
         const result = await this._hass.callApi("POST", `${ENDPOINT}/import/evconduit`, {});
-        this._cache[`import:${this._days}`] = null;
-        await this._load(true);
-        window.alert(
-          result.enabled === false
-            ? "Enable auto-pull and save a key first."
-            : "Pull started. The EVConduit card shows the result when it ends.",
-        );
+        if (result.enabled === false) {
+          window.alert("Enable auto-pull and save a key first.");
+          return;
+        }
+        window.alert("Pull started. The EVConduit card shows the result when it ends.");
+        // The pull runs on the worker thread. Refresh until it reports, for 2 minutes.
+        for (let attempt = 0; attempt < 40 && this._tab === "import"; attempt += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+          await this._load(true);
+          if ((this._data()?.evconduit?.last?.at || 0) > before) return;
+        }
       } catch (err) {
         window.alert(`EVConduit pull failed: ${err?.message || err}`);
       }
