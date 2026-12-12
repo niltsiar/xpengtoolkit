@@ -133,10 +133,10 @@ windows already recorded (including the newest day) and windows that start
 after local recording began, downloads the rest through the returned signed URL,
 imports them and deletes each downloaded ZIP after a successful import. A ZIP
 whose import fails stays in the `failed/` folder, like a failed folder import.
-An export that fails to download or to import is tried again on the next pull. Only that read-only listing
-is called; the signed download needs no key, and the key is not sent on to a
-redirect target. The key is stored in the config entry and can be removed from
-the panel.
+An export that fails to download or to import is tried again on the next pull.
+Only that read-only listing is called; the signed download needs no key, and the
+key is not sent on to a redirect target. The key is stored in the config entry
+and can be removed from the panel.
 
 **GPS tracks for backfilled trips.** The export has no coordinates, so a
 backfilled trip has no map of its own. If GPSLogger writes its database (by
