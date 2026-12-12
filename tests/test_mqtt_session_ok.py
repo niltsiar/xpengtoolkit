@@ -196,6 +196,14 @@ class TestConnectFailuresAreLogged(unittest.TestCase):
         ) as logs:
             try:
                 client.connect()
+                # paho's own thread reports the failure; on a loaded host that
+                # can come after connect()'s shortened wait.
+                deadline = time.monotonic() + 10
+                while (
+                    not _connect_failure_warnings(logs.records)
+                    and time.monotonic() < deadline
+                ):
+                    _REAL_SLEEP(0.05)
             finally:
                 client.disconnect()
         warnings = _connect_failure_warnings(logs.records)
