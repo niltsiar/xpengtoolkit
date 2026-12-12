@@ -331,6 +331,18 @@ class PanelTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(REMOVED, [panel.PANEL_URL])
         self.assertFalse(self._shown(hass))
 
+    async def test_the_panel_comes_back_when_the_recording_car_reloads(self):
+        hass, (recording,) = self._hass(True)
+        hass.load(recording)
+        await panel.async_sync_panel(hass)
+        hass.data[CONST.DOMAIN].pop(recording.entry_id)
+        await panel.async_sync_panel(hass)
+        hass.load(recording)
+        await panel.async_sync_panel(hass)
+        self.assertEqual(len(PANELS), 2)
+        self.assertEqual(REMOVED, [panel.PANEL_URL])
+        self.assertTrue(self._shown(hass))
+
     async def test_the_panel_is_for_administrators_only(self):
         hass, (recording,) = self._hass(True)
         hass.load(recording)

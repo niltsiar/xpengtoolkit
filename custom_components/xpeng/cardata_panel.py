@@ -37,8 +37,8 @@ def _module_url() -> str:
 
 
 async def async_register_panel(hass: HomeAssistant) -> None:
-    """Serve the bundle and add the sidebar entry once per process."""
-    if hass.data.get(_DATA_KEY):
+    """Serve the bundle once per process and add the sidebar entry if missing."""
+    if (hass.data.get(_DATA_KEY) or {}).get("panel_registered"):
         return
     if not JS_PATH.is_file():
         _LOGGER.error("XPENG Data panel bundle missing at %s", JS_PATH)
