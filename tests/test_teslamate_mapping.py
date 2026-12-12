@@ -488,6 +488,14 @@ class TestVehicleDataShape(unittest.TestCase):
         for key in ("df", "pf", "dr", "pr", "ft"):
             self.assertIsInstance(state[key], int, key)
 
+    def test_climate_is_on_only_when_the_car_says_on(self):
+        # The REST widget's "no reading" placeholder is -1; bool(-1) is True.
+        for hvac_on, expected in ((1, True), (0, False), (-1, False), (None, False)):
+            raw = json.loads(json.dumps(PARKED))
+            raw["msg_content"]["instant"]["hvac"]["hvac_on"] = hvac_on
+            climate = self._data(raw)["climate_state"]
+            self.assertIs(climate["is_climate_on"], expected, hvac_on)
+
     def test_soc_and_range(self):
         data = self._data(PARKED)
         self.assertEqual(data["charge_state"]["battery_level"], 64)

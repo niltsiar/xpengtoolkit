@@ -334,6 +334,26 @@ class TheWidgetsNullsAreNotReadings(unittest.TestCase):
         self.assertEqual(instant["hvac"]["hvac_temp_float"], 22.0)
         self.assertEqual(instant["protectMode"]["protect_mode_status"], 0)
 
+    def test_the_widgets_climate_placeholder_keeps_the_held_climate_state(self):
+        """Measured on a G6: 882 of 882 widget answers carry ``hvac_on: -1``."""
+        coord = self._coord()
+        coord._merge_widget_state_if_mqtt_stale({
+            "odometer": {"total_mileage": 15160},
+            "hvac": {"hvac_on": -1, "hvac_quick_warm_mode": 0},
+        })
+        instant = coord._last_full_data["msg_content"]["instant"]
+        self.assertEqual(instant["hvac"]["hvac_on"], 0)
+        self.assertEqual(instant["hvac"]["hvac_quick_warm_mode"], 0)
+
+    def test_a_real_climate_state_in_the_widget_is_merged(self):
+        coord = self._coord()
+        coord._merge_widget_state_if_mqtt_stale({
+            "odometer": {"total_mileage": 15160},
+            "hvac": {"hvac_on": 1},
+        })
+        instant = coord._last_full_data["msg_content"]["instant"]
+        self.assertEqual(instant["hvac"]["hvac_on"], 1)
+
     def test_an_all_null_section_is_not_merged(self):
         coord = self._coord()
         coord._merge_widget_state_if_mqtt_stale({

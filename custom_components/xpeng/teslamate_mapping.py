@@ -584,7 +584,8 @@ def build_climate_state(snapshot: Telemetry) -> dict[str, Any]:
     return {
         "inside_temp": inside,
         "outside_temp": snapshot.outside_temp_c,
-        "is_climate_on": as_bool(hvac.get("hvac_on")) is True,
+        # 1 only: the REST widget sends -1 for "no reading".
+        "is_climate_on": as_int(hvac.get("hvac_on")) == 1,
         "is_auto_conditioning_on": as_bool(hvac.get("hvac_auto")),
         "is_preconditioning": False,
         "is_front_defroster_on": as_bool(hvac.get("hvac_defrost")) is True,

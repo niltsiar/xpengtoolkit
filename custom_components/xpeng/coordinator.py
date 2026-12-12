@@ -1154,6 +1154,11 @@ class XPengDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # every wake. A null is "not reported", never a value: drop it
                 # and keep what is held.
                 reported = {k: v for k, v in val.items() if v is not None}
+                # A G6 widget sends hvac_on -1 in every answer (882 of 882,
+                # 2026-12-06..11) where pushes send 0 or 1: the same "not
+                # reported" as a null.
+                if key == "hvac" and reported.get("hvac_on") == -1:
+                    del reported["hvac_on"]
                 if reported:
                     widget_sections[key] = reported
                 continue
