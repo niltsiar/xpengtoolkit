@@ -153,5 +153,78 @@ class RecorderTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self._rows()), 3)
 
 
+def _sample(ts, *, speed=0.0, odometer=12000.0, soc=60.0, charging=False, power=0.0):
+    return {
+        "vin": VIN, "ts": ts, "soc": soc, "odometer_km": odometer,
+        "speed_kmh": speed, "power_kw": power, "charging": 1 if charging else 0,
+        "plugged": 1 if charging else 0, "shift": "D" if speed else "P",
+        "source": "mqtt",
+    }
+
+
+class TheRebuildWindowEdge(unittest.TestCase):
+    """The rolling rebuild window passes through every session three days later."""
+
+    DRIVE_START = int(datetime(2026, 1, 5, 6, 0, tzinfo=timezone.utc).timestamp())
+    CHARGE_START = DRIVE_START + 2 * 3600
+    CHARGE_END = CHARGE_START + 8 * 3600
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = f"{self.tmp.name}/cardata.db"
+        self.recorder = recorder_module.CardataRecorder(
+            hass=FakeHass(), vin=VIN, coordinator=FakeCoordinator(),
+            store_path=self.path, capacity_kwh=87.5, timezone_obj=timezone.utc,
+        )
+        # A 30 km drive at 30 s samples, then an 8 h 7 kW charge at 60 s samples.
+        rows = [
+            _sample(self.DRIVE_START + i * 30, speed=60.0, odometer=12000.0 + i * 0.5)
+            for i in range(61)
+        ]
+        rows += [
+            _sample(self.CHARGE_START + i * 60, odometer=12030.0,
+                    soc=16.0 + 64.0 * i / 480, charging=True, power=7.0)
+            for i in range(481)
+        ]
+        with store.opened(self.path) as conn:
+            store.insert_samples(conn, rows)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _sessions(self):
+        with store.opened(self.path) as conn:
+            trips = store.trips_between(conn, VIN, 0, 2**40)
+            charges = store.charges_between(conn, VIN, 0, 2**40)
+            daily = store.daily_between(conn, VIN, "2026-01-05", "2026-01-05")
+        return trips, charges, daily
+
+    def test_a_drive_and_a_charge_stay_one_row_each_as_the_window_passes(self):
+        window = recorder_module.REBUILD_DAYS * 86400
+        self.recorder._rebuild(self.DRIVE_START - 600 + window)
+        trips, charges, _daily = self._sessions()
+        self.assertEqual(len(trips), 1)
+        self.assertEqual(len(charges), 1)
+        distance, energy = trips[0]["distance_km"], charges[0]["energy_kwh"]
+        self.assertAlmostEqual(distance, 30.0)
+        self.assertAlmostEqual(energy, 56.0, places=1)
+
+        for start in range(self.DRIVE_START - 300, self.CHARGE_END + 900, 300):
+            self.recorder._rebuild(start + window)
+            trips, charges, daily = self._sessions()
+            self.assertEqual(
+                [(t["started_at"], t["distance_km"]) for t in trips],
+                [(self.DRIVE_START, distance)], start,
+            )
+            self.assertEqual(
+                [(c["started_at"], c["energy_kwh"]) for c in charges],
+                [(self.CHARGE_START, energy)], start,
+            )
+            self.assertEqual(
+                (daily[0]["trips"], daily[0]["charges"], daily[0]["distance_km"]),
+                (1, 1, distance), start,
+            )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

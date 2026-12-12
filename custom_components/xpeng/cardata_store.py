@@ -419,6 +419,27 @@ def delete_samples_before(conn: sqlite3.Connection, vin: str, cutoff: int) -> in
     return conn.total_changes - before
 
 
+def live_session_start(conn: sqlite3.Connection, vin: str, ts: int) -> int:
+    """*ts*, moved back to the start of any live trip or charge running across it.
+
+    A rebuild that starts inside a session would derive a partial copy of it
+    under a new id, while the full row, starting before the window, survives.
+    """
+    while True:
+        row = conn.execute(
+            "SELECT MIN(started_at) AS ts FROM ("
+            " SELECT started_at FROM trips WHERE vin = ? AND origin = 'live'"
+            " AND started_at < ? AND ended_at >= ?"
+            " UNION ALL"
+            " SELECT started_at FROM charges WHERE vin = ? AND origin = 'live'"
+            " AND started_at < ? AND ended_at >= ?)",
+            (vin, ts, ts, vin, ts, ts),
+        ).fetchone()
+        if row["ts"] is None:
+            return ts
+        ts = int(row["ts"])
+
+
 def replace_trips(
     conn: sqlite3.Connection,
     vin: str,

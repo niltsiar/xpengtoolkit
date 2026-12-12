@@ -241,6 +241,7 @@ class CardataRecorder:
         end = int(now)
         start = int((datetime.fromtimestamp(now, self.tz) - timedelta(days=REBUILD_DAYS)).timestamp())
         with cardata_store.opened(self.store_path) as conn:
+            start = cardata_store.live_session_start(conn, self.vin, start)
             samples = cardata_store.samples_between(conn, self.vin, start, end)
             if not samples:
                 return
