@@ -552,14 +552,14 @@ class CardataEvconduitPullView(_CardataView):
     name = "api:xpeng:cardata:import:evconduit"
 
     async def post(self, request: web.Request) -> web.Response:
-        user = request.get("hass_user")
-        if user is not None and not getattr(user, "is_admin", False):
-            raise web.HTTPForbidden(reason="Administrator only")
+        self._require_admin(request)
         importer = importer_for(self.hass)
         if importer is None:
             raise web.HTTPServiceUnavailable(reason="Local recording is not enabled")
-        result = await self.hass.async_add_executor_job(importer.pull_evconduit)
-        return web.json_response(result or {"enabled": False})
+        if not importer.evconduit_enabled or not importer.evconduit_key:
+            return web.json_response({"enabled": False})
+        importer.request_pull()
+        return web.json_response({"queued": True}, status=202)
 
 
 class CardataSettingsView(_CardataView):

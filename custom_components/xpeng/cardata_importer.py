@@ -426,6 +426,7 @@ class CardataImporter:
         self._last_error: str | None = None
         self._imported = 0
         self._scan_requested = True
+        self._pull_requested = False
         #: Fresh files left in place after a failed parse, by (size, mtime_ns).
         self._held_failures: dict[str, tuple[int, int]] = {}
 
@@ -556,6 +557,8 @@ class CardataImporter:
         failed: list[cardata_evconduit.ExportFile] = []
         complete = False
         for _ in range(cardata_evconduit.MAX_PAGES):
+            if self._stop.is_set():
+                break
             try:
                 items, has_more, cursor = cardata_evconduit.fetch_page(
                     base,
@@ -571,6 +574,8 @@ class CardataImporter:
             result["checked"] += len(items)
 
             for item in cardata_evconduit.choose(items):
+                if self._stop.is_set():
+                    break
                 if item.id in seen:
                     result["skipped"] += 1
                     continue
@@ -629,7 +634,7 @@ class CardataImporter:
         # The listing filters on updated_since, so the watermark must not pass
         # an export that was not listed or not taken.
         new_watermark = None
-        if complete:
+        if complete and not self._stop.is_set():
             stamps = [cardata_evconduit.watermark_after(seen_items)] + [
                 cardata_evconduit.watermark_after([item]) for item in failed
             ]
@@ -654,6 +659,11 @@ class CardataImporter:
         if result["error"]:
             _LOGGER.warning("XPENG cardata EVConduit pull: %s", result["error"])
         return result
+
+    def request_pull(self) -> None:
+        """Pull from EVConduit on the worker thread, which also parses."""
+        self._pull_requested = True
+        self._queue.put("")
 
     def request_scan(self) -> None:
         # Wake the thread as well as flag the scan: the loop otherwise sleeps
@@ -739,8 +749,9 @@ class CardataImporter:
             if (
                 self.evconduit_enabled
                 and self.evconduit_key
-                and now >= next_evconduit
+                and (self._pull_requested or now >= next_evconduit)
             ):
+                self._pull_requested = False
                 try:
                     self.pull_evconduit()
                 except Exception as err:  # noqa: BLE001 - the watcher must never die

@@ -17,6 +17,7 @@ import pathlib
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -288,6 +289,51 @@ class WatermarkTest(PullTest):
         self.assertEqual(
             json.loads(self.meta("evconduit_seen")), older[1:] + ["a"]
         )
+
+
+class WorkerTest(PullTest):
+    """The importer thread is the one place that pulls, parses and writes."""
+
+    def test_pull_now_asked_twice_during_a_pull_runs_once_on_the_worker(self):
+        runner = self.runner()
+        release = threading.Event()
+        pulls = []
+
+        def pull():
+            pulls.append(threading.current_thread().name)
+            release.wait(10)
+
+        runner.pull_evconduit = pull
+        runner.start()
+        self.addCleanup(runner.stop)
+        self.assertTrue(self.wait_for(lambda: len(pulls) == 1))
+        runner.request_pull()
+        runner.request_pull()
+        release.set()
+        self.assertTrue(self.wait_for(lambda: len(pulls) == 2))
+        time.sleep(0.5)
+        runner.stop()
+        self.assertEqual(pulls, [f"xpeng-cardata-import-{VIN}"] * 2)
+
+    def test_stop_during_a_pull_stops_before_the_next_export(self):
+        self.server.rows = [
+            row("a", updated="2026-12-10T10:00:00Z"),
+            row("b", updated="2026-12-10T11:00:00Z"),
+            row("c", updated="2026-12-10T12:00:00Z"),
+        ]
+        runner = self.runner()
+        server = self.server
+
+        def stop_after_the_first_download(request, timeout=None):
+            response = server(request, timeout)
+            if server.downloads:
+                runner.stop()
+            return response
+
+        with mock.patch.object(urllib.request, "urlopen", stop_after_the_first_download):
+            runner.pull_evconduit()
+        self.assertEqual(self.server.downloads, ["a"])
+        self.assertEqual(json.loads(self.meta("evconduit_seen")), ["a"])
 
 
 class LeftoverTest(PullTest):

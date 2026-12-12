@@ -758,8 +758,7 @@
         window.alert(
           result.enabled === false
             ? "Enable auto-pull and save a key first."
-            : `${num(result.downloaded)} downloaded, ${num(result.skipped)} skipped, ${num(result.checked)} listed.` +
-              (result.error ? `\nError: ${result.error}` : ""),
+            : "Pull started. The EVConduit card shows the result when it ends.",
         );
       } catch (err) {
         window.alert(`EVConduit pull failed: ${err?.message || err}`);
