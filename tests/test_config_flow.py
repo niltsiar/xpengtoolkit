@@ -120,6 +120,7 @@ def _install_ha_stubs():
     selector = types.ModuleType("homeassistant.helpers.selector")
     selector.TextSelector = _sel
     selector.TextSelectorConfig = _sel
+    selector.TextSelectorType = types.SimpleNamespace(URL="url", PASSWORD="password")
     selector.SelectSelector = _sel
     selector.SelectSelectorConfig = _sel
     selector.SelectSelectorMode = types.SimpleNamespace(DROPDOWN="dropdown")
