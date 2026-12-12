@@ -15,6 +15,8 @@ from typing import Any
 
 from homeassistant.core import HomeAssistant
 
+from .const import CONF_CARDATA_ENABLED, DEFAULT_CARDATA_ENABLED, DOMAIN
+
 _LOGGER = logging.getLogger(__name__)
 
 PANEL_URL = "xpeng-cardata"
@@ -84,9 +86,18 @@ async def async_register_panel(hass: HomeAssistant) -> None:
             _LOGGER.exception("Unable to register the XPENG Data panel")
 
 
-async def async_sync_panel(hass: HomeAssistant, enabled: bool) -> None:
-    """Show the sidebar entry exactly while local recording is enabled."""
-    if enabled:
+async def async_sync_panel(hass: HomeAssistant) -> None:
+    """Show the sidebar entry exactly while a loaded entry has recording on.
+
+    Loaded means present in ``hass.data[DOMAIN]``: setup adds the entry before
+    it calls this, and unload removes it before.
+    """
+    loaded = hass.data.get(DOMAIN) or {}
+    if any(
+        entry.options.get(CONF_CARDATA_ENABLED, DEFAULT_CARDATA_ENABLED)
+        for entry in hass.config_entries.async_entries(DOMAIN)
+        if entry.entry_id in loaded
+    ):
         await async_register_panel(hass)
     else:
         await async_remove_panel(hass)

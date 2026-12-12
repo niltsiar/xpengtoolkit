@@ -2638,7 +2638,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         from .cardata_panel import async_sync_panel
 
         async_register_views(hass)
-        await async_sync_panel(hass, cardata_enabled)
+        await async_sync_panel(hass)
     except Exception:  # noqa: BLE001 - optional UI must not block the car
         _LOGGER.exception("XPENG Data panel could not be registered")
 
@@ -3424,18 +3424,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         data = (hass.data.get(DOMAIN) or {}).pop(entry.entry_id, None)
         if data:
             try:
-                from .cardata_panel import async_remove_panel
+                from .cardata_panel import async_sync_panel
 
-                remaining = [
-                    other
-                    for other in hass.config_entries.async_entries(DOMAIN)
-                    if other.entry_id != entry.entry_id
-                ]
-                if not any(
-                    other.options.get(CONF_CARDATA_ENABLED, DEFAULT_CARDATA_ENABLED)
-                    for other in remaining
-                ):
-                    await async_remove_panel(hass)
+                await async_sync_panel(hass)
             except Exception:  # noqa: BLE001 - unload must not fail on this
                 _LOGGER.debug("could not remove the XPENG Data panel", exc_info=True)
             cardata_import = data.get("cardata_import")

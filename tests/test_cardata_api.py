@@ -278,6 +278,60 @@ class UploadTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list(self.uploads.iterdir()), [])
 
 
+class PanelTest(unittest.IsolatedAsyncioTestCase):
+    """The sidebar entry follows every loaded car, not the one set up last."""
+
+    def setUp(self):
+        PANELS.clear()
+        REMOVED.clear()
+
+    def _hass(self, *recording: bool):
+        entries = [
+            _Entry(f"E{index}", {CONST.CONF_CARDATA_ENABLED: on})
+            for index, on in enumerate(recording)
+        ]
+        hass = _Hass(entries)
+
+        async def _static_paths(paths):
+            return None
+
+        hass.http = types.SimpleNamespace(async_register_static_paths=_static_paths)
+        return hass, entries
+
+    def _shown(self, hass) -> bool:
+        return bool((hass.data.get(panel._DATA_KEY) or {}).get("panel_registered"))
+
+    async def test_a_car_without_recording_keeps_the_other_cars_panel(self):
+        hass, (recording, idle) = self._hass(True, False)
+        hass.load(recording)
+        await panel.async_sync_panel(hass)
+        hass.load(idle)
+        await panel.async_sync_panel(hass)
+        self.assertEqual(len(PANELS), 1)
+        self.assertEqual(REMOVED, [])
+        self.assertTrue(self._shown(hass))
+
+    async def test_the_panel_stays_while_another_loaded_car_records(self):
+        hass, (first, second) = self._hass(True, True)
+        hass.load(first)
+        hass.load(second)
+        await panel.async_sync_panel(hass)
+        hass.data[CONST.DOMAIN].pop(first.entry_id)
+        await panel.async_sync_panel(hass)
+        self.assertEqual(REMOVED, [])
+        self.assertTrue(self._shown(hass))
+
+    async def test_the_panel_goes_with_the_last_loaded_car_that_records(self):
+        hass, (recording, idle) = self._hass(True, False)
+        hass.load(recording)
+        hass.load(idle)
+        await panel.async_sync_panel(hass)
+        hass.data[CONST.DOMAIN].pop(recording.entry_id)
+        await panel.async_sync_panel(hass)
+        self.assertEqual(REMOVED, [panel.PANEL_URL])
+        self.assertFalse(self._shown(hass))
+
+
 importlib.import_module("custom_components.xpeng.cardata_importer")
 
 _IMPORTS.finish(globals())
