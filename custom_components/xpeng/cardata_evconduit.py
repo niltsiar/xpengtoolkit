@@ -255,9 +255,8 @@ def download(
         raise EvconduitError(f"Download failed: HTTP {err.code}", status=err.code) from err
     except urllib.error.URLError as err:
         raise EvconduitError(f"Download failed: {err.reason}") from err
-    except (OSError, http.client.HTTPException) as err:
-        raise EvconduitError(f"Download failed: {type(err).__name__}: {err}") from err
-    except ValueError as err:  # urllib rejects a malformed URL; includes UnicodeError
+    except (OSError, http.client.HTTPException, ValueError) as err:
+        # ValueError: urllib rejects a malformed signed URL.
         raise EvconduitError(f"Download failed: {type(err).__name__}: {err}") from err
     if total == 0:
         raise EvconduitError("Download was empty")
