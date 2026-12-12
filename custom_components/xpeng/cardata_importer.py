@@ -401,6 +401,8 @@ class CardataImporter:
         self._last_error: str | None = None
         self._imported = 0
         self._scan_requested = True
+        #: Fresh files left in place after a failed parse, by (size, mtime_ns).
+        self._held_failures: dict[str, tuple[int, int]] = {}
 
     # lifecycle
 
@@ -589,10 +591,21 @@ class CardataImporter:
         if not os.path.isfile(path):
             return
         try:
-            size = os.path.getsize(path)
-            fresh = time.time() - os.path.getmtime(path) < PARTIAL_FILE_GRACE_SECONDS
+            stat = os.stat(path)
         except OSError:
             return
+        size = stat.st_size
+        fresh = time.time() - stat.st_mtime < PARTIAL_FILE_GRACE_SECONDS
+        signature = (size, stat.st_mtime_ns)
+        if self._held_failures.get(path) == signature:
+            # Parsing an unchanged file again gives the same failure.
+            if fresh:
+                return
+            del self._held_failures[path]
+            self._move(path, "failed")
+            self._scan_requested = True
+            return
+        self._held_failures.pop(path, None)
         if size == 0 or not zipfile.is_zipfile(path):
             if fresh:
                 # A Drive copy still arriving. Leave it in place and try again
@@ -622,10 +635,10 @@ class CardataImporter:
                     # The file changed while it was being read (a sync replace).
                     # Leave it for the next scan; the session rows are committed
                     # and a retry only adds what is missing.
-                    self._scan_requested = True
+                    self._held_failures[path] = signature
                     return
                 if fresh and result.get("archive_error"):
-                    self._scan_requested = True
+                    self._held_failures[path] = signature
                     return
                 self._move(path, "failed")
                 self._scan_requested = True

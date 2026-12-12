@@ -316,6 +316,52 @@ class WatcherTest(unittest.TestCase):
                 runner.stop()
 
 
+class AFreshBrokenFileTest(unittest.TestCase):
+    """A just-written ZIP that fails may still be arriving, so it stays in place."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store_path = f"{self.tmp.name}/cardata.db"
+        self.watch = f"{self.tmp.name}/incoming"
+        os.makedirs(self.watch)
+        data = bytearray(export_zip())
+        # One flipped byte in a stored member: still a zip, but its CRC fails.
+        data[data.index(b"timer,vin") + 200] ^= 0x01
+        self.path = os.path.join(self.watch, "export.zip")
+        with open(self.path, "wb") as handle:
+            handle.write(bytes(data))
+        self.runner = importer.CardataImporter(
+            store_path=self.store_path, vin=VIN, directory=self.watch, tz=timezone.utc
+        )
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _parses(self):
+        with store.opened(self.store_path) as conn:
+            return len(store.imports_recent(conn))
+
+    def test_it_is_not_parsed_again_until_it_changes(self):
+        self.runner._process(self.path)
+        self.runner._process(self.path)
+        self.assertEqual(self._parses(), 1)
+        self.assertTrue(os.path.isfile(self.path))
+
+        stat = os.stat(self.path)
+        os.utime(self.path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+        self.runner._process(self.path)
+        self.assertEqual(self._parses(), 2)
+
+    def test_it_goes_to_failed_unparsed_when_the_grace_ends_unchanged(self):
+        from unittest import mock
+
+        self.runner._process(self.path)
+        with mock.patch.object(importer, "PARTIAL_FILE_GRACE_SECONDS", 0):
+            self.runner._process(self.path)
+        self.assertEqual(self._parses(), 1)
+        self.assertTrue(os.path.isfile(os.path.join(self.watch, "failed", "export.zip")))
+
+
 class MigrationTest(unittest.TestCase):
     def test_a_version_one_database_gains_provenance_columns(self):
         with tempfile.TemporaryDirectory() as tmp:
