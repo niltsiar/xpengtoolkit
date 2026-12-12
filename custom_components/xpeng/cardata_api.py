@@ -586,7 +586,17 @@ class CardataSettingsView(_CardataView):
                 raise web.HTTPBadRequest(reason="import_dir must be an absolute path")
             options[CONF_CARDATA_IMPORT_DIR] = folder
 
-        self.hass.config_entries.async_update_entry(entry, options=options)
+        if options != dict(entry.options):
+            live = (self.hass.data.get(DOMAIN) or {}).get(entry.entry_id) or {}
+            refresh_state = live.get("refresh_state")
+            if isinstance(refresh_state, dict):
+                # One-shot, consumed by the entry's update listener, which would
+                # otherwise reload a second time. Set only for a real change: an
+                # unchanged update fires no listener and the flag would linger.
+                refresh_state["skip_reload"] = True
+            self.hass.config_entries.async_update_entry(entry, options=options)
+        # Awaited here, not left to the listener: the panel reads the new
+        # recorder as soon as this call returns.
         await self.hass.config_entries.async_reload(entry.entry_id)
         return web.json_response({"ok": True})
 
