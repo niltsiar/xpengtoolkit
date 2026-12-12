@@ -682,7 +682,7 @@
         </section>
 
         <section class="card">
-          <div class="card-head"><h2>EVConduit auto-pull</h2><span class="muted">${data.evconduit?.last ? `checked ${esc(ago(data.evconduit.last.at))}` : "not checked yet"}</span></div>
+          <div class="card-head"><h2>EVConduit auto-pull</h2><span class="muted">${data.evconduit?.last ? `checked ${esc(ago(data.evconduit.last.at))}` + (data.evconduit.last.downloaded != null ? `: ${num(data.evconduit.last.downloaded)} downloaded, ${num(data.evconduit.last.skipped)} skipped` : "") : "not checked yet"}</span></div>
           <label class="check"><input type="checkbox" data-evc-enabled ${data.evconduit?.enabled ? "checked" : ""}> Pull new export files automatically (every 6 h)</label>
           <input class="gps-device" data-evc-url value="${esc(data.evconduit?.url || "https://backend.evconduit.com")}" placeholder="https://backend.evconduit.com">
           <input class="gps-device" type="password" data-evc-key placeholder="${data.evconduit?.configured ? "API key saved — leave blank to keep it" : "EVConduit API key (evc_…)"}">
