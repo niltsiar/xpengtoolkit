@@ -127,12 +127,15 @@ the page falls back to a plain SVG route if the map cannot load.
 
 **Automatic pull from EVConduit.** If the exports are also in an EVConduit
 account, paste its profile API key (the one the EVConduit integration uses) on
-the Backfill tab, set the base URL and tick auto-pull. Every six hours the
-importer lists `GET /api/v1/xpeng/export-files`, skips windows already recorded
-(including the newest day), downloads the rest through the returned signed URL,
-and imports them. Only that read-only listing is called; the signed download
-needs no key. The key is stored in the config entry and can be removed from the
-panel.
+the Backfill tab, set the base URL and tick auto-pull. Every six hours, and on
+"Pull now", the importer lists `GET /api/v1/xpeng/export-files`. It skips
+windows already recorded (including the newest day) and windows that start
+after local recording began, downloads the rest through the returned signed URL,
+imports them and deletes each downloaded ZIP after its import. An export that
+fails to download is tried again on the next pull. Only that read-only listing
+is called; the signed download needs no key, and the key is not sent on to a
+redirect target. The key is stored in the config entry and can be removed from
+the panel.
 
 **GPS tracks for backfilled trips.** The export has no coordinates, so a
 backfilled trip has no map of its own. If GPSLogger writes its database (by
