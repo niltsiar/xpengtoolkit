@@ -21,8 +21,9 @@ import time
 import unittest
 import urllib.parse
 import urllib.request
-from datetime import timezone
+from datetime import datetime, timezone
 from unittest import mock
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import test_cardata_import as base  # noqa: E402
@@ -136,6 +137,22 @@ class PullTest(unittest.TestCase):
             time.sleep(0.2)
         return condition()
 
+    def archive_days(self, last, days):
+        """One archive row a day for *days* days, the newest at *last*."""
+        with store.opened(self.store_path) as conn:
+            for offset in range(days):
+                store.insert_export_samples(
+                    conn, [(VIN, last - offset * 86400, "power", "{}")]
+                )
+
+    def live_sample(self, ts):
+        with store.opened(self.store_path) as conn:
+            store.insert_samples(conn, [{"vin": VIN, "ts": ts}])
+
+
+def epoch(text):
+    return int(datetime.fromisoformat(text).timestamp())
+
 
 class NetworkErrorTest(PullTest):
     def test_a_dropped_connection_while_listing_is_reported(self):
@@ -176,6 +193,71 @@ class NetworkErrorTest(PullTest):
         self.assertEqual(
             runner.stats["evconduit"]["last"]["error"], "ValueError: bad row"
         )
+
+
+class SkipTest(PullTest):
+    """An export is fetched only when it can add archive rows to the store."""
+
+    def seen(self):
+        return json.loads(self.meta("evconduit_seen"))
+
+    def test_an_export_whose_last_day_is_archived_is_skipped_east_of_utc(self):
+        # 23:59:59Z on 12-09 is already 12-10 in Madrid.
+        self.archive_days(epoch("2026-12-09T12:00:00+00:00"), 26)
+        self.server.rows = [row("a", data_to="2026-12-09T23:59:59Z")]
+        self.runner(tz=ZoneInfo("Europe/Madrid")).pull_evconduit()
+        self.assertEqual(self.server.downloads, [])
+        self.assertEqual(self.seen(), ["a"])
+
+    def test_an_export_from_after_live_recording_began_is_skipped(self):
+        # Live rows win, so the import would cut every row of this window.
+        self.live_sample(epoch("2026-11-01T00:00:00+00:00"))
+        self.server.rows = [row("a", data_to="2026-12-09T23:59:59Z")]
+        self.runner().pull_evconduit()
+        self.assertEqual(self.server.downloads, [])
+        self.assertEqual(self.seen(), ["a"])
+
+    def test_an_export_across_live_start_is_skipped_when_the_archive_reaches_it(self):
+        self.live_sample(epoch("2026-12-05T12:00:00+00:00"))
+        self.archive_days(epoch("2026-12-05T06:00:00+00:00"), 26)
+        self.server.rows = [row("a", data_to="2026-12-09T23:59:59Z")]
+        self.runner().pull_evconduit()
+        self.assertEqual(self.server.downloads, [])
+        self.assertEqual(self.seen(), ["a"])
+
+    def test_a_body_that_is_not_a_zip_is_an_error_and_is_fetched_again(self):
+        self.server.rows = [row("a")]
+        self.server.bodies["a"] = b"<html>expired signature</html>"
+        runner = self.runner()
+        result = runner.pull_evconduit()
+        self.assertEqual(result["downloaded"], 0)
+        self.assertTrue(result["error"])
+        self.assertEqual(self.files(), [])
+        runner.pull_evconduit()
+        self.assertEqual(self.server.downloads, ["a", "a"])
+
+    def test_a_pulled_export_is_removed_after_it_is_imported(self):
+        self.server.rows = [row("a")]
+        result = self.runner().pull_evconduit()
+        self.assertEqual(result["downloaded"], 1)
+        self.assertEqual(self.files(), [])
+        with store.opened(self.store_path) as conn:
+            self.assertEqual(len(store.trips_between(conn, VIN, 0, 2**40)), 1)
+
+
+class LeftoverTest(PullTest):
+    def test_start_removes_stale_pull_part_files_and_keeps_a_live_one(self):
+        stale = os.path.join(self.directory, ".evconduit-old.part")
+        live = os.path.join(self.directory, ".evconduit-new.part")
+        for path in (stale, live):
+            with open(path, "wb") as handle:
+                handle.write(b"PK")
+        old = time.time() - 2 * importer.PARTIAL_FILE_GRACE_SECONDS
+        os.utime(stale, (old, old))
+        runner = self.runner(evconduit_enabled=False)
+        runner.start()
+        runner.stop()
+        self.assertEqual(self.files(), [".evconduit-new.part"])
 
 
 if __name__ == "__main__":

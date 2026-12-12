@@ -32,7 +32,7 @@ import shutil
 import threading
 import time
 import zipfile
-from datetime import date, datetime, time as dt_time, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from . import (
@@ -451,8 +451,8 @@ class CardataImporter:
         os.makedirs(os.path.join(self.directory, "imported"), exist_ok=True)
         os.makedirs(os.path.join(self.directory, "failed"), exist_ok=True)
         os.makedirs(os.path.join(self.directory, "covered"), exist_ok=True)
-        # Part files of uploads cut off by a restart. Another entry that watches
-        # the same folder can be mid-upload, so only idle files go.
+        # Part files of uploads and pulls cut off by a restart. Another entry
+        # that watches the same folder can be mid-upload, so only idle files go.
         incoming = os.path.join(self.directory, ".uploads")
         if os.path.isdir(incoming) and not os.access(
             incoming, os.R_OK | os.W_OK | os.X_OK
@@ -465,11 +465,18 @@ class CardataImporter:
                 _LOGGER.warning("XPENG cardata cannot use %s: %s", incoming, err)
         cutoff = time.time() - PARTIAL_FILE_GRACE_SECONDS
         try:
-            names = os.listdir(incoming)
+            paths = [os.path.join(incoming, name) for name in os.listdir(incoming)]
         except OSError:
-            names = []
-        for name in names:
-            path = os.path.join(incoming, name)
+            paths = []
+        try:
+            paths += [
+                os.path.join(self.directory, name)
+                for name in os.listdir(self.directory)
+                if name.startswith(".evconduit-") and name.endswith(".part")
+            ]
+        except OSError:
+            pass
+        for path in paths:
             try:
                 if os.path.getmtime(path) < cutoff:
                     os.unlink(path)
@@ -566,15 +573,9 @@ class CardataImporter:
                     continue
                 end_epoch = cardata_evconduit.data_to_epoch(item)
                 if end_epoch is not None:
-                    when = datetime.fromtimestamp(end_epoch, tz=self.tz).date()
                     try:
                         with cardata_store.opened(self.store_path) as conn:
-                            # A mostly-covered window still has to be imported
-                            # when its own last day is missing: a new daily
-                            # export exists to add exactly that day.
-                            covered = self._window_covered(
-                                conn, when
-                            ) and self._archive_day_present(conn, when)
+                            covered = self._pull_adds_nothing(conn, end_epoch)
                     except Exception:  # noqa: BLE001 - fall through and import
                         covered = False
                     if covered:
@@ -592,20 +593,25 @@ class CardataImporter:
                         target,
                         user_agent=self.user_agent,
                     )
+                    if not zipfile.is_zipfile(target):
+                        raise cardata_evconduit.EvconduitError(
+                            "Downloaded export file is not a ZIP"
+                        )
                     os.replace(target, final)
                 except cardata_evconduit.EvconduitError as err:
                     result["error"] = str(err)
-                    try:
-                        os.unlink(target)
-                    except OSError:
-                        pass
                     continue
                 except OSError as err:
                     result["error"] = f"{type(err).__name__}: {err}"
                     continue
+                finally:
+                    try:
+                        os.unlink(target)
+                    except OSError:
+                        pass
 
-                # The normal import path moves the file and attaches GPS.
-                self._process(final)
+                # The normal import path, with GPS. EVConduit keeps the source.
+                self._process(final, keep_imported=False)
                 seen.add(item.id)
                 result["downloaded"] += 1
 
@@ -777,14 +783,24 @@ class CardataImporter:
             if pending:
                 self._queue.put(pending[0])
 
-    def _archive_day_present(self, conn, when: date) -> bool:
-        start = int(
-            datetime.combine(when, dt_time.min, tzinfo=self.tz).timestamp()
-        )
+    def _pull_adds_nothing(self, conn, end: int) -> bool:
+        """Whether an export whose window ends at *end* adds no row.
+
+        The import cuts every row from the oldest live sample on, so a window
+        that starts after it adds nothing. Otherwise the part before live start
+        must be mostly archived, its own last day included: a new daily export
+        exists to add exactly that day.
+        """
+        window = self.COVERAGE_DAYS * 86400
+        live = cardata_store.oldest_sample(conn, self.vin)
+        if live is not None and end - window >= live:
+            return True
+        limit = end if live is None else min(end, live)
         return (
-            cardata_store.archive_day_count(
-                conn, self.vin, start, start + 86400
-            ) > 0
+            cardata_store.archive_day_count(conn, self.vin, limit - window, limit)
+            >= self.COVERAGE_MIN_DAYS
+            and cardata_store.archive_day_count(conn, self.vin, limit - 86400, limit)
+            > 0
         )
 
     def _window_covered(self, conn, when: date) -> bool:
@@ -796,7 +812,7 @@ class CardataImporter:
         days = cardata_store.archive_day_count(conn, self.vin, start, end)
         return days >= self.COVERAGE_MIN_DAYS
 
-    def _process(self, path: str) -> None:
+    def _process(self, path: str, *, keep_imported: bool = True) -> None:
         if not os.path.isfile(path):
             return
         try:
@@ -859,7 +875,10 @@ class CardataImporter:
                         "XPENG cardata: %s was already imported, skipping",
                         result["filename"],
                     )
-                self._move(path, "imported")
+                if keep_imported:
+                    self._move(path, "imported")
+                else:
+                    os.unlink(path)
                 self.attach_gps()
                 # Coverage changed (or the file was a duplicate): look again.
                 self._scan_requested = True
