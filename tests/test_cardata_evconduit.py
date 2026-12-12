@@ -18,6 +18,7 @@ import sys
 import tempfile
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 import urllib.response
 
@@ -95,6 +96,35 @@ class UrlTest(unittest.TestCase):
         self.assertIn("updated_since=2026-10-01T00%3A00%3A00Z", url)
         self.assertIn("cursor=abc", url)
 
+    def test_a_page_request_carries_the_base_window_cursor_and_limit(self):
+        opener = FakeOpener(b'{"data": []}')
+        evc.fetch_page(
+            "https://x.test/", "key", updated_since="2026-10-01T00:00:00Z",
+            cursor="abc", opener=opener,
+        )
+        url = urllib.parse.urlsplit(opener.requests[0].full_url)
+        self.assertEqual(
+            (url.scheme, url.netloc, url.path),
+            ("https", "x.test", "/api/v1/xpeng/export-files"),
+        )
+        self.assertEqual(
+            urllib.parse.parse_qs(url.query),
+            {"limit": ["100"], "updated_since": ["2026-10-01T00:00:00Z"], "cursor": ["abc"]},
+        )
+
+    def test_the_callers_user_agent_is_sent(self):
+        agent = "HomeAssistant/2030.1.0"
+        opener = FakeOpener(b'{"data": []}')
+        evc.fetch_page("https://x.test", "key", opener=opener, user_agent=agent)
+        with tempfile.TemporaryDirectory() as tmp:
+            evc.download(
+                "https://x.test/file", f"{tmp}/x.zip", opener=opener, user_agent=agent
+            )
+        self.assertEqual(
+            [request.get_header("User-agent") for request in opener.requests],
+            [agent, agent],
+        )
+
 
 class ParseTest(unittest.TestCase):
     def test_a_page_parses_into_items(self):
@@ -125,6 +155,12 @@ class ParseTest(unittest.TestCase):
     def test_a_missing_download_url_is_not_downloadable(self):
         item = evc.ExportFile.from_item(dict(ITEM, download_url=None))
         self.assertFalse(item.downloadable)
+
+    def test_a_row_whose_file_is_gone_is_not_downloadable(self):
+        for availability in (False, None):
+            with self.subTest(file_available=availability):
+                item = evc.ExportFile.from_item(dict(ITEM, file_available=availability))
+                self.assertFalse(item.downloadable)
 
     def test_an_id_that_is_unsafe_in_a_file_name_is_dropped(self):
         for unsafe in ("../x", "/../../escaped", "a\x00b", "x" * 65):
@@ -200,6 +236,36 @@ class DownloadTest(unittest.TestCase):
             )
             self.assertEqual(written, len(payload))
             self.assertEqual(pathlib.Path(target).read_bytes(), payload)
+
+    def test_a_download_over_several_reads_is_written_whole(self):
+        payload = bytes(range(256)) * 3000  # 768 000 bytes
+        with tempfile.TemporaryDirectory() as tmp:
+            target = f"{tmp}/export.zip"
+            written = evc.download(
+                "https://example.test/file", target, opener=FakeOpener(payload)
+            )
+            self.assertEqual(written, len(payload))
+            self.assertEqual(pathlib.Path(target).read_bytes(), payload)
+
+    def test_a_download_over_the_size_limit_is_refused(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            evc, "MAX_DOWNLOAD_BYTES", 300_000
+        ):
+            with self.assertRaises(evc.EvconduitError):
+                evc.download(
+                    "https://example.test/file", f"{tmp}/export.zip",
+                    opener=FakeOpener(b"x" * 600_000),
+                )
+
+    def test_an_empty_download_is_an_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(evc.EvconduitError):
+                evc.download(
+                    "https://example.test/file", f"{tmp}/export.zip",
+                    opener=FakeOpener(b""),
+                )
 
     def test_download_refuses_a_non_http_url(self):
         with tempfile.TemporaryDirectory() as tmp:

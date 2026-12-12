@@ -134,8 +134,8 @@ class PullTest(unittest.TestCase):
         )
 
     def wait_for(self, condition, seconds=10):
-        deadline = time.time() + seconds
-        while time.time() < deadline and not condition():
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline and not condition():
             time.sleep(0.2)
         return condition()
 
@@ -154,6 +154,56 @@ class PullTest(unittest.TestCase):
 
 def epoch(text):
     return int(datetime.fromisoformat(text).timestamp())
+
+
+class PullFlowTest(PullTest):
+    def test_a_first_pull_imports_and_stores_the_watermark_and_the_id(self):
+        self.server.rows = [row("a", updated="2026-12-10T10:00:00Z")]
+        result = self.runner().pull_evconduit()
+        self.assertEqual((result["downloaded"], result["error"]), (1, None))
+        since = datetime.fromisoformat(self.server.listings[0]["updated_since"])
+        self.assertAlmostEqual(
+            (datetime.now(timezone.utc) - since).total_seconds() / 86400, 120, delta=1
+        )
+        self.assertEqual(self.meta("evconduit_watermark"), "2026-12-10T09:55:00Z")
+        self.assertEqual(json.loads(self.meta("evconduit_seen")), ["a"])
+
+    def test_a_seen_export_is_not_fetched_again(self):
+        self.server.rows = [row("a", updated="2026-12-10T10:00:00Z")]
+        runner = self.runner()
+        runner.pull_evconduit()
+        result = runner.pull_evconduit()
+        self.assertEqual(self.server.listings[1]["updated_since"], "2026-12-10T09:55:00Z")
+        self.assertEqual(self.server.downloads, ["a"])
+        self.assertEqual((result["checked"], result["skipped"]), (1, 1))
+
+    def test_nothing_is_listed_when_disabled_or_without_a_key(self):
+        for options in (
+            {"evconduit_enabled": False}, {"evconduit_key": None},
+            {"evconduit_key": "   "},
+        ):
+            with self.subTest(**options):
+                self.assertIsNone(self.runner(**options).pull_evconduit())
+        self.assertEqual(self.server.listings, [])
+
+    def test_the_worker_pulls_at_start_and_then_every_six_hours(self):
+        runner = self.runner()
+        pulls = []
+        runner.pull_evconduit = lambda: pulls.append(clock[0])
+        clock = [1_000_000.0]
+        with mock.patch.object(importer.time, "time", lambda: clock[0]):
+            runner.start()
+            try:
+                self.assertTrue(self.wait_for(lambda: len(pulls) == 1))
+                clock[0] += 21600 - 10
+                runner.request_scan()
+                time.sleep(0.5)
+                self.assertEqual(len(pulls), 1)
+                clock[0] += 20
+                runner.request_scan()
+                self.assertTrue(self.wait_for(lambda: len(pulls) == 2))
+            finally:
+                runner.stop()
 
 
 class NetworkErrorTest(PullTest):
@@ -210,6 +260,12 @@ class SkipTest(PullTest):
         self.runner(tz=ZoneInfo("Europe/Madrid")).pull_evconduit()
         self.assertEqual(self.server.downloads, [])
         self.assertEqual(self.seen(), ["a"])
+
+    def test_a_mostly_archived_export_is_fetched_when_its_last_day_is_missing(self):
+        self.archive_days(epoch("2026-12-09T12:00:00+00:00"), 26)
+        self.server.rows = [row("a", data_to="2026-12-10T23:59:59Z")]
+        self.runner().pull_evconduit()
+        self.assertEqual(self.server.downloads, ["a"])
 
     def test_an_export_from_after_live_recording_began_is_skipped(self):
         # Live rows win, so the import would cut every row of this window.
