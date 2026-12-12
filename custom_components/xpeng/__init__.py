@@ -289,6 +289,7 @@ def _record_credential_success(refresh_state: dict | None) -> None:
     refresh_state["last_success_at"] = time.time()
     refresh_state["last_error"] = None
     refresh_state["consecutive_failures"] = 0
+    refresh_state["first_failure_at"] = 0.0
 
 def _record_credential_failure(refresh_state: dict | None, reason: str) -> None:
     """Note why a refresh attempt failed, for the credentials-valid sensor.

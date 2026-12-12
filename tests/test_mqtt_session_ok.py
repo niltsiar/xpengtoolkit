@@ -26,10 +26,15 @@ The fixes pinned here:
 from __future__ import annotations
 
 import importlib.util
+import logging
 import pathlib
+import socket
+import ssl
 import sys
+import time
 import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _component  # noqa: E402
@@ -140,6 +145,84 @@ class TestSessionOk(unittest.TestCase):
         self.client.set_session_ok_callback(None)
         self.client._on_connect(self.client._client, None, {}, 0)
         self.client._on_disconnect(self.client._client, None, None, "x")
+
+
+class _FastTime:
+    """``time`` for mqtt_client only: connect()'s 10 s wait passes in about 1 s."""
+
+    def __init__(self, monotonic=None):
+        self._monotonic = monotonic
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+    def sleep(self, seconds):
+        _REAL_SLEEP(0.01)
+
+    def monotonic(self):
+        return self._monotonic() if self._monotonic else time.monotonic()
+
+
+_REAL_SLEEP = time.sleep
+
+
+def _connect_failure_warnings(records):
+    return [
+        record.getMessage() for record in records
+        if record.levelno == logging.WARNING and "could not connect" in record.getMessage()
+    ]
+
+
+class TestConnectFailuresAreLogged(unittest.TestCase):
+    """connect_async gives a DNS, TCP or TLS error to paho, which only retries."""
+
+    @unittest.skipUnless(
+        getattr(mqtt_client.mqtt, "__file__", None), "needs the real paho-mqtt"
+    )
+    def test_a_refused_first_connect_warns_with_its_cause(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        client = mqtt_client.XPengMQTTClient(
+            client_id="xmart:app:10225403:4dc51b29c3dee8b8ea6f7648ce407ffa",
+            password="P1",
+            server=f"127.0.0.1:{port}",
+            user_id="10225403",
+        )
+        with mock.patch.object(
+            mqtt_client, "build_tls_context", return_value=ssl.create_default_context()
+        ), mock.patch.object(mqtt_client, "time", _FastTime()), self.assertLogs(
+            mqtt_client._LOGGER, logging.WARNING
+        ) as logs:
+            try:
+                client.connect()
+            finally:
+                client.disconnect()
+        warnings = _connect_failure_warnings(logs.records)
+        self.assertEqual(len(warnings), 1, logs.output)
+        self.assertIn("refused", warnings[0].lower())
+
+    def test_repeated_failures_warn_once_per_interval(self):
+        client = _client()
+        clock = [1000.0]
+
+        def fail():
+            try:
+                raise OSError(-3, "Try again")
+            except OSError:
+                client._on_connect_fail(client._client, None)
+
+        with mock.patch.object(
+            mqtt_client, "time", _FastTime(lambda: clock[0])
+        ), self.assertLogs(mqtt_client._LOGGER, logging.DEBUG) as logs:
+            fail()
+            clock[0] += 30
+            fail()
+            clock[0] += mqtt_client.CONNECT_FAIL_LOG_SECONDS
+            fail()
+        warnings = _connect_failure_warnings(logs.records)
+        self.assertEqual(len(warnings), 2, logs.output)
+        self.assertIn("Try again", warnings[0])
 
 
 class TestFirstConnectRetries(unittest.TestCase):

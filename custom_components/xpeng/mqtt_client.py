@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import ssl
+import sys
 import threading
 import time
 from pathlib import Path
@@ -23,6 +24,10 @@ CERT_DIR = Path(__file__).parent / "certs"
 # project — see certs/README.md). The one list lives here and is imported by
 # config_flow.py for its options-form validation.
 CERT_FILES: Final = ("ca-chain.crt", "client-cert-0.pem", "client-key.pem")
+
+# Seconds between two WARNINGs for a failed connect. paho retries every 10-30 s
+# while DNS, the network or TLS fails, so one line an attempt would flood the log.
+CONNECT_FAIL_LOG_SECONDS: Final = 900.0
 
 
 def missing_cert_files(cert_dir: str | Path) -> list[Path]:
@@ -334,6 +339,7 @@ class XPengMQTTClient:
         # same credential before anything is minted. See SETTLE_RETRY_DELAYS.
         self._last_reconnect_at: float = 0.0
         self._settle_refusals: int = 0
+        self._connect_fail_logged_at: float | None = None
         # When the credential in hand stops working, and the callback that mints a
         # new one on demand (the app's model: mint immediately before connecting,
         # never on a timer).
@@ -645,6 +651,7 @@ class XPengMQTTClient:
         client.on_message = self._on_message
         client.on_disconnect = self._on_disconnect
         client.on_subscribe = self._on_subscribe
+        client.on_connect_fail = self._on_connect_fail
 
         # Let paho handle reconnection
         # max_delay must stay BELOW the credential rotation interval
@@ -885,7 +892,10 @@ class XPengMQTTClient:
         # Detach callbacks first: if the thread outlives this call, it must not
         # keep feeding the coordinator, the watchdog or the auth-failure path as
         # a ghost of a client nobody owns any more.
-        for attr in ("on_connect", "on_message", "on_disconnect", "on_subscribe"):
+        for attr in (
+            "on_connect", "on_message", "on_disconnect", "on_subscribe",
+            "on_connect_fail",
+        ):
             try:
                 setattr(client, attr, None)
             except Exception:  # noqa: BLE001 - teardown must never raise
@@ -1169,6 +1179,24 @@ class XPengMQTTClient:
                 self._auth_failure_callback()
             else:
                 _LOGGER.warning("No auth_failure_callback set — auto-refresh not configured")
+
+    def _on_connect_fail(self, client: mqtt.Client, userdata: Any) -> None:
+        """paho could not open the connection (DNS, TCP or TLS) and will retry."""
+        # paho calls this inside its ``except OSError`` and does not pass the
+        # error, so it is read from the exception being handled.
+        error = sys.exc_info()[1]
+        now = time.monotonic()
+        if (
+            self._connect_fail_logged_at is not None
+            and now - self._connect_fail_logged_at < CONNECT_FAIL_LOG_SECONDS
+        ):
+            _LOGGER.debug("XPENG MQTT connect failed again: %s", error)
+            return
+        self._connect_fail_logged_at = now
+        _LOGGER.warning(
+            "XPENG MQTT could not connect to %s: %s - paho keeps retrying",
+            self._server, error,
+        )
 
     def _on_disconnect(
         self,

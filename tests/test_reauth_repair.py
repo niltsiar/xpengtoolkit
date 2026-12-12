@@ -430,6 +430,20 @@ class TestReauthRepair(unittest.TestCase):
         self.assertIn('if not refresh_state.get("first_failure_at"):', source)
         self.assertIn('refresh_state["first_failure_at"] = 0.0', source)
 
+    def test_a_session_success_ends_the_failure_run(self):
+        """A later failure run must wait the full renewal window again.
+
+        The session-ok callback (CONNACK, an unrefused drop) reports success far
+        more often than a mint does; if it left the old run's start in place, the
+        next run could raise the re-onboarding card at its fifth failure.
+        """
+        refresh_state = {
+            "consecutive_failures": 3, "first_failure_at": 1000.0, "last_error": "x",
+        }
+        self.mod._record_credential_success(refresh_state)
+        self.assertEqual(refresh_state["consecutive_failures"], 0)
+        self.assertFalse(refresh_state["first_failure_at"])
+
     def test_translation_keys_match_the_code(self):
         """The card and the flow must have text for every key they reference.
 
