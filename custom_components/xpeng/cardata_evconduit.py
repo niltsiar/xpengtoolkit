@@ -17,6 +17,7 @@ import http.client
 import json
 import logging
 import os
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -51,6 +52,9 @@ DEFAULT_USER_AGENT = "HomeAssistant/2026.12.2"
 #: 1970: older rows are expired and carry no file, so scanning them is pointless.
 INITIAL_LOOKBACK_DAYS = 120
 
+#: The id names the downloaded file, so it must not reach outside the folder.
+_SAFE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
 
 class EvconduitError(RuntimeError):
     """A failed call, with enough context for the panel to explain it."""
@@ -79,7 +83,7 @@ class ExportFile:
     @classmethod
     def from_item(cls, item: dict[str, Any]) -> "ExportFile | None":
         export_id = str(item.get("id") or "").strip()
-        if not export_id:
+        if not _SAFE_ID.fullmatch(export_id):
             return None
         availability = item.get("file_available")
         return cls(

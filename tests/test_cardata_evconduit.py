@@ -123,6 +123,12 @@ class ParseTest(unittest.TestCase):
         item = evc.ExportFile.from_item(dict(ITEM, download_url=None))
         self.assertFalse(item.downloadable)
 
+    def test_an_id_that_is_unsafe_in_a_file_name_is_dropped(self):
+        for unsafe in ("../x", "/../../escaped", "a\x00b", "x" * 65):
+            with self.subTest(id=unsafe):
+                self.assertIsNone(evc.ExportFile.from_item(dict(ITEM, id=unsafe)))
+        self.assertEqual(evc.ExportFile.from_item(ITEM).id, ITEM["id"])
+
     def test_http_401_becomes_a_readable_error(self):
         def opener(request, timeout=None):
             raise urllib.error.HTTPError(
