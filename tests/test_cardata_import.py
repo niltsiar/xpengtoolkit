@@ -362,6 +362,29 @@ class AFreshBrokenFileTest(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(self.watch, "failed", "export.zip")))
 
 
+class UploadLeftoversTest(unittest.TestCase):
+    def test_start_removes_stale_upload_files_and_keeps_a_live_one(self):
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            uploads = os.path.join(tmp, "incoming", ".uploads")
+            os.makedirs(uploads)
+            stale = os.path.join(uploads, "1-1.part")
+            live = os.path.join(uploads, "1-2.part")
+            for path in (stale, live):
+                with open(path, "wb") as handle:
+                    handle.write(b"PK")
+            old = time.time() - 2 * importer.PARTIAL_FILE_GRACE_SECONDS
+            os.utime(stale, (old, old))
+            runner = importer.CardataImporter(
+                store_path=f"{tmp}/cardata.db", vin=VIN,
+                directory=os.path.join(tmp, "incoming"), tz=timezone.utc,
+            )
+            runner.start()
+            runner.stop()
+            self.assertEqual(os.listdir(uploads), ["1-2.part"])
+
+
 class MigrationTest(unittest.TestCase):
     def test_a_version_one_database_gains_provenance_columns(self):
         with tempfile.TemporaryDirectory() as tmp:

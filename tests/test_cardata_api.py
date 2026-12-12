@@ -201,6 +201,85 @@ class SettingsSaveTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.hass.config_entries.reloads, ["E1", "E1"])
 
 
+class _Part:
+    name = "file"
+    filename = "export.zip"
+
+    def __init__(self, chunks, error=None):
+        self._chunks = list(chunks)
+        self._error = error
+
+    async def read_chunk(self, size):
+        if self._chunks:
+            return self._chunks.pop(0)
+        if self._error is not None:
+            raise self._error
+        return b""
+
+
+class _Upload(_Request):
+    def __init__(self, part):
+        super().__init__()
+        self._parts = [part]
+
+    async def multipart(self):
+        upload = self
+
+        class _Reader:
+            async def next(self):
+                return upload._parts.pop(0) if upload._parts else None
+
+        return _Reader()
+
+
+class UploadTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        import tempfile
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.submitted: list[str] = []
+        importer = types.SimpleNamespace(
+            directory=self.tmp.name, submit=self.submitted.append
+        )
+        self.hass = _Hass()
+        self.hass.data[CONST.DOMAIN]["E1"] = {"cardata_import": importer}
+        self.view = api.CardataImportView(self.hass)
+        self.uploads = pathlib.Path(self.tmp.name) / ".uploads"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    async def _post(self, part):
+        from aiohttp import web
+
+        with self.assertRaises(web.HTTPException) as caught:
+            await self.view.post(_Upload(part))
+        return caught.exception
+
+    async def test_an_upload_over_the_limit_leaves_no_temp_file(self):
+        from unittest import mock
+
+        importer = sys.modules["custom_components.xpeng.cardata_importer"]
+        with mock.patch.object(importer, "MAX_UPLOAD_BYTES", 10):
+            error = await self._post(_Part([b"PK" * 4, b"PK" * 4]))
+        self.assertEqual(error.status, 413)
+        self.assertEqual(list(self.uploads.iterdir()), [])
+
+    async def test_a_dropped_upload_leaves_no_temp_file(self):
+        error = await self._post(_Part([b"PK" * 4], ConnectionResetError("peer gone")))
+        self.assertEqual(error.status, 400)
+        self.assertEqual(list(self.uploads.iterdir()), [])
+        self.assertEqual(self.submitted, [])
+
+    async def test_a_complete_upload_is_queued(self):
+        response = await self.view.post(_Upload(_Part([b"PK" * 4])))
+        self.assertEqual(response.status, 202)
+        self.assertEqual(self.submitted, [f"{self.tmp.name}/export.zip"])
+        self.assertEqual(list(self.uploads.iterdir()), [])
+
+
+importlib.import_module("custom_components.xpeng.cardata_importer")
+
 _IMPORTS.finish(globals())
 
 if __name__ == "__main__":

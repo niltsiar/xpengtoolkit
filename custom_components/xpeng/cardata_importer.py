@@ -419,6 +419,21 @@ class CardataImporter:
         os.makedirs(os.path.join(self.directory, "imported"), exist_ok=True)
         os.makedirs(os.path.join(self.directory, "failed"), exist_ok=True)
         os.makedirs(os.path.join(self.directory, "covered"), exist_ok=True)
+        # Part files of uploads cut off by a restart. Another entry that watches
+        # the same folder can be mid-upload, so only idle files go.
+        incoming = os.path.join(self.directory, ".uploads")
+        cutoff = time.time() - PARTIAL_FILE_GRACE_SECONDS
+        try:
+            names = os.listdir(incoming)
+        except OSError:
+            names = []
+        for name in names:
+            path = os.path.join(incoming, name)
+            try:
+                if os.path.getmtime(path) < cutoff:
+                    os.unlink(path)
+            except OSError:
+                continue
         self._thread = threading.Thread(
             target=self._run, name=f"xpeng-cardata-import-{self.vin}", daemon=True
         )

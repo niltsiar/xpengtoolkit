@@ -10,8 +10,11 @@ already has.
 """
 from __future__ import annotations
 
+import contextlib
+import functools
 import json
 import logging
+import os
 from datetime import datetime, timezone
 from typing import Any
 
@@ -58,6 +61,11 @@ def recorder_for(hass: HomeAssistant) -> Any | None:
         if isinstance(data, dict) and data.get(DATA_KEY) is not None:
             return data[DATA_KEY]
     return None
+
+
+def _discard(path: str) -> None:
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path)
 
 
 def _days(request: web.Request, default: int = 30) -> int:
@@ -423,14 +431,15 @@ class CardataImportView(_CardataView):
         if importer is None:
             raise web.HTTPServiceUnavailable(reason="Local recording is not enabled")
 
-        import os
         import time as _time
 
         from .cardata_importer import MAX_UPLOAD_BYTES
 
         directory = importer.directory
         incoming = os.path.join(directory, ".uploads")
-        await self.hass.async_add_executor_job(os.makedirs, incoming, True, True)
+        await self.hass.async_add_executor_job(
+            functools.partial(os.makedirs, incoming, exist_ok=True)
+        )
 
         saved: str | None = None
         try:
@@ -452,22 +461,26 @@ class CardataImportView(_CardataView):
                 handle = await self.hass.async_add_executor_job(open, temp, "wb")
                 size = 0
                 try:
-                    while True:
-                        chunk = await part.read_chunk(256 * 1024)
-                        if not chunk:
-                            break
-                        size += len(chunk)
-                        if size > MAX_UPLOAD_BYTES:
-                            raise web.HTTPRequestEntityTooLarge(
-                                max_size=MAX_UPLOAD_BYTES, actual_size=size
-                            )
-                        await self.hass.async_add_executor_job(handle.write, chunk)
-                finally:
-                    await self.hass.async_add_executor_job(handle.close)
-                if size == 0:
-                    await self.hass.async_add_executor_job(os.unlink, temp)
-                    raise web.HTTPBadRequest(reason="Empty upload")
-                await self.hass.async_add_executor_job(os.replace, temp, target)
+                    try:
+                        while True:
+                            chunk = await part.read_chunk(256 * 1024)
+                            if not chunk:
+                                break
+                            size += len(chunk)
+                            if size > MAX_UPLOAD_BYTES:
+                                raise web.HTTPRequestEntityTooLarge(
+                                    max_size=MAX_UPLOAD_BYTES, actual_size=size
+                                )
+                            await self.hass.async_add_executor_job(handle.write, chunk)
+                    finally:
+                        await self.hass.async_add_executor_job(handle.close)
+                    if size == 0:
+                        raise web.HTTPBadRequest(reason="Empty upload")
+                    await self.hass.async_add_executor_job(os.replace, temp, target)
+                except BaseException:
+                    # Nothing scans .uploads, so a part file left here stays.
+                    await self.hass.async_add_executor_job(_discard, temp)
+                    raise
                 saved = target
                 break
         except web.HTTPException:
