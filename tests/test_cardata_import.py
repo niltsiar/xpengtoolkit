@@ -302,16 +302,15 @@ class WatcherTest(unittest.TestCase):
             try:
                 shutil.copy(source, os.path.join(watch, "export.zip"))
                 runner.request_scan()
+                # The move to imported/ comes after the trips are written.
+                imported = os.path.join(watch, "imported", "export.zip")
                 deadline = time.time() + 10
-                trips = []
-                while time.time() < deadline:
-                    with store.opened(store_path) as conn:
-                        trips = store.trips_between(conn, VIN, 0, 2**40)
-                    if trips:
-                        break
+                while time.time() < deadline and not os.path.isfile(imported):
                     time.sleep(0.2)
+                self.assertTrue(os.path.isfile(imported))
+                with store.opened(store_path) as conn:
+                    trips = store.trips_between(conn, VIN, 0, 2**40)
                 self.assertEqual(len(trips), 1)
-                self.assertTrue(os.path.isfile(os.path.join(watch, "imported", "export.zip")))
             finally:
                 runner.stop()
 
