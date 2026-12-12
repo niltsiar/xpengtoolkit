@@ -285,6 +285,14 @@ class UploadTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list(self.uploads.iterdir()), [])
         self.assertEqual(self.submitted, [])
 
+    async def test_a_cancelled_upload_leaves_no_temp_file(self):
+        # aiohttp cancels the handler when the client goes away mid-upload.
+        part = _Part([b"PK" * 4], asyncio.CancelledError())
+        with self.assertRaises(asyncio.CancelledError):
+            await self.view.post(_Upload(part))
+        self.assertEqual(list(self.uploads.iterdir()), [])
+        self.assertEqual(self.submitted, [])
+
     async def test_a_complete_upload_is_queued(self):
         response = await self.view.post(_Upload(_Part([b"PK" * 4])))
         self.assertEqual(response.status, 202)
