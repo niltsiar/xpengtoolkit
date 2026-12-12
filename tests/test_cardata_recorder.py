@@ -166,8 +166,8 @@ class TheRebuildWindowEdge(unittest.TestCase):
     """The rolling rebuild window passes through every session three days later."""
 
     DRIVE_START = int(datetime(2026, 1, 5, 6, 0, tzinfo=timezone.utc).timestamp())
-    CHARGE_START = DRIVE_START + 2 * 3600
-    CHARGE_END = CHARGE_START + 8 * 3600
+    CHARGE_START = DRIVE_START + 3600
+    CHARGE_END = CHARGE_START + 2 * 3600
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -176,16 +176,8 @@ class TheRebuildWindowEdge(unittest.TestCase):
             hass=FakeHass(), vin=VIN, coordinator=FakeCoordinator(),
             store_path=self.path, capacity_kwh=87.5, timezone_obj=timezone.utc,
         )
-        # A 30 km drive at 30 s samples, then an 8 h 7 kW charge at 60 s samples.
-        rows = [
-            _sample(self.DRIVE_START + i * 30, speed=60.0, odometer=12000.0 + i * 0.5)
-            for i in range(61)
-        ]
-        rows += [
-            _sample(self.CHARGE_START + i * 60, odometer=12030.0,
-                    soc=16.0 + 64.0 * i / 480, charging=True, power=7.0)
-            for i in range(481)
-        ]
+
+    def _insert(self, rows):
         with store.opened(self.path) as conn:
             store.insert_samples(conn, rows)
 
@@ -200,6 +192,14 @@ class TheRebuildWindowEdge(unittest.TestCase):
         return trips, charges, daily
 
     def test_a_drive_and_a_charge_stay_one_row_each_as_the_window_passes(self):
+        # A 30 km drive at 30 s samples, then a 2 h 7 kW charge at 60 s samples.
+        self._insert(
+            [_sample(self.DRIVE_START + i * 30, speed=60.0, odometer=12000.0 + i * 0.5)
+             for i in range(61)]
+            + [_sample(self.CHARGE_START + i * 60, odometer=12030.0,
+                       soc=16.0 + 16.0 * i / 120, charging=True, power=7.0)
+               for i in range(121)]
+        )
         window = recorder_module.REBUILD_DAYS * 86400
         self.recorder._rebuild(self.DRIVE_START - 600 + window)
         trips, charges, _daily = self._sessions()
@@ -207,7 +207,7 @@ class TheRebuildWindowEdge(unittest.TestCase):
         self.assertEqual(len(charges), 1)
         distance, energy = trips[0]["distance_km"], charges[0]["energy_kwh"]
         self.assertAlmostEqual(distance, 30.0)
-        self.assertAlmostEqual(energy, 56.0, places=1)
+        self.assertAlmostEqual(energy, 14.0, places=1)
 
         for start in range(self.DRIVE_START - 300, self.CHARGE_END + 900, 300):
             self.recorder._rebuild(start + window)
@@ -223,6 +223,32 @@ class TheRebuildWindowEdge(unittest.TestCase):
             self.assertEqual(
                 (daily[0]["trips"], daily[0]["charges"], daily[0]["distance_km"]),
                 (1, 1, distance), start,
+            )
+
+    def test_a_charge_that_starts_inside_a_trip_keeps_the_trip_whole(self):
+        # A short charging stop inside a drive, then a slow charge. The charge
+        # runs across the trip's end, so the start moves back twice.
+        self._insert(
+            [_sample(self.DRIVE_START + i * 30, speed=60.0, odometer=12000.0 + i * 0.5)
+             for i in range(41)]
+            + [_sample(self.DRIVE_START + 1230 + i * 60, odometer=12020.0, soc=40.0 + i,
+                       charging=True, power=50.0) for i in range(5)]
+            + [_sample(self.DRIVE_START + 1530 + i * 30, speed=60.0,
+                       odometer=12020.5 + i * 0.5, soc=44.0) for i in range(10)]
+            + [_sample(self.DRIVE_START + 2500 + i * 700, odometer=12025.0, soc=45.0 + i,
+                       charging=True, power=7.0) for i in range(10)]
+        )
+        window = recorder_module.REBUILD_DAYS * 86400
+        for start in range(self.DRIVE_START - 300, self.DRIVE_START + 9200, 300):
+            self.recorder._rebuild(start + window)
+            trips, charges, _daily = self._sessions()
+            self.assertEqual(
+                [(t["started_at"], t["ended_at"]) for t in trips],
+                [(self.DRIVE_START, self.DRIVE_START + 1800)], start,
+            )
+            self.assertEqual(
+                [(c["started_at"], c["ended_at"]) for c in charges],
+                [(self.DRIVE_START + 1230, self.DRIVE_START + 8800)], start,
             )
 
 
