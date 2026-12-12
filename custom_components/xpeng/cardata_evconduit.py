@@ -13,6 +13,7 @@ way. The surface used here is GET-only, and the key is never logged.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import os
@@ -178,6 +179,8 @@ def fetch_page(
         raise EvconduitError(f"Connection failed: {err.reason}") from err
     except TimeoutError as err:
         raise EvconduitError("EVConduit timed out") from err
+    except (OSError, http.client.HTTPException) as err:
+        raise EvconduitError(f"Connection failed: {type(err).__name__}: {err}") from err
 
     try:
         payload = json.loads(body.decode("utf-8", "replace"))
@@ -250,6 +253,8 @@ def download(
         raise EvconduitError(f"Download failed: HTTP {err.code}", status=err.code) from err
     except urllib.error.URLError as err:
         raise EvconduitError(f"Download failed: {err.reason}") from err
+    except (OSError, http.client.HTTPException) as err:
+        raise EvconduitError(f"Download failed: {type(err).__name__}: {err}") from err
     if total == 0:
         raise EvconduitError("Download was empty")
     return total

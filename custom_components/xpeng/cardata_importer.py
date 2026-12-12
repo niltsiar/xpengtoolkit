@@ -720,7 +720,13 @@ class CardataImporter:
                 and self.evconduit_key
                 and now >= next_evconduit
             ):
-                self.pull_evconduit()
+                try:
+                    self.pull_evconduit()
+                except Exception as err:  # noqa: BLE001 - the watcher must never die
+                    _LOGGER.warning("XPENG cardata EVConduit pull failed: %s", err)
+                    self._evconduit_last = {
+                        "error": f"{type(err).__name__}: {err}", "at": int(time.time()),
+                    }
                 next_evconduit = time.time() + EVCONDUIT_INTERVAL_SECONDS
                 now = time.time()
             if self._scan_requested or now >= next_scan:
