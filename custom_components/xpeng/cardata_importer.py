@@ -431,6 +431,15 @@ class CardataImporter:
         # Part files of uploads cut off by a restart. Another entry that watches
         # the same folder can be mid-upload, so only idle files go.
         incoming = os.path.join(self.directory, ".uploads")
+        if os.path.isdir(incoming) and not os.access(
+            incoming, os.R_OK | os.W_OK | os.X_OK
+        ):
+            # Upstream 0.7.x created it with mode 0o001 (makedirs got True as
+            # its mode), which blocks every upload where HA does not run as root.
+            try:
+                os.chmod(incoming, 0o755)
+            except OSError as err:
+                _LOGGER.warning("XPENG cardata cannot use %s: %s", incoming, err)
         cutoff = time.time() - PARTIAL_FILE_GRACE_SECONDS
         try:
             names = os.listdir(incoming)

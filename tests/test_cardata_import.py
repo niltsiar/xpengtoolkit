@@ -421,6 +421,25 @@ class UploadLeftoversTest(unittest.TestCase):
             runner.stop()
             self.assertEqual(os.listdir(uploads), ["1-2.part"])
 
+    @unittest.skipIf(os.geteuid() == 0, "root ignores mode bits")
+    def test_start_makes_an_unwritable_uploads_folder_usable(self):
+        # Upstream 0.7.x created .uploads with mode 0o001.
+        with tempfile.TemporaryDirectory() as tmp:
+            uploads = os.path.join(tmp, "incoming", ".uploads")
+            os.makedirs(uploads)
+            os.chmod(uploads, 0o001)
+            runner = importer.CardataImporter(
+                store_path=f"{tmp}/cardata.db", vin=VIN,
+                directory=os.path.join(tmp, "incoming"), tz=timezone.utc,
+            )
+            try:
+                runner.start()
+                runner.stop()
+                with open(os.path.join(uploads, "1-1.part"), "wb") as handle:
+                    handle.write(b"PK")
+            finally:
+                os.chmod(uploads, 0o700)
+
 
 class MigrationTest(unittest.TestCase):
     def test_a_version_one_database_gains_provenance_columns(self):

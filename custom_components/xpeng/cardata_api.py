@@ -496,7 +496,7 @@ class CardataImportView(_CardataView):
                         raise web.HTTPBadRequest(reason="Empty upload")
                     await self.hass.async_add_executor_job(os.replace, temp, target)
                 except BaseException:
-                    # Nothing scans .uploads, so a part file left here stays.
+                    # Only the importer's start removes part files left here.
                     await self.hass.async_add_executor_job(_discard, temp)
                     raise
                 saved = target
