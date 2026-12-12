@@ -278,5 +278,10 @@ def watermark_after(items: Iterable[ExportFile]) -> str | None:
         return newest
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
-    parsed = parsed.timestamp() - WATERMARK_OVERLAP_SECONDS
-    return datetime.fromtimestamp(parsed, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        moment = datetime.fromtimestamp(
+            parsed.timestamp() - WATERMARK_OVERLAP_SECONDS, tz=timezone.utc
+        )
+    except (ValueError, OverflowError, OSError):
+        return None
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")

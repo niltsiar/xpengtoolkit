@@ -225,6 +225,13 @@ class WatermarkTest(unittest.TestCase):
         self.assertIsNone(evc.watermark_after([]))
 
 
+    def test_a_stamp_that_cannot_be_converted_gives_no_watermark(self):
+        item = evc.ExportFile.from_item(
+            dict(ITEM, updated_at="9999-12-31T23:59:59-14:00")
+        )
+        self.assertIsNone(evc.watermark_after([item]))
+
+
 class DownloadTest(unittest.TestCase):
     def test_download_streams_to_disk(self):
         payload = b"PK\x03\x04" + b"x" * 5000
