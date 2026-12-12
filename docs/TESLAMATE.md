@@ -31,7 +31,7 @@ unlock, charge, move or wake the car.
 | Tyre pressures | `instant.tpms.*` (kPa -> bar) | exact |
 | Lock, sentry, doors, boot/bonnet | `instant.door.*`, `instant.ext.soldier_camera_status` | exact |
 | Software version | the integration's XOS version | exact |
-| Climate, seat heat, steering-wheel heat | `instant.hvac.*`, `instant.seat.*` | exact |
+| Climate, seat heat, steering-wheel heat | `instant.hvac.*`, `instant.seat.*` | exact; climate is on only for `hvac_on` 1 (the REST widget sends -1 for "no reading") |
 | Drive power | not exposed by XPENG | reported as `0` while driving, negative charger power while charging |
 | Elevation / ascent / descent | not exposed by XPENG | not recorded (TeslaMate's terrain fallback needs no stream; we stream) |
 | Fast-charger flag | `interval.charge.power >= 20 kW` | **heuristic** - used for TeslaMate's charge-curve labels |

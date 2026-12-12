@@ -285,6 +285,7 @@ XPENG cloud payloads encode "this sensor has not answered" as sentinel placehold
 - **Cabin temperature at 87.5 °C** ([#25](https://github.com/xpengtoolkit/xpengtoolkit/issues/25)): The wake frame emitted by the vehicle just before sleeping carries `87.5` °C as a placeholder until the HVAC sensor answers. If the car sleeps immediately, that placeholder became the held state for hours.
 - **Tyre pressure at 0 kPa or ~700 kPa** ([#25](https://github.com/xpengtoolkit/xpengtoolkit/issues/25)): Wake-frame placeholders (0 kPa) and sensor placeholder spikes (~701 kPa).
 - **Battery SoC or charge rate at -1** ([#24](https://github.com/xpengtoolkit/xpengtoolkit/issues/24)): Emitted when energy subsystems enter sleep mode while parked.
+- **Climate state at -1**: A G6's REST widget sends `hvac_on: -1` in every answer, where the push stream sends `0` or `1`. The widget merge keeps the held climate state, and the TeslaMate provider reports climate on only for `hvac_on` 1.
 
 From **0.6.42**, these sentinel values are guarded on both the MQTT push and REST fallback ingest paths: impossible readings are treated as "not reported", carrying forward the last valid reading (or reporting `unknown` if no reading was ever received). Tyre pressures are bounded to 1–450 kPa, cabin temperature strictly below 87.5 °C, and battery SoC / charge rate non-negative.
 
@@ -370,6 +371,7 @@ rows, and the staged-credentials line is logged at debug level.
 | `unknown` / `unavailable` counts | Settled, with a stable handful of `unknown` fields the car does not report (20 of 124 in the measurement) | Flapping between a handful and nearly all of them |
 | `Account signed in elsewhere - expecting a credential import` lines | One per renewal (about every 100 min): that is the renewal app logging in, and the import follows within seconds. Not a fault | A takeover with no import after it, or a re-auth card appearing for it |
 | Login-expired lines in the log | Occasional warnings such as `Login token refresh failed:` or `Tokens still expired after refresh — triggering reauth`, each followed by a successful refresh | A steady stream of warnings with no success in between: the pair is dead and the Repairs card is the way back. The codes behind them are `12010101`, `12010104` and `12010202` |
+| `XPENG MQTT could not connect to <server>: <error> - paho keeps retrying` lines | None, or one after a restart while DNS or the network was not up yet | The same line every 15 minutes: the broker cannot be reached (DNS, network) or TLS fails (for example a wrong or expired certificate). The line names the error; paho retries every 10-30 s in between |
 | Distinct MQTT client ids | **One** live id: count distinct `xmart:app:...` ids in the log and compare their *newest* timestamps | Two with recent timestamps — the competing-client case above. Restart Home Assistant |
 
 ## A control is missing {#a-control-is-missing}

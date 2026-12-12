@@ -10,7 +10,8 @@ everything stays on your Home Assistant instance.
 **Settings → Devices & Services → Xpengtk → Configure → Local recording
 (XPENG Data panel)**.
 
-The **XPENG Data** sidebar entry is present only while that box is ticked. Turning
+The **XPENG Data** sidebar entry is present only while that box is ticked (with
+two cars, for at least one of them). Turning
 recording off removes the entry again but keeps every trip, charge and sample
 already recorded; the car's entities are never affected. The setting is stored as
 `cardata_enabled`.
@@ -55,7 +56,10 @@ importer:
 * deduplicates identical files by SHA-256;
 * imports only what ends **before** the oldest local sample, so a backfill can
   never duplicate or overwrite a drive the car reported live;
-* keeps the ZIP under `imported/` (or `covered/`, `failed/`), so nothing is lost.
+* keeps the ZIP under `imported/` (or `covered/`, `failed/`), so nothing is lost;
+* leaves a file written less than 15 minutes ago in place when it fails, and
+  parses it again only when it changes; unchanged after 15 minutes, it goes to
+  `failed/`.
 
 Every remaining CSV column is archived at one row per minute per dataset, in
 addition to the derived trips and charges.

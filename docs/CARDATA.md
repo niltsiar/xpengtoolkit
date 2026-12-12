@@ -142,7 +142,10 @@ no map.
 
 Files are moved to `imported/` after a successful parse and to `failed/` when
 the archive cannot be read; every attempt is recorded in the panel with its
-counts and error.
+counts and error. A file written less than 15 minutes ago that fails stays in
+place, because a sync can still be writing it. It is parsed again only when its
+size or modification time changes, and goes to `failed/` when the 15 minutes
+pass without a change.
 
 ## Storage and retention
 
@@ -169,6 +172,9 @@ currency.
 Turning recording off (the Backfill tab, or the same Configure checkbox) stops
 the recorder, removes the sidebar entry and leaves every existing entity and all
 recorded data alone. Re-enabling it restores the panel.
+
+With two cars, the sidebar entry stays while recording is on for at least one
+of them. The panel shows the first car that records.
 
 ## Limits, stated plainly
 
