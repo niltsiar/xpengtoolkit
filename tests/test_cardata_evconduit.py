@@ -267,6 +267,12 @@ class DownloadTest(unittest.TestCase):
                     opener=FakeOpener(b""),
                 )
 
+    def test_a_url_urllib_cannot_use_is_an_error_not_a_crash(self):
+        for url in ("http://[::1/x", f"https://{'a' * 70}.test/x"):
+            with self.subTest(url=url), tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(evc.EvconduitError):
+                    evc.download(url, f"{tmp}/export.zip")
+
     def test_download_refuses_a_non_http_url(self):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(evc.EvconduitError):
