@@ -621,7 +621,10 @@ class CardataImporter:
                         pass
 
                 # The normal import path, with GPS. EVConduit keeps the source.
-                self._process(final, keep_imported=False)
+                if not self._process(final, keep_imported=False):
+                    result["error"] = self._last_error or f"Import of {item.id} failed"
+                    failed.append(item)
+                    continue
                 seen[item.id] = None
                 result["downloaded"] += 1
 
@@ -838,24 +841,25 @@ class CardataImporter:
         days = cardata_store.archive_day_count(conn, self.vin, start, end)
         return days >= self.COVERAGE_MIN_DAYS
 
-    def _process(self, path: str, *, keep_imported: bool = True) -> None:
+    def _process(self, path: str, *, keep_imported: bool = True) -> bool:
+        """Import one file; True when it is imported (a duplicate counts)."""
         if not os.path.isfile(path):
-            return
+            return False
         try:
             stat = os.stat(path)
         except OSError:
-            return
+            return False
         size = stat.st_size
         fresh = time.time() - stat.st_mtime < PARTIAL_FILE_GRACE_SECONDS
         signature = (size, stat.st_mtime_ns)
         if self._held_failures.get(path) == signature:
             # Parsing an unchanged file again gives the same failure.
             if fresh:
-                return
+                return False
             del self._held_failures[path]
             self._move(path, "failed")
             self._scan_requested = True
-            return
+            return False
         self._held_failures.pop(path, None)
         if size == 0 or not zipfile.is_zipfile(path):
             if fresh:
@@ -867,11 +871,12 @@ class CardataImporter:
                 )
                 # Do not rescan immediately: a Drive copy may take minutes, and
                 # a self-scheduled rescan would spin on the same partial file.
-                return
+                return False
             self._last_error = f"{os.path.basename(path)} is not a readable zip"
             self._move(path, "failed")
             self._scan_requested = True
-            return
+            return False
+        imported = False
         self._status = STATUS_PARSING
         self._current = os.path.basename(path)
         try:
@@ -887,13 +892,14 @@ class CardataImporter:
                     # Leave it for the next scan; the session rows are committed
                     # and a retry only adds what is missing.
                     self._held_failures[path] = signature
-                    return
+                    return False
                 if fresh and result.get("archive_error"):
                     self._held_failures[path] = signature
-                    return
+                    return False
                 self._move(path, "failed")
                 self._scan_requested = True
             else:
+                imported = True
                 self._imported += 1
                 self._last_error = None
                 if result.get("duplicate_of"):
@@ -919,6 +925,7 @@ class CardataImporter:
         finally:
             self._status = STATUS_IDLE
             self._current = None
+        return imported
 
     def _move(self, path: str, folder: str) -> None:
         target_dir = os.path.join(self.directory, folder)

@@ -15,6 +15,7 @@ import json
 import os
 import pathlib
 import shutil
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -293,6 +294,22 @@ class SkipTest(PullTest):
         self.assertEqual(self.files(), [])
         runner.pull_evconduit()
         self.assertEqual(self.server.downloads, ["a", "a"])
+
+    def test_an_export_whose_import_fails_is_not_taken_and_is_pulled_again(self):
+        self.server.rows = [row("a", updated="2026-12-10T10:00:00Z")]
+        runner = self.runner()
+        with mock.patch.object(
+            importer, "import_zip", side_effect=sqlite3.OperationalError("database is locked")
+        ):
+            result = runner.pull_evconduit()
+        self.assertIn("database is locked", result["error"])
+        self.assertEqual(result["downloaded"], 0)
+        self.assertEqual(self.meta("evconduit_watermark"), "2026-12-10T09:55:00Z")
+        self.assertEqual(json.loads(self.meta("evconduit_seen")), [])
+        result = runner.pull_evconduit()
+        self.assertEqual(self.server.downloads, ["a", "a"])
+        self.assertEqual(result["downloaded"], 1)
+        self.assertIsNone(result["error"])
 
     def test_a_pulled_export_is_removed_after_it_is_imported(self):
         self.server.rows = [row("a")]
