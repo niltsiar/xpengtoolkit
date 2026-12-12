@@ -53,6 +53,17 @@ from .const import (
     CONF_CAPTURE_ENABLED,
     CONF_CAPTURE_PATH,
     CONF_CAPTURE_TOPICS,
+    CONF_CARDATA_CURRENCY,
+    CONF_CARDATA_ENABLED,
+    CONF_CARDATA_GPS_DB,
+    CONF_CARDATA_GPS_DEVICE,
+    CONF_CARDATA_IMPORT_DIR,
+    CONF_CARDATA_RATE,
+    CONF_CARDATA_RETENTION_DAYS,
+    DEFAULT_CARDATA_CURRENCY,
+    DEFAULT_CARDATA_ENABLED,
+    DEFAULT_CARDATA_IMPORT_DIR,
+    DEFAULT_CARDATA_RETENTION_DAYS,
     CONF_CERT_DIR,
     CONF_CLIENT_ID,
     CONF_CONFIGURED_DEVICE_ID,
@@ -1135,6 +1146,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.loop.call_soon_threadsafe(hass.async_create_task, _do_refresh())
 
     mqtt_client.set_auth_failure_callback(_on_auth_failure)
+
+    # 3a'. The broker accepting the credential is success evidence too (see
+    # XPengMQTTClient.set_session_ok_callback): runs on the paho thread, so hop to
+    # the loop like every other writer of refresh_state.
+    def _on_session_ok() -> None:
+        hass.loop.call_soon_threadsafe(_record_credential_success, refresh_state)
+
+    mqtt_client.set_session_ok_callback(_on_session_ok)
 
     # 3b. Wire push notification callback (msg_type=3)
     def _on_push_notification(notification: dict) -> None:
@@ -2606,6 +2625,91 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     auto_refresh = (
         f"API (every {mqtt_refresh_interval}s)" if api_available else "disabled"
     )
+    # 10. The local XPENG Data panel. The panel and its API are registered
+    # unconditionally: recording is opt-in, and the panel's own empty state is
+    # how a fresh install turns it on. Registering them only when recording was
+    # already enabled left a new install with no sidebar entry at all - the one
+    # state in which the switch could never be reached.
+    cardata_enabled = bool(
+        entry.options.get(CONF_CARDATA_ENABLED, DEFAULT_CARDATA_ENABLED)
+    )
+    try:
+        from .cardata_api import async_register_views
+        from .cardata_panel import async_sync_panel
+
+        async_register_views(hass)
+        await async_sync_panel(hass, cardata_enabled)
+    except Exception:  # noqa: BLE001 - optional UI must not block the car
+        _LOGGER.exception("XPENG Data panel could not be registered")
+
+    # 10b. The recorder and importer only run when the owner opted in. Guarded
+    # for the same reason: this is a view over data the car already sent, and a
+    # read-only /config or a broken SQLite file must never cost the entities.
+    if cardata_enabled:
+        try:
+            import os as _os
+            from zoneinfo import ZoneInfo
+
+            from .cardata_importer import CardataImporter
+            from .cardata_recorder import CardataRecorder
+
+            try:
+                tz = ZoneInfo(hass.config.time_zone)
+            except Exception:  # noqa: BLE001 - an odd zone must not disable it
+                tz = timezone.utc
+            raw_rate = entry.options.get(CONF_CARDATA_RATE)
+            try:
+                rate = float(raw_rate) if raw_rate not in (None, "") else None
+            except (TypeError, ValueError):
+                rate = None
+            try:
+                retention = int(
+                    entry.options.get(
+                        CONF_CARDATA_RETENTION_DAYS, DEFAULT_CARDATA_RETENTION_DAYS
+                    )
+                )
+            except (TypeError, ValueError):
+                retention = DEFAULT_CARDATA_RETENTION_DAYS
+            store_path = _os.path.join(
+                hass.config.config_dir, "xpeng-cardata", f"{vin}.db"
+            )
+            recorder = CardataRecorder(
+                hass=hass,
+                vin=vin,
+                coordinator=coordinator,
+                store_path=store_path,
+                capacity_kwh=coordinator.usable_battery_kwh,
+                timezone_obj=tz,
+                rate=rate,
+                currency=str(
+                    entry.options.get(CONF_CARDATA_CURRENCY)
+                    or getattr(hass.config, "currency", None)
+                    or DEFAULT_CARDATA_CURRENCY
+                ),
+                retention_days=retention,
+                name=entry.title,
+            )
+            await recorder.async_start()
+            hass.data[DOMAIN][entry.entry_id]["cardata"] = recorder
+            import_dir = str(
+                entry.options.get(CONF_CARDATA_IMPORT_DIR)
+                or DEFAULT_CARDATA_IMPORT_DIR
+            )
+            gps_db = str(
+                entry.options.get(CONF_CARDATA_GPS_DB)
+                or _os.path.join(hass.config.config_dir, "gps", "gpslogger.db")
+            )
+            importer = CardataImporter(
+                store_path=store_path, vin=vin, directory=import_dir, tz=tz,
+                gps_db=gps_db,
+                gps_device=str(entry.options.get(CONF_CARDATA_GPS_DEVICE) or "") or None,
+            )
+            await hass.async_add_executor_job(importer.start)
+            _LOGGER.info("XPENG Data importer watching %s", importer.directory)
+            hass.data[DOMAIN][entry.entry_id]["cardata_import"] = importer
+        except Exception:  # noqa: BLE001 - optional recording must not block the car
+            _LOGGER.exception("XPENG Data recording could not start")
+
     _LOGGER.info(
         "XPENG integration ready: VIN=%s interval=%ds parked=%ds auto_refresh=%s rest_poll=%s",
         vin, scan_interval, parked_scan_interval, auto_refresh,
@@ -3319,6 +3423,37 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # cheap and this is the one that runs on the ordinary reload path.
         data = (hass.data.get(DOMAIN) or {}).pop(entry.entry_id, None)
         if data:
+            try:
+                from .cardata_panel import async_remove_panel
+
+                remaining = [
+                    other
+                    for other in hass.config_entries.async_entries(DOMAIN)
+                    if other.entry_id != entry.entry_id
+                ]
+                if not any(
+                    other.options.get(CONF_CARDATA_ENABLED, DEFAULT_CARDATA_ENABLED)
+                    for other in remaining
+                ):
+                    await async_remove_panel(hass)
+            except Exception:  # noqa: BLE001 - unload must not fail on this
+                _LOGGER.debug("could not remove the XPENG Data panel", exc_info=True)
+            cardata_import = data.get("cardata_import")
+            if cardata_import is not None:
+                try:
+                    await hass.async_add_executor_job(cardata_import.stop)
+                except Exception:  # noqa: BLE001 - unload must not fail on this
+                    _LOGGER.warning(
+                        "Stopping the XPENG Data importer failed", exc_info=True
+                    )
+            cardata = data.get("cardata")
+            if cardata is not None:
+                try:
+                    await cardata.async_stop()
+                except Exception:  # noqa: BLE001 - unload must not fail on this
+                    _LOGGER.warning(
+                        "Stopping the XPENG Data recorder failed", exc_info=True
+                    )
             # Client first. Cancelling timers cannot be allowed to fail loudly
             # enough to skip it, so they come after and are individually guarded.
             client = data.get("mqtt_client")

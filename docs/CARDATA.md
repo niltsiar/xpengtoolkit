@@ -1,0 +1,196 @@
+# XPENG Data — the local trip, charging and energy panel
+
+The integration already receives everything the car reports. **XPENG Data** is the
+durable half: a small SQLite store under the Home Assistant config directory and
+a sidebar panel that turns it into trips, charging sessions, efficiency and
+monthly reports — locally, with no EVConduit or other cloud in the loop.
+
+Recording is **opt-in**, and the panel is only there while it is on. On a fresh
+install there is no **XPENG Data** sidebar entry: open
+**Settings → Devices & Services → Xpengtk → Configure** and tick
+**Local recording (XPENG Data panel)**. The entry reloads, the panel appears, and
+it records from that moment on. Turning recording off removes the sidebar entry
+again. Nothing else in the integration changes either way.
+
+## What it records
+
+One row per state the integration accepts, throttled so a drive is not a million
+rows:
+
+| Activity | One row every |
+|---|---|
+| Driving | 30 s |
+| Charging | 60 s |
+| Parked | 15 min |
+
+A row also carries any activity change (plugged in, started charging, started
+driving), a state-of-charge step of 1 % or more, and an odometer step of 1 km or
+more. The fields are the ones the car reports: state of charge, range, odometer,
+speed, position, heading, charger power, charging/plugged flags, gear, cabin
+temperature and the four tyre pressures.
+
+Rows are written by one background thread from a bounded queue; a slow disk drops
+and counts frames rather than growing a backlog or blocking Home Assistant.
+
+## What it derives
+
+Trips, charges and day rollups are **rebuilt from the samples** every five
+minutes for the last three days. They are not a second source of truth, so a
+segmentation fix repairs history instead of needing a migration.
+
+* **A trip** is a run of moving samples. Two runs separated by less than ten
+  minutes are one drive (a red light is not the end of a trip); a trip under
+  90 s or 300 m is noise. Distance uses the odometer when both ends have it,
+  otherwise the sampled speed.
+* **A charge** is a run of charging samples, merged across gaps up to fifteen
+  minutes. A session under 0.3 kWh is a top-up blip, not a charge. Above 20 kW
+  peak it is marked DC.
+* **Days** are the household's local days (`hass.config.time_zone`), never UTC: a
+  07:00 Sydney commute must not land on the previous day's chart.
+
+## What is estimated, and what is not
+
+The panel states this in the UI where it matters:
+
+* **Trip energy is a state-of-charge estimate** — `(soc_start - soc_end) × usable
+  pack kWh` — because XPENG does not report motor power to this integration. A
+  charge's energy is the same estimate, cross-checked against the charger power
+  the car did report; a charge that never reported power is flagged `est.`.
+* **Pack health is not shown as a percentage.** State of health needs a capacity
+  measurement the car does not report here. The Battery tab shows charge habits,
+  AC/DC mix and range instead of an invented number.
+* **GPS tracks depend on the car reporting positions.** A trip with no fix says so
+  rather than drawing a straight line.
+
+## Backfill from a Data Act export
+
+The recorder starts when you enable it; a Data Act ZIP is how the month before
+that gets into the same charts.
+
+**Which account requests it.** The form at <https://www.xpeng.com/data-act/> is
+a data-subject request, and XPENG delivers the archive to the **vehicle owner's
+account**. The account this integration is signed in with is a *shared* account
+(that is the whole point of the [dedicated-account setup](https://github.com/xpengtoolkit/xpengtoolkit#use-a-dedicated-account---do-not-use-your-primary-account)),
+so it is not the account to request from. Use the master/owner login in a
+browser, once per request. Nothing here logs in to XPENG: the importer only reads
+the ZIP you already have.
+
+**Two ways in.**
+
+1. **Upload** it on the Backfill tab of the panel (max 250 MB).
+2. **Drop it in the watched folder**, default `/share/xpeng-data/`. The folder is
+   scanned at startup and every 15 minutes, and a **Scan now** button forces it.
+
+For a Google Drive archive, sync that folder into the watched path with any tool
+you already run, for example:
+
+```bash
+rclone copy "gdrive:XPENG Data" /share/xpeng-data --include "*.zip"
+```
+
+The Google Drive Backup add-on keeps Home Assistant backups, not arbitrary
+files, so it is not the bridge to use here. The watched folder is deliberately
+just a path: rclone, a desktop sync client, Samba or `scp` all work.
+
+**What is imported.** The full archive plus the two session tables:
+
+* **Every remaining signal**, at one row per minute per dataset
+  (`driving_operation`, `driving_power_energy`, `driving_status`), kept as the
+  original CSV row in JSON. That is the doors, windows, tyre pressures, motor
+  rpm/torque/temperatures, accelerations and steering angle the session tables
+  do not use. A measured month is ~96,000 rows and ~44 MB including the session
+  tables; it is pruned with the same retention setting.
+* **Trips**, with distance, energy, regen, state of charge, odometer, speeds,
+  pack temperatures, energy coverage and driving dynamics (longitudinal and
+  lateral acceleration, steering angle).
+* **Charging sessions**, with cell energy, charger input energy, state of
+  charge, peak/mean power, pack voltage range, pack temperatures, curve,
+  coverage and the capacity it implies.
+
+The parse rules are the same measured rules
+the EVConduit pipeline uses (current is negative into the pack, charging is
+`ldcu_chrgpwr`, CAN sentinels are absence, gear 4 is Park). Each gets
+`origin = export` and a `export:` id derived from its start instant, so
+re-importing an overlapping rolling window replaces rather than duplicates.
+
+**Maps.** A trip detail page draws the recorded positions on an OpenStreetMap
+map (Leaflet, bundled with the integration; tiles are fetched from
+openstreetmap.org, so the browser needs internet). Start and end are marked, and
+the page falls back to a plain SVG route if the map cannot load.
+
+**GPS tracks for backfilled trips.** The export has no coordinates, so a
+backfilled trip has no map of its own. If GPSLogger writes its database (by
+default `/config/gps/gpslogger.db`), the importer attaches the car tracker's
+fixes to each backfilled trip inside that trip's time window: fixes worse than
+150 m are dropped, the track is kept at one point a minute, and a trip needs at
+least two fixes. The car's device is picked by name (XPENG/XPG/G6) and can be
+changed on the Backfill tab. Only export trips without a track are touched — a
+live trip keeps the car's own GPS.
+
+**Live data wins.** Only sessions that end before the oldest local sample are
+imported. A ZIP that covers a period the recorder already saw is skipped, so a
+backfilled drive can never overwrite one the car reported live — and the live
+one keeps its GPS track. The export has no coordinates, so backfilled trips have
+no map.
+
+Files are moved to `imported/` after a successful parse and to `failed/` when
+the archive cannot be read; every attempt is recorded in the panel with its
+counts and error.
+
+## Storage and retention
+
+| Item | Where |
+|---|---|
+| Database | `/config/xpeng-cardata/<VIN>.db` (SQLite, WAL) |
+| Raw samples and export archive | pruned after 730 days (configurable 30–3650) |
+| Trips, charges, days | never pruned — a few hundred KB a year |
+
+The database is inside the Home Assistant config directory, so it is included in
+a normal Home Assistant backup. Keep it out of cloud sync folders if you do not
+want location history synced.
+
+## Setting an energy rate
+
+The Cost figures need a price per kWh. On the Overview tab, when no rate is set,
+**Set an energy rate** opens a prompt (for example `0.32`). It is stored in the
+config entry and the entry reloads. The request is admin-only; leave the field
+blank to hide costs again. The currency starts as Home Assistant's configured
+currency.
+
+## Turning it off
+
+Turning recording off (the Backfill tab, or the same Configure checkbox) stops
+the recorder, removes the sidebar entry and leaves every existing entity and all
+recorded data alone. Re-enabling it restores the panel.
+
+## Limits, stated plainly
+
+1. **Backfill is a one-off import, not a sync.** The export is T-1 and arrives
+   only when the owner requests it; the watched folder imports whatever is put
+   there. There is no automatic download from XPENG.
+2. **The app's history API is not used.** XPENG's `/flow/cv2/h5/adTripsReport/*`
+   endpoints are gated behind an H5 web session; they are not part of this
+   integration's auth. The local store is built from the same live channel the
+   sensors use, so it needs no new credentials and cannot evict the car session.
+3. **A parked car is sampled sparsely.** That is deliberate — a duty cycle of
+   96 rows a day is enough to answer "how much did I drive", and a 1 Hz store
+   would be a second car-sized database.
+4. **No cost is invented.** Without a rate, cost figures are absent, not zero.
+5. **GPS backfill is limited by the tracker's own coverage.** In the measured
+   setup GPSLogger held 5 Nov–11 Dec; September and October trips stay without a
+   map, and a trip outside those dates is left alone rather than given a straight
+   line.
+6. **The export is archived at one row per minute, not 1 Hz.** The raw month is
+   ~526 MB of CSV; keeping that in SQLite would dwarf Home Assistant's database.
+   The original ZIP is retained, so a question the archive cannot answer can go
+   back to the file.
+
+## Troubleshooting
+
+| Symptom | Cause |
+|---|---|
+| Panel says recording is off | `cardata_enabled` is false, or the file could not be opened (check the log for `XPENG Data recording could not start`) |
+| Trips appear only after a drive ends | By design: a drive is segmented once it has been stationary long enough to be over |
+| A trip map is empty | The car reported no GPS fix while the trip was sampled |
+| No cost column | Set a rate from the Overview tab |
+| No samples after a restart | The recorder restores its throttle from the last row; a parked car is written again at the 15-minute cadence |
