@@ -147,6 +147,15 @@ The provider translates to the shapes TeslaMate's car process requires:
   missing a block ("incomplete fetch result") and crashes the car's logger on a
   missing timestamp or position, so the provider carries the last known position
   forward and never lets a timestamp go backwards.
+* The trunk is `vehicle_state.rt` (the rear trunk) and the bonnet is `ft` (the
+  front trunk). Both are 0 or 1 when the car reports them. TeslaMate and
+  XpengMate block their sleep detection on an open trunk only when both are
+  numbers, so an open trunk or bonnet keeps the car session awake, as with a
+  Tesla. If the car went quiet before it reported the trunk closed, the REST
+  widget corrects the state after five minutes, when it carries a trunk state
+  that the integration knows. If it does not, the held "open" stays until the car
+  sends its doors again, but it does not hold the session: two hours without data
+  still give `asleep`.
 * `vehicle_config` is always present even though XPENG is not a Tesla: TeslaMate
   matches `{:ok, attrs} = identify(vehicle)` on every online transition.
 

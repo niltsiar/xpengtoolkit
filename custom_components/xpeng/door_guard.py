@@ -12,8 +12,8 @@ fields the lock and trunk entities read from that section. Those two are
 allowed through the fallback, and only when the value is one the entity can
 interpret: an unrecognised number is no evidence at all, so the held value
 stands rather than being replaced by a guess. This module is the single place
-that decides, and ``cover.py`` reads the same map, so "the widget says 5" and
-"the trunk reads open" cannot drift apart.
+that decides, and every trunk output reads the same map through ``trunk_open``,
+so "the widget says 5" and "the trunk reads open" cannot drift apart.
 
 No Home Assistant import: it is loaded by path in the tests, like the other
 guards (charge_guard, replay_guard, energy_guard).
@@ -68,6 +68,24 @@ def trunk_is_closed(value: Any) -> bool | None:
     if number in TRUNK_OPEN:
         return False
     return None
+
+
+def trunk_open(instant: Any) -> bool | None:
+    """Whether the trunk is open in an ``instant`` section, or None if unknown.
+
+    Newer vehicles report the trunk in the door section. The old tail section
+    can stay closed while the boot is physically open, so it only answers for a
+    car whose door section has no trunk value (missing, or a negative "no data").
+    """
+    if not isinstance(instant, dict):
+        return None
+    door, tail = instant.get("door"), instant.get("tail")
+    value = door.get("trunk_ajar_st_new") if isinstance(door, dict) else None
+    if value is not None and not (type(value) is int and value < 0):
+        closed = trunk_is_closed(value)
+        return None if closed is None else not closed
+    value = tail.get("tail_status") if isinstance(tail, dict) else None
+    return {0: False, 1: True}.get(value) if type(value) is int else None
 
 
 def widget_door_overlay(values: Any) -> tuple[dict[str, int], list[str]]:

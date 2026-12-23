@@ -55,6 +55,7 @@ def _load(name: str, path: pathlib.Path):
 
 
 _load("xpengtest.charge_current", PKG / "charge_current.py")
+_load("xpengtest.door_guard", PKG / "door_guard.py")
 mapping = _load("xpengtest.teslamate_mapping", PKG / "teslamate_mapping.py")
 charge_port = _load("xpengtest.charge_port", PKG / "charge_port.py")
 
@@ -485,8 +486,24 @@ class TestVehicleDataShape(unittest.TestCase):
         state = self._data(PARKED)["vehicle_state"]
         self.assertIs(state["locked"], True)
         self.assertIs(state["sentry_mode"], False)
-        for key in ("df", "pf", "dr", "pr", "ft"):
+        for key in ("df", "pf", "dr", "pr", "ft", "rt"):
             self.assertIsInstance(state[key], int, key)
+
+    def test_the_boot_is_the_rear_trunk_and_the_bonnet_the_front_one(self):
+        # can_fall_asleep/2 reads ft/rt only when both are numbers.
+        def trunks(trunk, bonnet, tail=0):
+            raw = json.loads(json.dumps(PARKED))
+            raw["msg_content"]["instant"]["door"].update(
+                {"trunk_ajar_st_new": trunk, "bonnet_ajar_st": bonnet}
+            )
+            raw["msg_content"]["instant"]["tail"]["tail_status"] = tail
+            state = self._data(raw)["vehicle_state"]
+            return state["ft"], state["rt"]
+
+        self.assertEqual(trunks(5, 0), (0, 1))  # tail_status stays closed
+        self.assertEqual(trunks(1, 1), (1, 0))
+        self.assertEqual(trunks(-1, 0, tail=1), (0, 1))
+        self.assertEqual(trunks(2, None), (None, None))
 
     def test_climate_is_on_only_when_the_car_says_on(self):
         # The REST widget's "no reading" placeholder is -1; bool(-1) is True.

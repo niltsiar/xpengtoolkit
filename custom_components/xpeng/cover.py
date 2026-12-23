@@ -18,7 +18,7 @@ from .charge_port import charge_port_state_for, controls_enabled
 from .command_execution import async_send_confirmed
 from .command_policy import GROUP_ACCESS, GROUP_CHARGING, GROUP_SECURING, default_policy
 from .const import DOMAIN
-from .door_guard import age_attributes, trunk_is_closed
+from .door_guard import age_attributes, trunk_open
 from .entity import XPengEntity
 from .vehicle_capabilities import from_coordinator
 
@@ -110,15 +110,8 @@ class XPengCover(XPengEntity, CoverEntity):
     def is_closed(self) -> bool | None:
         instant = self._instant()
         if self._key == "trunk":
-            # Newer vehicles report the trunk in the door section. The old tail
-            # section can remain closed while the boot is physically open.
-            value = instant.get("door", {}).get("trunk_ajar_st_new")
-            if value is not None and not (type(value) is int and value < 0):
-                # The same map the widget fallback is judged by (door_guard),
-                # so a state the merge accepts cannot read differently here.
-                return trunk_is_closed(value)
-            value = instant.get("tail", {}).get("tail_status")
-            return {0: True, 1: False}.get(value) if type(value) is int else None
+            is_open = trunk_open(instant)
+            return None if is_open is None else not is_open
         if self._key == "charge_port":
             return {"Closed": True, "Open": False, "Connected": False}.get(
                 charge_port_state_for(

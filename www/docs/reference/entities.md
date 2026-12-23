@@ -160,7 +160,7 @@ not break long-term statistics.
 | `binary_sensor.xpeng_<vehicle>_passenger_door` | binary_sensor | – | Individual ajar flag |
 | `binary_sensor.xpeng_<vehicle>_rear_left_door` | binary_sensor | – | Individual ajar flag |
 | `binary_sensor.xpeng_<vehicle>_rear_right_door` | binary_sensor | – | Individual ajar flag |
-| `binary_sensor.xpeng_<vehicle>_trunk` | binary_sensor | – | Tailgate ajar (`tail.tail_status == 1`) |
+| `binary_sensor.xpeng_<vehicle>_trunk` | binary_sensor | – | Tailgate ajar, read like the trunk cover: `door.trunk_ajar_st_new`, or `tail.tail_status` for a car that does not send it; unknown when neither can be read |
 | `binary_sensor.xpeng_<vehicle>_bonnet` | binary_sensor | – | Bonnet ajar |
 | `binary_sensor.xpeng_<vehicle>_windows` | binary_sensor | – | ON only when a window position is a genuine 0–99 value; 100 = closed, and unparseable values count as closed rather than open |
 | `binary_sensor.xpeng_<vehicle>_temporary_lock` | binary_sensor | – | Device class `lock`; ON = temporary lock engaged (`temp_lock_st`) |

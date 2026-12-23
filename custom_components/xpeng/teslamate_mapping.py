@@ -34,6 +34,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
 
 from .charge_current import current_limit_amperes
+from .door_guard import trunk_open
 
 #: TeslaMate converts miles->km with 1.60934; use the same factor so the stored
 #: km values round-trip to what the car reported.
@@ -624,11 +625,12 @@ def build_vehicle_state(snapshot: Telemetry) -> dict[str, Any]:
 
     ``can_fall_asleep`` treats any open door/trunk or a positive drive power as
     "still in use", so the door flags map straight from the car's ajar fields.
+    ``ft`` is the front trunk (the bonnet) and ``rt`` the rear one; the trunk
+    check runs only when both are numbers.
     """
     door = dig(snapshot.raw, "instant", "door", default={})
     door = door if isinstance(door, Mapping) else {}
-    tail = dig(snapshot.raw, "instant", "tail", default={})
-    tail = tail if isinstance(tail, Mapping) else {}
+    trunk = trunk_open(dig(snapshot.raw, "instant"))
     tpms = dig(snapshot.raw, "instant", "tpms", default={})
     tpms = tpms if isinstance(tpms, Mapping) else {}
     odometer_km = as_float(dig(snapshot.raw, "instant", "odometer", "total_mileage"))
@@ -643,9 +645,8 @@ def build_vehicle_state(snapshot: Telemetry) -> dict[str, Any]:
         "pf": as_int(door.get("passenger_door_ajar_st")),
         "dr": as_int(door.get("rear_left_door_ajar_st")),
         "pr": as_int(door.get("rear_right_door_ajar_st")),
-        "ft": as_int(tail.get("tail_status")),
-        "rt": None,
-        "fr": as_int(door.get("bonnet_ajar_st")),
+        "ft": {0: 0, 1: 1}.get(as_int(door.get("bonnet_ajar_st"))),
+        "rt": None if trunk is None else int(trunk),
         "tpms_pressure_fl": kpa_to_bar(as_float(tpms.get("tpms_pressure_fl"))),
         "tpms_pressure_fr": kpa_to_bar(as_float(tpms.get("tpms_pressure_fr"))),
         "tpms_pressure_rl": kpa_to_bar(as_float(tpms.get("tpms_pressure_rl"))),

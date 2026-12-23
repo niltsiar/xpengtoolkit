@@ -28,6 +28,7 @@ both halves are exercised against the real module.
 
 from __future__ import annotations
 
+import ast
 import importlib
 import pathlib
 import sys
@@ -99,6 +100,22 @@ def _door_of(coord):
     return coord._last_full_data["msg_content"]["instant"]["door"]
 
 
+def _binary_sensor(key, keyword):
+    """One keyword of a binary sensor in const.py, which itself needs Home Assistant."""
+    tree = ast.parse(_component.module_path("const.py").read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if getattr(node.func, "id", None) != "XPengBinarySensorEntityDescription":
+            continue
+        found = {item.arg: item.value for item in node.keywords}
+        if ast.literal_eval(found["key"]) != key or keyword not in found:
+            continue
+        code = compile(ast.Expression(found[keyword]), "const.py", "eval")
+        return eval(code, dict(vars(door_guard)))
+    return None
+
+
 class TheGuardOnlyBelievesReadableStates(unittest.TestCase):
     """A value nobody has measured is not evidence, whoever sent it."""
 
@@ -116,6 +133,36 @@ class TheGuardOnlyBelievesReadableStates(unittest.TestCase):
         # 2 and 6 have never been observed: unknown, and not "closed".
         for value in (2, 6, -1, 100, None, "5", True):
             self.assertIsNone(door_guard.trunk_is_closed(value), value)
+
+    def test_the_door_section_outranks_the_old_tail_flag(self):
+        for door, tail, expected in (
+            (5, 0, True), (1, 1, False), (2, 0, None),
+            (None, 1, True), (-1, 0, False), (None, None, None),
+        ):
+            with self.subTest(door=door, tail=tail):
+                self.assertIs(
+                    door_guard.trunk_open({
+                        "door": {"trunk_ajar_st_new": door},
+                        "tail": {"tail_status": tail},
+                    }),
+                    expected,
+                )
+
+    def test_the_binary_sensors_follow_the_door_section(self):
+        def reading(key, instant):
+            state = {"msg_content": {"instant": instant}}
+            value = state
+            for step in _binary_sensor(key, "value_path").split("."):
+                value = value.get(step, {})
+            value_fn = _binary_sensor(key, "value_fn")
+            return value_fn(value) if value_fn else value == _binary_sensor(key, "on_value")
+
+        boot_open = {"door": {"trunk_ajar_st_new": 5}, "tail": {"tail_status": 0}}
+        unknown = {"door": {"trunk_ajar_st_new": 2}, "tail": {"tail_status": 0}}
+        self.assertIs(reading("trunk", boot_open), True)
+        self.assertIsNone(reading("trunk", unknown))
+        self.assertIs(reading("any_door_open", boot_open), True)
+        self.assertIs(reading("any_door_open", unknown), False)
 
     def test_the_overlay_takes_only_the_two_known_fields(self):
         accepted, refused = door_guard.widget_door_overlay(
