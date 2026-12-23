@@ -19,7 +19,7 @@ from .command_policy import (
 )
 from .command_execution import async_send_confirmed
 from .charge_current import current_limit_amperes, current_limit_index
-from .const import DOMAIN, UNIT_AMPERE
+from .const import COMMAND_NOT_SENT_MESSAGE, DOMAIN, UNIT_AMPERE
 from .coordinator import XPengDataCoordinator
 from .entity import XPengEntity
 from .entity_layout import include_legacy_entity
@@ -94,7 +94,7 @@ class XPengSentinelSensitivity(XPengEntity, NumberEntity):
         self._guard()
         level = int(value)
         video = 1 if level > 0 else 0
-        await self.hass.async_add_executor_job(
+        if not await self.hass.async_add_executor_job(
             self._mqtt_client.send_command,
             self._vin, 8,
             {
@@ -104,7 +104,8 @@ class XPengSentinelSensitivity(XPengEntity, NumberEntity):
                     {"code": "SENTINEL_MODE_SENSITIVITY", "value": level},
                 ],
             },
-        )
+        ):
+            raise HomeAssistantError(COMMAND_NOT_SENT_MESSAGE)
 
 
 class XPengTrunkPowerTimer(XPengEntity, NumberEntity):
@@ -141,18 +142,12 @@ class XPengTrunkPowerTimer(XPengEntity, NumberEntity):
     async def async_set_native_value(self, value: float) -> None:
         self._guard()
         minutes = int(value)
-        if minutes == 0:
-            await self.hass.async_add_executor_job(
-                self._mqtt_client.send_command,
-                self._vin, 13,
-                {"action": 3, "timeToPowerOffInMin": 0},
-            )
-        else:
-            await self.hass.async_add_executor_job(
-                self._mqtt_client.send_command,
-                self._vin, 13,
-                {"action": 2, "timeToPowerOffInMin": minutes},
-            )
+        if not await self.hass.async_add_executor_job(
+            self._mqtt_client.send_command,
+            self._vin, 13,
+            {"action": 2 if minutes else 3, "timeToPowerOffInMin": minutes},
+        ):
+            raise HomeAssistantError(COMMAND_NOT_SENT_MESSAGE)
 
 
 class XPengChargeLimit(XPengEntity, NumberEntity):

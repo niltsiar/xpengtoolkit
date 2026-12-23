@@ -105,6 +105,13 @@ class _Coordinator:
         pass
 
 
+class _CoordinatorEntity:
+    __class_getitem__ = classmethod(lambda cls, item: cls)
+
+    def __init__(self, coordinator, *args):
+        self.coordinator = coordinator
+
+
 class _Store:
     def __init__(self, *args, **kwargs):
         self.data = None
@@ -202,7 +209,7 @@ _MODULES = {
     },
     "homeassistant.helpers.storage": {"Store": _Store},
     "homeassistant.helpers.update_coordinator": {
-        "DataUpdateCoordinator": _Coordinator, "CoordinatorEntity": _Coordinator},
+        "DataUpdateCoordinator": _Coordinator, "CoordinatorEntity": _CoordinatorEntity},
     "homeassistant.util": {},
     "homeassistant.util.dt": {
         "now": lambda: datetime.now(timezone.utc),

@@ -22,6 +22,7 @@ from .command_gate import async_guard_service
 from .command_policy import default_policy, service_group
 from .command_execution import async_send_confirmed
 from .const import COMMAND_NOT_SENT_MESSAGE, DOMAIN
+from .xpeng_errors import rest_error_code
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -401,6 +402,30 @@ async def _send_confirmed(
     )
 
 
+async def async_call_rest(
+    hass: HomeAssistant, entry: Any, action: str, call: Any, *args: Any,
+) -> Any:
+    """Make the REST call of a user action, and raise when XPENG did not take it."""
+    from . import _load_api_context
+
+    if entry is None:
+        raise HomeAssistantError(f"{action} failed: no live XPENG configuration")
+    tokens, tenant = await hass.async_add_executor_job(_load_api_context, entry)
+    if not tokens or not tenant:
+        raise HomeAssistantError(
+            f"{action} failed: XPENG API credentials are unavailable"
+        )
+    try:
+        result = await hass.async_add_executor_job(call, None, tenant, tokens, *args)
+    except Exception as err:
+        raise HomeAssistantError(f"{action} failed: {err}") from err
+    code = rest_error_code(result)
+    if code is not None:
+        reason = result.get("desc") or result.get("msg") or result
+        raise HomeAssistantError(f"{action} failed: {reason} (code {code})")
+    return result
+
+
 async def async_setup_services(hass: HomeAssistant) -> None:
     """Register XPENG vehicle command services."""
 
@@ -626,49 +651,21 @@ async def async_setup_services(hass: HomeAssistant) -> None:
     async def handle_execute_scene(call: ServiceCall) -> None:
         scene_id = call.data["scene_id"]
         entry_data = _entry_for_call(hass, call)
-        if not entry_data:
-            return
-        entry = entry_data.get("entry")
-        coordinator = entry_data["coordinator"]
-        if not entry:
-            _LOGGER.error("No config entry available for scene execution")
-            return
         from .xpeng_api import execute_xcombo_scene
-        from .__init__ import _load_api_context
-        tokens, tenant = _load_api_context(entry)
-        if not tokens or not tenant:
-            _LOGGER.error("No API credentials available for scene execution")
-            return
-        result = await hass.async_add_executor_job(
-            execute_xcombo_scene, None, tenant, tokens, scene_id, coordinator.vin
+        result = await async_call_rest(
+            hass, entry_data.get("entry"), "execute_scene", execute_xcombo_scene,
+            scene_id, entry_data["coordinator"].vin,
         )
-        if isinstance(result, dict) and result.get("code") not in (None, 200):
-            raise HomeAssistantError(
-                "execute_scene failed: "
-                f"{result.get('desc') or result.get('msg') or result} "
-                f"(code {result.get('code')})"
-            )
         _LOGGER.info("Executed X-Combo scene %s: result=%s", scene_id, result)
 
     async def handle_toggle_scene(call: ServiceCall) -> None:
         scene_id = call.data["scene_id"]
         active = call.data["active"]
         entry_data = _entry_for_call(hass, call)
-        if not entry_data:
-            return
-        entry = entry_data.get("entry")
-        coordinator = entry_data["coordinator"]
-        if not entry:
-            _LOGGER.error("No config entry available for scene toggle")
-            return
         from .xpeng_api import toggle_xcombo_scene
-        from .__init__ import _load_api_context
-        tokens, tenant = _load_api_context(entry)
-        if not tokens or not tenant:
-            _LOGGER.error("No API credentials available for scene toggle")
-            return
-        await hass.async_add_executor_job(
-            toggle_xcombo_scene, None, tenant, tokens, scene_id, coordinator.vin, active
+        await async_call_rest(
+            hass, entry_data.get("entry"), "toggle_scene", toggle_xcombo_scene,
+            scene_id, entry_data["coordinator"].vin, active,
         )
 
     async def _do_capture_snapshot(
@@ -710,149 +707,75 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         Use after code:12 ("Vehicle controls in used") to allow new commands.
         """
         entry_data = _entry_for_call(hass, call)
-        if not entry_data:
-            return
-        entry = entry_data.get("entry")
-        if not entry:
-            _LOGGER.error("No config entry available for clear_stuck_commands")
-            return
         from .xpeng_api import clear_vehicle_commands
-        from .__init__ import _load_api_context
-        tokens, tenant = _load_api_context(entry)
-        if not tokens or not tenant:
-            _LOGGER.error("No API credentials for clear_stuck_commands")
-            return
-        try:
-            result = await hass.async_add_executor_job(
-                clear_vehicle_commands, None, tenant, tokens
-            )
-            _LOGGER.info("Cleared stuck vehicle command queue: %s", result)
-        except Exception as err:
-            _LOGGER.warning("clear_stuck_commands failed: %s", err)
+        result = await async_call_rest(
+            hass, entry_data.get("entry"), "clear_stuck_commands",
+            clear_vehicle_commands,
+        )
+        _LOGGER.info("Cleared stuck vehicle command queue: %s", result)
 
     async def handle_check_ota(call: ServiceCall) -> None:
         entry_data = _entry_for_call(hass, call)
-        if not entry_data:
-            return
         entry = entry_data.get("entry")
         coordinator = entry_data["coordinator"]
-        if not entry:
-            _LOGGER.error("No config entry available for OTA check")
-            return
         from .xpeng_api import get_ota_upgrade_info, get_auto_upgrade_status, get_ota_version
-        from .__init__ import _load_api_context
-        tokens, tenant = _load_api_context(entry)
-        if not tokens or not tenant:
-            _LOGGER.error("No API credentials for OTA check")
-            return
-        vin = coordinator.vin
         rest_data: dict[str, Any] = {}
-        try:
-            info = await hass.async_add_executor_job(
-                get_ota_upgrade_info, None, tenant, tokens, vin, 0
-            )
-            if isinstance(info, dict):
-                rest_data["ota_upgrade_info"] = info
-        except Exception as err:
-            _LOGGER.warning("OTA upgrade info failed: %s", err)
-        try:
-            auto = await hass.async_add_executor_job(
-                get_auto_upgrade_status, None, tenant, tokens, vin
-            )
-            if isinstance(auto, dict):
-                rest_data["ota_auto_upgrade_status"] = auto
-        except Exception as err:
-            _LOGGER.warning("OTA auto-upgrade status failed: %s", err)
-        try:
-            ver = await hass.async_add_executor_job(
-                get_ota_version, None, tenant, tokens, vin
-            )
-            if isinstance(ver, dict):
-                rest_data["ota_version_info"] = ver
-        except Exception as err:
-            _LOGGER.warning("OTA version info failed: %s", err)
+        failure: HomeAssistantError | None = None
+        for key, func, args in (
+            ("ota_upgrade_info", get_ota_upgrade_info, (0,)),
+            ("ota_auto_upgrade_status", get_auto_upgrade_status, ()),
+            ("ota_version_info", get_ota_version, ()),
+        ):
+            try:
+                answer = await async_call_rest(
+                    hass, entry, "check_ota", func, coordinator.vin, *args
+                )
+            except HomeAssistantError as err:
+                failure = err
+                _LOGGER.warning("%s: %s", key, err)
+                continue
+            if isinstance(answer, dict):
+                rest_data[key] = answer
         if rest_data:
             coordinator.set_rest_data(rest_data)
+        elif failure is not None:
+            raise failure
 
     async def handle_trigger_ota(call: ServiceCall) -> None:
         upgrade_id = call.data["upgrade_id"]
         entry_data = _entry_for_call(hass, call)
-        if not entry_data:
-            return
-        entry = entry_data.get("entry")
-        coordinator = entry_data["coordinator"]
-        if not entry:
-            _LOGGER.error("No config entry available for OTA trigger")
-            return
         from .xpeng_api import trigger_ota_upgrade
-        from .__init__ import _load_api_context
-        tokens, tenant = _load_api_context(entry)
-        if not tokens or not tenant:
-            _LOGGER.error("No API credentials for OTA trigger")
-            return
-        result = await hass.async_add_executor_job(
-            trigger_ota_upgrade, None, tenant, tokens, coordinator.vin, upgrade_id
+        result = await async_call_rest(
+            hass, entry_data.get("entry"), "trigger_ota", trigger_ota_upgrade,
+            entry_data["coordinator"].vin, upgrade_id,
         )
         _LOGGER.info("OTA upgrade triggered: upgrade_id=%s result=%s", upgrade_id, result)
 
     async def handle_cancel_ota(call: ServiceCall) -> None:
         upgrade_id = call.data["upgrade_id"]
         entry_data = _entry_for_call(hass, call)
-        if not entry_data:
-            return
-        entry = entry_data.get("entry")
-        coordinator = entry_data["coordinator"]
-        if not entry:
-            _LOGGER.error("No config entry available for OTA cancel")
-            return
         from .xpeng_api import cancel_ota_schedule
-        from .__init__ import _load_api_context
-        tokens, tenant = _load_api_context(entry)
-        if not tokens or not tenant:
-            _LOGGER.error("No API credentials for OTA cancel")
-            return
-        result = await hass.async_add_executor_job(
-            cancel_ota_schedule, None, tenant, tokens, coordinator.vin, upgrade_id
+        result = await async_call_rest(
+            hass, entry_data.get("entry"), "cancel_ota", cancel_ota_schedule,
+            entry_data["coordinator"].vin, upgrade_id,
         )
         _LOGGER.info("OTA schedule cancelled: upgrade_id=%s result=%s", upgrade_id, result)
 
     async def handle_auto_upgrade_on(call: ServiceCall) -> None:
         entry_data = _entry_for_call(hass, call)
-        if not entry_data:
-            return
-        entry = entry_data.get("entry")
-        coordinator = entry_data["coordinator"]
-        if not entry:
-            _LOGGER.error("No config entry available for auto-upgrade")
-            return
         from .xpeng_api import set_auto_upgrade
-        from .__init__ import _load_api_context
-        tokens, tenant = _load_api_context(entry)
-        if not tokens or not tenant:
-            _LOGGER.error("No API credentials for auto-upgrade")
-            return
-        result = await hass.async_add_executor_job(
-            set_auto_upgrade, None, tenant, tokens, coordinator.vin, True
+        result = await async_call_rest(
+            hass, entry_data.get("entry"), "auto_upgrade_on", set_auto_upgrade,
+            entry_data["coordinator"].vin, True,
         )
         _LOGGER.info("Auto-upgrade enabled: result=%s", result)
 
     async def handle_auto_upgrade_off(call: ServiceCall) -> None:
         entry_data = _entry_for_call(hass, call)
-        if not entry_data:
-            return
-        entry = entry_data.get("entry")
-        coordinator = entry_data["coordinator"]
-        if not entry:
-            _LOGGER.error("No config entry available for auto-upgrade")
-            return
         from .xpeng_api import set_auto_upgrade
-        from .__init__ import _load_api_context
-        tokens, tenant = _load_api_context(entry)
-        if not tokens or not tenant:
-            _LOGGER.error("No API credentials for auto-upgrade")
-            return
-        result = await hass.async_add_executor_job(
-            set_auto_upgrade, None, tenant, tokens, coordinator.vin, False
+        result = await async_call_rest(
+            hass, entry_data.get("entry"), "auto_upgrade_off", set_auto_upgrade,
+            entry_data["coordinator"].vin, False,
         )
         _LOGGER.info("Auto-upgrade disabled: result=%s", result)
 
@@ -860,21 +783,10 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         upgrade_id = call.data["upgrade_id"]
         status = call.data["status"]
         entry_data = _entry_for_call(hass, call)
-        if not entry_data:
-            return
-        entry = entry_data.get("entry")
-        coordinator = entry_data["coordinator"]
-        if not entry:
-            _LOGGER.error("No config entry available for OTA feedback")
-            return
         from .xpeng_api import send_ota_feedback
-        from .__init__ import _load_api_context
-        tokens, tenant = _load_api_context(entry)
-        if not tokens or not tenant:
-            _LOGGER.error("No API credentials for OTA feedback")
-            return
-        result = await hass.async_add_executor_job(
-            send_ota_feedback, None, tenant, tokens, coordinator.vin, upgrade_id, status
+        result = await async_call_rest(
+            hass, entry_data.get("entry"), "ota_feedback", send_ota_feedback,
+            entry_data["coordinator"].vin, upgrade_id, status,
         )
         _LOGGER.info("OTA feedback sent: upgrade_id=%s status=%s result=%s", upgrade_id, status, result)
 
@@ -886,8 +798,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         try:
             msg_content = json.loads(msg_content_str)
         except (json.JSONDecodeError, TypeError) as err:
-            _LOGGER.error("Invalid JSON in msg_content: %s", err)
-            return
+            raise HomeAssistantError(f"Invalid JSON in msg_content: {err}") from err
         _LOGGER.info(
             "Sending raw MQTT: service_type=%s, msg_type=%s, msg_content=%s",
             service_type, msg_type, msg_content,
@@ -922,71 +833,33 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         poi_id = call.data.get("poi_id")
         msg_type = call.data.get("msg_type")
         entry_data = _entry_for_call(hass, call)
-        if not entry_data:
-            return
-        entry = entry_data.get("entry")
-        coordinator = entry_data["coordinator"]
-        if not entry:
-            _LOGGER.error("No config entry available for send_navigation")
-            return
         from .xpeng_api import send_to_vehicle
-        from .__init__ import _load_api_context
-
-        tokens, tenant = _load_api_context(entry)
-        if not tokens or not tenant:
-            _LOGGER.error("No API credentials for send_navigation")
-            return
-        try:
-            result = await hass.async_add_executor_job(
-                send_to_vehicle,
-                None, tenant, tokens, coordinator.vin,
-                name, latitude, longitude, label, poi_id, msg_type,
-            )
-            if isinstance(result, dict) and result.get("code") not in (None, 200):
-                raise HomeAssistantError(
-                    "send_navigation failed: "
-                    f"{result.get('desc') or result.get('msg') or result} "
-                    f"(code {result.get('code')})"
-                )
-            _LOGGER.info(
-                "Sent navigation to vehicle: name=%s lat=%s lon=%s result=%s",
-                name, latitude, longitude, result,
-            )
-        except HomeAssistantError:
-            raise
-        except Exception as err:
-            _LOGGER.warning("send_navigation failed: %s", err)
-            raise HomeAssistantError(f"send_navigation failed: {err}") from err
+        result = await async_call_rest(
+            hass, entry_data.get("entry"), "send_navigation", send_to_vehicle,
+            entry_data["coordinator"].vin,
+            name, latitude, longitude, label, poi_id, msg_type,
+        )
+        _LOGGER.info(
+            "Sent navigation to vehicle: name=%s lat=%s lon=%s result=%s",
+            name, latitude, longitude, result,
+        )
 
     async def handle_force_calendar_sync(call: ServiceCall) -> None:
         entry_data = _entry_for_call(hass, call)
-        if not entry_data:
-            return
         entry = entry_data.get("entry")
-        coordinator = entry_data["coordinator"]
-        if not entry:
-            _LOGGER.error("No config entry available for force_calendar_sync")
-            return
+        vin = entry_data["coordinator"].vin
         from .xpeng_api import report_schedule_sync_status, get_schedule_sync_metadata
-        from .__init__ import _load_api_context
-
-        tokens, tenant = _load_api_context(entry)
-        if not tokens or not tenant:
-            _LOGGER.error("No API credentials for force_calendar_sync")
-            return
+        result = await async_call_rest(
+            hass, entry, "force_calendar_sync", report_schedule_sync_status, vin, 1,
+        )
+        _LOGGER.info("Calendar sync enabled: %s", result)
         try:
-            result = await hass.async_add_executor_job(
-                report_schedule_sync_status,
-                None, tenant, tokens, coordinator.vin, 1,
-            )
-            _LOGGER.info("Calendar sync enabled: %s", result)
-            meta = await hass.async_add_executor_job(
-                get_schedule_sync_metadata,
-                None, tenant, tokens, coordinator.vin,
+            meta = await async_call_rest(
+                hass, entry, "Calendar sync metadata", get_schedule_sync_metadata, vin,
             )
             _LOGGER.info("Calendar sync metadata: %s", meta)
-        except Exception as err:
-            _LOGGER.warning("force_calendar_sync failed: %s", err)
+        except HomeAssistantError as err:
+            _LOGGER.warning("%s", err)
 
     def _register(service: str, handler: Any, schema: Any = None) -> None:
         """Register a vehicle command behind the command policy.
