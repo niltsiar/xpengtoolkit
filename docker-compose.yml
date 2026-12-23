@@ -9,6 +9,10 @@
 #   docker compose pull
 #   docker compose up -d
 #
+# The published xpeng-renew image can be older than this checkout. To run the version
+# in it, build it with `docker build -t xpeng-renew ./xpeng_renew` and set the `image:`
+# of the service to `xpeng-renew`.
+#
 # The mounts mirror the app-store install: the pair must live at the same
 # absolute path inside the Home Assistant container, and the certificates must
 # be where the bundled onboarding code looks for them.
