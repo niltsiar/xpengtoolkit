@@ -57,6 +57,9 @@ SCAN_INTERVAL_SECONDS = 900
 #: so a few hours is responsive without spending the per-key rate limit.
 EVCONDUIT_INTERVAL_SECONDS = 6 * 3600
 
+#: How often a folder that could not be used is tried again.
+DIRECTORY_RETRY_SECONDS = 60
+
 #: Meta keys in the store.
 _WATERMARK_KEY = "evconduit_watermark"
 _SEEN_KEY = "evconduit_seen"
@@ -464,6 +467,7 @@ class CardataImporter:
         self.evconduit_key = (evconduit_key or "").strip() or None
         self.user_agent = user_agent or cardata_evconduit.DEFAULT_USER_AGENT
         self._evconduit_last: dict[str, Any] | None = None
+        self._directory_ready = False
         #: Whether the last file failed because of its own content.
         self._last_unreadable = False
         self._queue: queue.Queue[str | None] = queue.Queue()
@@ -490,16 +494,37 @@ class CardataImporter:
             # container running as root creates them in its own layer, outside
             # the config backup and gone with the next image.
             self.directory = beside_database
+        if self.directory_is_default:
+            try:
+                os.makedirs(self.directory, exist_ok=True)
+            except OSError:
+                # A Container install has no /share. Keep the feature working by
+                # falling back beside the database, which is always writable.
+                self.directory = beside_database
+        self._prepare_directory()
+        self._thread = threading.Thread(
+            target=self._run, name=f"xpeng-cardata-import-{self.vin}", daemon=True
+        )
+        self._thread.start()
+
+    def _prepare_directory(self) -> None:
+        """Make the watched folder ready, or report why it is not.
+
+        A folder that the owner set can be a network share that is mounted
+        later. It is never replaced: each scan tries again until it is there.
+        """
         try:
-            os.makedirs(self.directory, exist_ok=True)
-        except OSError:
-            # A Container install has no /share. Keep the feature working by
-            # falling back beside the database, which is always writable.
-            self.directory = beside_database
-            os.makedirs(self.directory, exist_ok=True)
-        os.makedirs(os.path.join(self.directory, "imported"), exist_ok=True)
-        os.makedirs(os.path.join(self.directory, "failed"), exist_ok=True)
-        os.makedirs(os.path.join(self.directory, "covered"), exist_ok=True)
+            for name in ("imported", "failed", "covered"):
+                os.makedirs(os.path.join(self.directory, name), exist_ok=True)
+        except OSError as err:
+            message = f"The import folder {self.directory} cannot be used: {err}"
+            if message != self._last_error:
+                _LOGGER.warning("XPENG cardata: %s", message)
+            self._last_error = message
+            return
+        if self._last_error and not self._directory_ready:
+            self._last_error = None
+        self._directory_ready = True
         # Part files of uploads and pulls cut off by a restart. Another entry
         # that watches the same folder can be mid-upload, so only idle files go.
         incoming = os.path.join(self.directory, ".uploads")
@@ -531,10 +556,6 @@ class CardataImporter:
                     os.unlink(path)
             except OSError:
                 continue
-        self._thread = threading.Thread(
-            target=self._run, name=f"xpeng-cardata-import-{self.vin}", daemon=True
-        )
-        self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
@@ -837,6 +858,11 @@ class CardataImporter:
         next_evconduit = 0.0
         next_scan = 0.0
         while not self._stop.is_set():
+            if not self._directory_ready:
+                self._prepare_directory()
+                if not self._directory_ready:
+                    self._stop.wait(DIRECTORY_RETRY_SECONDS)
+                    continue
             now = time.time()
             if (
                 self.evconduit_enabled

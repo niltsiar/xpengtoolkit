@@ -137,7 +137,9 @@ the ZIP you already have.
    scanned at startup and every 15 minutes, and a **Scan now** button forces it.
    When neither `/share` nor the folder itself is a mount point (a Container
    install without such a volume), the default is `/config/xpeng-cardata/imports/` instead, so the files
-   stay in the config backup. A folder you set yourself is always kept.
+   stay in the config backup. A folder you set yourself is always kept:
+   when it cannot be used yet, for example because its network share is not
+   mounted, the panel shows the error and the importer tries again every minute.
 
 For a Google Drive archive, sync that folder into the watched path with any tool
 you already run, for example:

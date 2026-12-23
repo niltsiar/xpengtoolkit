@@ -19,6 +19,7 @@ import sqlite3
 import struct
 import sys
 import tempfile
+import time
 import tracemalloc
 import types
 import unittest
@@ -641,6 +642,37 @@ class DefaultFolderTest(unittest.TestCase):
     def test_the_default_folder_is_used_when_it_is_a_mount_itself(self):
         tmp, directory = self._start(default=True, mounted=("share/xpeng-data",))
         self.assertEqual(directory, f"{tmp}/share/xpeng-data")
+
+    def test_a_folder_the_owner_set_waits_for_its_share(self):
+        from unittest import mock
+
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        os.makedirs(f"{tmp}/db")
+        # A file where the mount point belongs: the folder cannot be made yet.
+        with open(f"{tmp}/share", "w", encoding="utf-8"):
+            pass
+        watch = f"{tmp}/share/exports"
+        runner = importer.CardataImporter(
+            store_path=f"{tmp}/db/cardata.db", vin=VIN, directory=watch,
+            tz=timezone.utc,
+        )
+        with mock.patch.object(importer, "DIRECTORY_RETRY_SECONDS", 0.05):
+            with self.assertLogs(importer._LOGGER, "WARNING") as logs:
+                runner.start()
+                time.sleep(0.3)
+            self.addCleanup(runner.stop)
+            self.assertEqual(len(logs.output), 1)
+            self.assertEqual(runner.directory, watch)
+            self.assertFalse(os.path.exists(f"{tmp}/db/imports"))
+            self.assertIn(watch, runner.stats["last_error"])
+            os.unlink(f"{tmp}/share")
+            deadline = time.time() + 10
+            while not os.path.isdir(f"{watch}/imported") and time.time() < deadline:
+                time.sleep(0.05)
+            while runner.stats["last_error"] and time.time() < deadline:
+                time.sleep(0.05)
+        self.assertTrue(os.path.isdir(f"{watch}/imported"))
+        self.assertIsNone(runner.stats["last_error"])
 
     def test_a_folder_the_owner_set_is_kept(self):
         tmp, directory = self._start(default=False)
