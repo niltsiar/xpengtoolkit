@@ -6,11 +6,14 @@ loop and the entry). Use it inside an ``ImportIsolation`` block.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import importlib
 import sys
 import types
+from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 VIN = "L1NNSGHA1SB000001"
@@ -157,6 +160,7 @@ _MODULES = {
     "homeassistant.components.binary_sensor": {
         "BinarySensorEntityDescription": _Description},
     "homeassistant.components.button": {},
+    "homeassistant.components.http": {},
     "homeassistant.components.lock": {},
     "homeassistant.components.number": {},
     "homeassistant.components.repairs": {"RepairsFlow": _Flow},
@@ -200,7 +204,10 @@ _MODULES = {
     "homeassistant.helpers.update_coordinator": {
         "DataUpdateCoordinator": _Coordinator, "CoordinatorEntity": _Coordinator},
     "homeassistant.util": {},
-    "homeassistant.util.dt": {},
+    "homeassistant.util.dt": {
+        "now": lambda: datetime.now(timezone.utc),
+        "utcnow": lambda: datetime.now(timezone.utc),
+    },
     "voluptuous": {
         "Schema": _Schema, "Optional": _Marker, "Required": _Marker,
         "Undefined": _Undefined, "All": lambda *args, **kwargs: args[0]},
@@ -269,6 +276,12 @@ class _Entries:
     async def async_reload(self, entry_id):
         self.reloads.append(entry_id)
 
+    async def async_forward_entry_setups(self, entry, platforms):
+        pass
+
+    async def async_unload_platforms(self, entry, platforms):
+        return True
+
 
 class _Services:
     def __init__(self):
@@ -306,6 +319,7 @@ class Hass:
         self.services, self.bus = _Services(), _Bus()
         self.data, self.timers, self.signals, self.tasks = {}, [], [], []
         self.is_running = True
+        self.http = mock.MagicMock()
         self.states = types.SimpleNamespace(get=lambda entity_id: None)
         self.config = types.SimpleNamespace(
             path=lambda *parts: "/".join(parts), components=set())
@@ -323,6 +337,32 @@ class Hass:
         return self.tasks[-1]
 
 
+@contextlib.asynccontextmanager
+async def running(package, hass, entry):
+    """The entry after its real setup, with a stand-in MQTT client."""
+    client = mock.MagicMock(settling=False, device_id=DEVICE_ID)
+    with mock.patch.object(package, "XPengMQTTClient", return_value=client), \
+            mock.patch(f"{package.__name__}.frontend.async_setup_card", mock.AsyncMock()), \
+            mock.patch(f"{package.__name__}.entity_layout.prepare_compact_registry"), \
+            mock.patch(f"{package.__name__}.capability_registry.sync_capability_entities"), \
+            mock.patch(f"{package.__name__}.cardata_panel.async_sync_panel", mock.AsyncMock()):
+        assert await package.async_setup_entry(hass, entry)
+        await settle(hass)
+        yield hass.data["xpeng"][entry.entry_id]
+
+
+async def settle(hass):
+    """Let the started tasks and their executor jobs finish."""
+    while any(not task.done() for task in hass.tasks):
+        await asyncio.gather(*hass.tasks)
+    await asyncio.sleep(0)
+
+
+def timer(hass, name):
+    """The pending timer callback with this function name."""
+    return next(action for _, action in hass.timers if action.__name__ == name)
+
+
 def form_fields(form):
     """The markers of a shown form, by field name."""
     return {marker.key: marker for marker in form["data_schema"].schema}
@@ -337,6 +377,15 @@ def tenant(device_id=DEVICE_ID):
     """A tenant as the onboarding tool writes it (the key is synthetic)."""
     return {"teeId": "tee", "version": 2, "deviceId": device_id,
             "keys": {"1": "AAECAwQFBgcICQoLDA0ODw=="}}
+
+
+def entry(tokens_=None, entry_id="entry-1", **options):
+    """An entry that was set up by a token import."""
+    return Entry(
+        {"client_id": f"xmart:app:999:{DEVICE_ID}", "password": "stored", "vin": VIN,
+         "auth_method": "import", "login_tokens": tokens_ or tokens(),
+         "tenant_data": tenant()},
+        {"configured_device_id": DEVICE_ID, **options}, entry_id)
 
 
 def tokens(vin=VIN, uid="999", access="access-1", **extra):

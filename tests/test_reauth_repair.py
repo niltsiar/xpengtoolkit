@@ -283,7 +283,7 @@ class TestReauthRepair(unittest.TestCase):
 
         self.assertEqual(len(self.registry.created), 1, "expected one repair card")
         issue = self.registry.created[0]
-        self.assertEqual(issue["issue_id"], "reauth_required")
+        self.assertEqual(issue["issue_id"], "reauth_required_E1")
         self.assertEqual(issue["domain"], "xpeng")
         self.assertTrue(issue["translation_key"])
 
@@ -381,7 +381,7 @@ class TestReauthRepair(unittest.TestCase):
     def test_successful_refresh_clears_the_card(self):
         """Otherwise the user stares at a problem they already fixed."""
         self.mod._clear_reauth_repair(_Hass(), _Entry())
-        self.assertIn(("xpeng", "reauth_required"), self.registry.deleted)
+        self.assertIn(("xpeng", "reauth_required_E1"), self.registry.deleted)
 
     def test_it_clears_home_assistants_own_card_too(self):
         """HA's reauth card is only cleared by HA's own flow, so clear it here.
@@ -413,7 +413,7 @@ class TestReauthRepair(unittest.TestCase):
             "HA's reauth card is filed under HA's domain, not the integration's",
         )
         # And our own card still goes under our own domain.
-        self.assertIn(("xpeng", "reauth_required"), self.registry.deleted)
+        self.assertIn(("xpeng", "reauth_required_01M4SK7V1B95KZFPGFGZGK0CM9"), self.registry.deleted)
 
     def test_reauth_waits_for_the_unattended_renewal(self):
         """A few quick failures must not outrun a renewal that takes minutes.

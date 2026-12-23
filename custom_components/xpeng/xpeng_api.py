@@ -20,6 +20,7 @@ import os
 import re
 import secrets
 import ssl
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -878,6 +879,19 @@ def normalize_login_token_for_auth(
         return strip_token_prefix(value)
 
 
+def save_private_json(path: str, data: Any) -> None:
+    """Replace a credential file in one step, readable by its owner only."""
+    path = os.path.realpath(path)
+    handle, temp_path = tempfile.mkstemp(dir=os.path.dirname(path))
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+        os.replace(temp_path, path)
+    except BaseException:
+        os.unlink(temp_path)
+        raise
+
+
 def load_login_tokens(path: str) -> dict[str, Any]:
     with open(path, "r", encoding="utf-8") as f:
         wrapper = json.load(f)
@@ -914,8 +928,7 @@ def deserialize_tenant(data: dict[str, Any]) -> dict[str, Any]:
 
 def save_tenant_cache(path: str, tenant: dict[str, Any]) -> None:
     saveable = {k: v for k, v in tenant.items() if not k.startswith("_")}
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(saveable, f, indent=2, ensure_ascii=False)
+    save_private_json(path, saveable)
 
 
 # ============================================================

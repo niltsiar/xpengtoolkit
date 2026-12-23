@@ -27,7 +27,7 @@ from homeassistant.helpers.selector import (
     TextSelectorType,
 )
 
-from . import DOMAIN, _REAUTH_ISSUE_ID, _clear_reauth_repair
+from . import DOMAIN, _clear_reauth_repair
 from .config_flow import (
     _capacity_fields,
     _command_policy_fields,
@@ -92,7 +92,7 @@ class ReauthRequiredRepairFlow(RepairsFlow):
         if entry is None:
             # The entry is gone (user deleted it). Nothing to repair, so drop
             # the card rather than leaving it to confuse.
-            ir.async_delete_issue(self.hass, DOMAIN, _REAUTH_ISSUE_ID)
+            ir.async_delete_issue(self.hass, DOMAIN, self.issue_id)
             return self.async_abort(reason="entry_gone")
 
         if user_input is not None:
