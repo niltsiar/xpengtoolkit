@@ -43,7 +43,8 @@ blueprint:
         notify_action:
           name: Action on a problem
           description: >-
-            Runs when something is wrong and again when it clears. Use notify.send_message
+            Runs when something is wrong and once more when that clears (the renewal app's
+            notice has no such end). Use notify.send_message
             with your own notifier, or leave the default to keep the alert in Home
             Assistant. The text is in {{ message }}; the run's trigger id is in
             {{ trigger.id }}.
@@ -89,6 +90,9 @@ variables:
   credentials: !input credentials_sensor
   mqtt: !input mqtt_sensor
   polling: !input polling_sensor
+  credentials_minutes: !input credentials_minutes
+  mqtt_minutes: !input mqtt_minutes
+  polling_minutes: !input polling_minutes
   message: >-
     {% if trigger.id == 'credentials' %}
       XPENG credentials are invalid: {{ state_attr(credentials, 'reason') or 'no reason given' }}
@@ -96,13 +100,13 @@ variables:
       XPENG MQTT has been down for {{ mqtt_minutes }} minutes. Credentials are {{ states(credentials) }}.
     {% elif trigger.id == 'polling' %}
       XPENG polling is stuck on {{ states(polling) }} for {{ polling_minutes }} minutes.
-    {% elif trigger.id == 'renewal' %}
-      The XPENG credential renewal app has failed twice in a row. Its log is /config/xpeng-secrets-last-run.log (next to the app's pair_dir).
     {% else %}
-      XPENG health recovered: credentials are {{ states(credentials) }}.
+      The XPENG credential renewal app has failed twice in a row. Its log is /config/xpeng-secrets-last-run.log (next to the app's pair_dir).
     {% endif %}
 
-mode: single
+# A run waits for the recovery of the check that started it.
+mode: parallel
+max: 10
 max_exceeded: silent
 
 triggers:
@@ -135,30 +139,51 @@ triggers:
     note: >-
       updated matters as much as added: the app re-posts under the same id, which since
       2026.9 fires updated and not added.
-  - trigger: state
-    entity_id: !input credentials_sensor
-    to: "on"
-    id: recovered
-  - trigger: state
-    entity_id: !input mqtt_sensor
-    to: "on"
-    id: mqtt_recovered
 
 conditions: []
 
 actions:
-  - if:
-      - condition: trigger
-        id: [recovered, mqtt_recovered]
-    then:
-      - action: persistent_notification.dismiss
-        data:
-          notification_id: xpeng_health
-      - action: persistent_notification.dismiss
-        data:
-          notification_id: xpeng_health_notify
-    else: !input notify_action
+  - sequence: !input notify_action
+  - alias: The renewal notice has no recovery to wait for
+    condition: template
+    value_template: "{{ trigger.id != 'renewal' }}"
+  - variables:
+      alerted_at: "{{ now().timestamp() }}"
+      check: >-
+        {{ {
+          'credentials': {'entity': credentials, 'problem': 'off', 'minutes': credentials_minutes},
+          'mqtt': {'entity': mqtt, 'problem': 'off', 'minutes': mqtt_minutes},
+          'polling': {'entity': polling, 'problem': 'Reconnecting', 'minutes': polling_minutes},
+        }[trigger.id] }}
+  - alias: Wait until it clears, or until the same check alerts again
+    wait_template: >-
+      {% set current = states[check.entity] %}
+      {{ current is not none and (
+        current.state not in [check.problem, 'unavailable', 'unknown']
+        or (current.state == check.problem
+            and current.last_changed.timestamp() > alerted_at
+            and now().timestamp() - current.last_changed.timestamp() >= check.minutes * 60)
+      ) }}
     note: >-
-      The input is the whole branch, not an item inside it: Home Assistant will not splice a
-      tagged list into a list. The default input writes the card, so the card still happens by
-      default - and the two dismissals above cover both that card and the default's own.
+      A renewal reloads the integration, so the sensor goes through unavailable on its way
+      back. A new alert starts its own wait, so this one ends without a message.
+  - condition: template
+    value_template: "{{ states(check.entity) not in [check.problem, 'unavailable', 'unknown'] }}"
+  - action: persistent_notification.dismiss
+    data:
+      notification_id: xpeng_health
+  - action: persistent_notification.dismiss
+    data:
+      notification_id: xpeng_health_notify
+  - variables:
+      message: >-
+        {% if trigger.id == 'credentials' %}
+          XPENG health recovered: the credentials are valid again.
+        {% elif trigger.id == 'mqtt' %}
+          XPENG health recovered: MQTT is connected again.
+        {% else %}
+          XPENG health recovered: polling is {{ states(polling) }} again.
+        {% endif %}
+      trigger:
+        id: "{{ {'credentials': 'recovered', 'mqtt': 'mqtt_recovered', 'polling': 'polling_recovered'}[trigger.id] }}"
+  - sequence: !input notify_action
