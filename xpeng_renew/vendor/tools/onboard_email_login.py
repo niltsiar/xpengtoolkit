@@ -19,6 +19,10 @@ Flow (all steps verified live against a real account):
 
 Usage:
     /usr/bin/python3 tools/onboard_email_login.py --email a@b.c --password '...' --save
+
+Exit codes: 0 done, 1 failed, 2 no password or a wrong argument, 3 XPENG refused the
+login for a reason that is not the captcha (a wrong email or password, a locked
+account). A caller must not repeat a login soon after a 3.
 """
 
 from __future__ import annotations
@@ -28,6 +32,7 @@ import getpass
 import importlib.util
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -130,6 +135,23 @@ def find_tools_dir() -> Path:
 SCRIPT_DIR = find_tools_dir()
 
 
+EXIT_LOGIN_REFUSED: Final = 3
+
+#: XPENG's codes for a stale risk session, which a new attempt cures. See
+#: xpeng_errors.py; the captcha codes themselves are in xpeng_api.py.
+STALE_RISK_SESSION_CODES: Final = frozenset({12051102, 12051103, 12040103, 12040104})
+
+
+def login_refused(api, code) -> bool:
+    """Whether a pwdLogin code is a verdict on the account, not on the captcha."""
+    return (
+        isinstance(code, int)
+        and code not in (0, 200)
+        and code not in api.LOGIN_CAPTCHA_CODES
+        and code not in STALE_RISK_SESSION_CODES
+    )
+
+
 def load(name: str, path: Path):
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
@@ -182,8 +204,20 @@ def summarise_output(text: str, limit: int = 1600) -> str:
     return "%s ... %s" % (joined[:half], joined[-half:])
 
 
-def run_json(cmd, env, timeout=400):
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+def run_json(cmd, env, timeout=400, user=""):
+    """Run a Node helper, as the account ``user`` when given, and parse its JSON line."""
+    identity = {}
+    if user:
+        import pwd  # not on Windows, where --browser-user has no meaning
+
+        account = pwd.getpwnam(user)
+        env = {**env, "HOME": account.pw_dir}
+        identity = {
+            "user": account.pw_uid, "group": account.pw_gid, "extra_groups": [],
+        }
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, timeout=timeout, env=env, **identity
+    )
     for line in reversed((proc.stdout or "").splitlines()):
         line = line.strip()
         if line.startswith("{"):
@@ -284,7 +318,7 @@ def main() -> int:
     )
     ap.add_argument(
         "--captcha-solver-token",
-        default=os.environ.get("XPENG_CAPTCHA_SOLVER_TOKEN", ""),
+        default=os.environ.pop("XPENG_CAPTCHA_SOLVER_TOKEN", ""),
         help="bearer token for that solver, if it requires one. "
              "XPENG_CAPTCHA_SOLVER_TOKEN overrides.",
     )
@@ -301,6 +335,13 @@ def main() -> int:
              "headed launch fails outright with 'launched a headed browser "
              "without having a XServer running'. The default stays headful so an "
              "interactive run can still drag the slider NetEase falls back to.",
+    )
+    ap.add_argument(
+        "--browser-user",
+        default="",
+        help="run Node and the browser as this account instead of the current one. "
+             "Needs root. The renewal app uses it, so that the web pages of XPENG "
+             "and NetEase never run as root.",
     )
     args = ap.parse_args()
 
@@ -350,6 +391,10 @@ def main() -> int:
     device_id = (args.device_id or secrets.token_hex(16)).lower()
     cfg["ConfiguredDeviceId"] = device_id
     print(f"[0] device id = {device_id}")
+    if args.save and not args.device_id:
+        # Before the first request: a login that fails must not cost the identity,
+        # or every retry looks like one more new device to XPENG.
+        Path(args.device_id_out).write_text(device_id)
 
     # 1. tenant
     tenant = api.fetch_tenant(cfg)
@@ -378,6 +423,9 @@ def main() -> int:
 
     if code in (0, 200):
         tokens = attempt["body_json"].get("data")
+    elif login_refused(api, code):
+        print("[!] XPENG refused the login: check the email and the password")
+        return EXIT_LOGIN_REFUSED
     else:
         # 4. clear the slider, then bind the solve to this session
         if args.captcha_solver:
@@ -406,7 +454,7 @@ def main() -> int:
             print("[4] opening slider browser - DRAG THE SLIDER TO THE RIGHT")
             cmd = ["node", str(solve_js), "--timeout", "300"]
             cmd += ["--headless"] if args.headless else ["--chrome"]
-            sol = run_json(cmd, env)
+            sol = run_json(cmd, env, user=args.browser_user)
             if not (sol.get("ok") and sol.get("validate")):
                 print(f"[!] captcha not solved: {str(sol)[:200]}")
                 return 1
@@ -436,7 +484,7 @@ def main() -> int:
             # having a XServer running", which is what stopped every unattended
             # renewal after the captcha had already been solved.
             guardian_cmd.append("--headful")
-        gt = run_json(guardian_cmd, env, timeout=300)
+        gt = run_json(guardian_cmd, env, timeout=300, user=args.browser_user)
         if not gt.get("ok"):
             # Not truncated here: the browser's own account of why it refused to
             # start is long, and cutting it at 160 characters is what hid the
@@ -452,6 +500,10 @@ def main() -> int:
             )
         except Exception as exc:
             print(f"[!] login still refused: {type(exc).__name__}: {str(exc)[:200]}")
+            # describe_login_failure() in xpeng_api.py writes the code this way.
+            verdict = re.match(r"login failed: code=(\d+)", str(exc))
+            if verdict and login_refused(api, int(verdict.group(1))):
+                return EXIT_LOGIN_REFUSED
             return 1
 
     if not isinstance(tokens, dict) or not tokens.get("accessToken"):

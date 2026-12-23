@@ -97,6 +97,10 @@ either way.
 > `--mqtt` requires `--save`: the MQTT account must be minted with the same
 > tenant that was used for the login, never a re-loaded cache.
 
+A script that calls the tool can use its exit code: `0` done, `1` failed, `2` no
+password or a wrong argument, `3` XPENG refused the login for a reason that is not the
+captcha. After a `3`, check the email and the password before the next attempt.
+
 ### Where the Node helpers live
 
 `solve_captcha.mjs` and `guardian_token.mjs` live in the **repository's
