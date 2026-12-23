@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import pathlib
+import subprocess
 import tempfile
 import zipfile
 
@@ -81,6 +83,30 @@ class ReleaseZipTests(unittest.TestCase):
         self.assertEqual(
             names, {"manifest.json", "__init__.py", "certs/README.md"}
         )
+
+    def test_only_files_that_git_tracks_are_packed(self):
+        package = self.tmp / "checkout" / "pkg"
+        package.mkdir(parents=True)
+        for name in ("manifest.json", "__init__.py"):
+            (package / name).write_text('{"version": "1.2.3"}', encoding="utf-8")
+        environ = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        for command in (["init", "-q"], ["add", "pkg"]):
+            subprocess.run(
+                ["git", *command], cwd=package.parent, env=environ, check=True
+            )
+        for name in ("xpeng_tokens.json.bak", "client.key", ".env", "drive.xpgcan"):
+            (package / name).write_text("secret", encoding="utf-8")
+
+        target = tool.build_zip(out_dir=self.tmp / "out", root=package)
+        with zipfile.ZipFile(target) as archive:
+            self.assertEqual(archive.namelist(), ["__init__.py", "manifest.json"])
+
+    def test_a_checkout_that_git_cannot_read_is_refused(self):
+        package = self.tmp / "broken"
+        (package / ".git").mkdir(parents=True)
+        (package / "manifest.json").write_text('{"version": "1.2.3"}', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "git could not list"):
+            tool.build_zip(out_dir=self.tmp / "out", root=package)
 
     def test_the_same_tree_builds_the_same_bytes(self):
         first = tool.build_zip(out_dir=self.tmp / "a", version=tool.manifest_version())

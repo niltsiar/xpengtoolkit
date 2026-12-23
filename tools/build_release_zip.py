@@ -18,8 +18,9 @@ they install the integration *from that asset*:
     python3 tools/build_release_zip.py --version 0.7.26  # the tag being released
     python3 tools/build_release_zip.py --out-dir /tmp/xpeng-assets
 
-Packed: everything under ``custom_components/xpeng/`` except credentials and
-build junk (``__pycache__``, ``*.pyc``, ``*.pem``/``*.crt``/``*.der``/``*.bks``,
+Packed: the files under ``custom_components/xpeng/`` that git tracks, so a file that
+only exists in this checkout never becomes public. Without a git checkout (a source
+archive) it is every file there. Both leave out credentials and build junk (``__pycache__``, ``*.pyc``, ``*.pem``/``*.crt``/``*.der``/``*.bks``,
 ``xpeng_tokens.json``, ``xpeng_tenant.json``, ``.DS_Store``). The archive is
 deterministic - sorted members, fixed timestamps - so the same tree builds the
 same bytes.
@@ -32,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -67,16 +69,26 @@ def is_packaged(relative: Path) -> bool:
     return relative.suffix.lower() not in EXCLUDED_SUFFIXES
 
 
+def tracked_files(root: Path) -> list[Path] | None:
+    """The files git tracks below *root*, or None outside a git checkout."""
+    if not any((folder / ".git").exists() for folder in (root, *root.parents)):
+        return None
+    try:
+        listed = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z"], capture_output=True, check=True
+        ).stdout
+    except (OSError, subprocess.CalledProcessError) as err:
+        reason = getattr(err, "stderr", b"").decode(errors="replace").strip() or err
+        raise ValueError(f"git could not list the tracked files: {reason}") from err
+    return [Path(name) for name in listed.decode().split("\0") if name]
+
+
 def release_files(root: Path = PACKAGE_DIR) -> list[Path]:
     """The files to pack, relative to *root*, sorted and filtered."""
-    files: list[Path] = []
-    for path in sorted(root.rglob("*")):
-        if not path.is_file():
-            continue
-        relative = path.relative_to(root)
-        if is_packaged(relative):
-            files.append(relative)
-    return files
+    names = tracked_files(root)
+    if names is None:
+        names = [path.relative_to(root) for path in root.rglob("*") if path.is_file()]
+    return sorted(name for name in names if is_packaged(name))
 
 
 def manifest_version(root: Path = PACKAGE_DIR) -> str:
@@ -122,7 +134,10 @@ def build_zip(
     asset = hacs_asset_name(hacs_path)
     files = release_files(root)
     if Path("manifest.json") not in files:
-        raise ValueError("manifest.json is not at the top of the integration folder")
+        raise ValueError(
+            "manifest.json is not at the top of the integration folder, or git does "
+            "not track it"
+        )
     unpacked = sum((root / relative).stat().st_size for relative in files)
     if len(files) > MAX_FILES:
         raise ValueError(f"{len(files)} files exceeds the Marketplace limit of {MAX_FILES}")
