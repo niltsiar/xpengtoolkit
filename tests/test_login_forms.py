@@ -7,6 +7,8 @@ from _import_isolation import ImportIsolation
 _IMPORTS = ImportIsolation()
 
 import importlib
+import os
+import tempfile
 import unittest
 from unittest import mock
 
@@ -15,6 +17,7 @@ import _real_component as rc
 xpeng = rc.install()
 api = importlib.import_module("custom_components.xpeng.xpeng_api")
 config_flow = importlib.import_module("custom_components.xpeng.config_flow")
+google = importlib.import_module("custom_components.xpeng.google_login")
 policy = importlib.import_module("custom_components.xpeng.command_policy")
 repairs = importlib.import_module("custom_components.xpeng.repairs")
 
@@ -120,6 +123,71 @@ class OptionsFormTests(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(api, "load_tenant_cache", return_value={}) as tenant:
             xpeng._load_api_context(entry)
         tenant.assert_called_once_with(config_flow.DEFAULT_TENANT_FILE)
+
+
+class SignInTests(unittest.IsolatedAsyncioTestCase):
+    """The email and Google forms, with the XPENG side answered here."""
+
+    def setUp(self):
+        login = rc.tokens(access="new")
+        for module, name, answer in (
+            (api, "fetch_tenant", api.deserialize_tenant(rc.tenant())),
+            (api, "login_get_state", {"xid": "x"}),
+            (api, "login_send_code", {}),
+            (api, "login_validate_code", {"xid": "x"}),
+            (api, "login_password", login),
+            (api, "create_mqtt_account", rc.account()),
+            (google, "exchange_code", "id-token"),
+            (google, "google_auth_login", login),
+            (google, "decode_id_token_claims", {"email": "a@b.c"}),
+        ):
+            self.enterContext(mock.patch.object(module, name, return_value=answer))
+        rc.ISSUES.clear()
+
+    async def email(self, hass, **answers):
+        flow = flow_for(hass)
+        form = await flow.async_step_email_password(
+            {"xpeng_email": "a@b.c", "xpeng_password": "p", "vin": rc.VIN})
+        return await flow.async_step_email_code(
+            rc.submit(form, {"email_code": "1", **answers}))
+
+    async def google(self, hass, entry=None):
+        flow = flow_for(hass, entry)
+        form = await (flow.async_step_reauth() if entry else flow.async_step_google())
+        answers = {"redirect_url": "x:/cb?code=THECODE", "vin": rc.VIN}
+        return await flow.async_step_google(rc.submit(form, answers))
+
+    async def test_a_second_setup_of_a_car_says_already_configured(self):
+        for sign_in in (self.email, self.google):
+            with self.subTest(sign_in.__name__), \
+                    self.assertRaisesRegex(rc.AbortFlow, "already_configured"):
+                await sign_in(rc.Hass(rc.entry()))
+
+    async def test_the_email_setup_keeps_the_battery_size(self):
+        created = await self.email(rc.Hass(), usable_battery_kwh=65.3)
+        self.assertEqual(created["options"]["usable_battery_kwh"], 65.3)
+
+    async def test_a_new_login_clears_the_repair_card(self):
+        card = ("xpeng", "reauth_required_entry-1")
+        entry = rc.entry()
+        hass = rc.Hass(entry)
+        entry.data["auth_method"] = "google"
+        rc.ISSUES.add(card)
+        self.assertEqual((await self.google(hass, entry))["reason"], "reauth_successful")
+        self.assertNotIn(card, rc.ISSUES)
+
+        with tempfile.TemporaryDirectory() as folder:
+            entry.data.update(auth_method="email", xpeng_email="a@b.c", xpeng_password="p")
+            entry.options["token_file"] = os.path.join(folder, "tokens.json")
+            rc.ISSUES.add(card)
+            flow = flow_for(hass, entry)
+            await flow.async_step_reauth()
+            done = await flow.async_step_reauth_confirm({"email_code": "1"})
+            self.assertEqual(done["reason"], "reauth_successful")
+            self.assertNotIn(card, rc.ISSUES)
+            # The file holds a live login.
+            mode = os.stat(entry.options["token_file"]).st_mode & 0o777
+            self.assertEqual(mode, 0o600)
 
 
 _IMPORTS.finish(globals())

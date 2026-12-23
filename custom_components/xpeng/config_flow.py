@@ -18,6 +18,7 @@ from homeassistant.config_entries import (
     OptionsFlow,
 )
 from homeassistant.core import callback
+from homeassistant.data_entry_flow import AbortFlow
 
 from homeassistant.helpers.selector import (
     SelectSelector,
@@ -667,6 +668,15 @@ class XPengConfigFlow(ConfigFlow, domain=DOMAIN):
             self.context.get("entry_id", "")
         )
 
+    def _clear_repair_card(self, entry: ConfigEntry) -> None:
+        """Remove the "credentials need re-onboarding" card: a new login fixed it."""
+        try:
+            from . import _clear_reauth_repair
+
+            _clear_reauth_repair(self.hass, entry)
+        except Exception:  # pragma: no cover - repair card is optional
+            pass
+
     def _policy_fields(self) -> dict[Any, Any]:
         """Permission fields, pre-filled from the entry on a reauth."""
         entry = self._entry()
@@ -1078,15 +1088,7 @@ class XPengConfigFlow(ConfigFlow, domain=DOMAIN):
                     **_submitted_option_writes(form),
                 },
             )
-            # A fresh pair means the "credentials need re-onboarding" Repairs
-            # card is stale; clear it rather than leave the user staring at a
-            # problem they just fixed.
-            try:
-                from . import _clear_reauth_repair
-
-                _clear_reauth_repair(self.hass, entry)
-            except Exception:  # pragma: no cover - repair card is optional
-                pass
+            self._clear_repair_card(entry)
             await self.hass.config_entries.async_reload(entry.entry_id)
             return self.async_abort(reason="reauth_successful")
 
@@ -1178,10 +1180,12 @@ class XPengConfigFlow(ConfigFlow, domain=DOMAIN):
                             CONF_SCAN_INTERVAL: DEFAULT_SCAN_INTERVAL,
                             CONF_MQTT_REFRESH_INTERVAL: DEFAULT_MQTT_REFRESH_INTERVAL,
                             CONF_REST_SCAN_INTERVAL: DEFAULT_REST_SCAN_INTERVAL,
-                            **_command_policy_from(user_input).to_options(),
+                            **_setup_option_writes(user_input),
                         },
                     )
 
+                except AbortFlow:
+                    raise
                 except Exception as err:
                     if _login_captcha_gate(err):
                         # pwdLogin refused with 12040106 even after the code: the
@@ -1282,6 +1286,8 @@ class XPengConfigFlow(ConfigFlow, domain=DOMAIN):
                     else:
                         _LOGGER.warning("Google sign-in failed: %s", err)
                         errors["base"] = "login_failed"
+                except AbortFlow:
+                    raise
                 except Exception as err:
                     if _login_captcha_gate(err):
                         _LOGGER.warning("Google sign-in is captcha-gated: %s", err)
@@ -1368,6 +1374,7 @@ class XPengConfigFlow(ConfigFlow, domain=DOMAIN):
                     **_submitted_option_writes(form),
                 },
             )
+            self._clear_repair_card(entry)
             await self.hass.config_entries.async_reload(entry.entry_id)
             return self.async_abort(reason="reauth_successful")
 
@@ -1555,14 +1562,16 @@ class XPengConfigFlow(ConfigFlow, domain=DOMAIN):
                         token_file = entry.options.get(CONF_TOKEN_FILE, "").strip()
                         if token_file:
                             try:
-                                import json
-                                tokens["mqttAccount"] = mqtt_creds
-                                with open(token_file, "w") as f:
-                                    json.dump({"json": tokens}, f, indent=2)
+                                await self.hass.async_add_executor_job(
+                                    xpeng_api.save_private_json,
+                                    token_file,
+                                    {"json": {**tokens, "mqttAccount": mqtt_creds}},
+                                )
                                 _LOGGER.info("Reauth: updated token file %s", token_file)
                             except Exception as err:
                                 _LOGGER.warning("Reauth: failed to update token file: %s", err)
 
+                        self._clear_repair_card(entry)
                         await self.hass.config_entries.async_reload(entry.entry_id)
 
                     return self.async_abort(reason="reauth_successful")

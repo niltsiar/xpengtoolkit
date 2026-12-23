@@ -130,7 +130,11 @@ def _install_ha_stubs():
         TEXT="text", URL="url", PASSWORD="password", EMAIL="email", SEARCH="search"
     )
 
+    data_entry_flow = types.ModuleType("homeassistant.data_entry_flow")
+    data_entry_flow.AbortFlow = type("AbortFlow", (Exception,), {})
+
     sys.modules["homeassistant"] = ha
+    sys.modules["homeassistant.data_entry_flow"] = data_entry_flow
     sys.modules["homeassistant.config_entries"] = ce
     sys.modules["homeassistant.core"] = core
     sys.modules["homeassistant.helpers"] = helpers
