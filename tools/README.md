@@ -28,8 +28,8 @@ no phone):
    once** — and registers the solved challenge against that same session;
 5. retries `pwdLogin` and receives the real account tokens;
 6. writes `xpeng_tokens.json` **and** `xpeng_tenant.json` as a matched pair;
-7. with `--mqtt`, also mints the initial MQTT credentials and writes them into
-   the token file;
+7. with `--mqtt`, also mints an MQTT credential as a check of the pair and prints
+   the result. It is not saved: the integration mints its own;
 8. records the **VIN** and the account email in the token file, so nothing has to be
    typed at import time - the VIN decides the entity ids, and it is the one piece of
    identity the pair cannot carry. The import flow reads it from there. Best effort:

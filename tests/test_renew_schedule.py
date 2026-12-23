@@ -69,6 +69,8 @@ class World:
         self.up = lambda t: True
         self.phase = lambda t: "RUNNING"
         self.accept = lambda t, pair: 200
+        self.refused_token = lambda t, path: False
+        self.refusals: list[tuple[float, str]] = []
         self.sensor = lambda t: "on"
         self.entries = [{"entry_id": "e1", "domain": "xpeng", "title": "XPENG 123456"}]
         self.states: list[dict] = []
@@ -138,6 +140,9 @@ class World:
         now = self.elapsed
         if not self.up(now):
             return 502, "Bad Gateway"
+        if self.refused_token(now, path):
+            self.refusals.append((now, path))
+            return 401, "401: Unauthorized"
         if path == "/config":
             return 200, {"state": self.phase(now)}
         if path == "/config/config_entries/entry":
@@ -205,6 +210,17 @@ class TestDeliveryRetries(unittest.TestCase):
         ]
         self.assertEqual(set(per_pair), {5})
         self.assertLessEqual(len(world.logins), 10)
+
+    def test_a_refused_access_token_is_not_offered_every_minute(self):
+        world = World(self)
+        world.age_pair(6000)
+        world.refused_token = lambda t, path: t < 6 * HOUR
+        world.run(8)
+        for path in {path for _, path in world.refusals}:
+            waits = gaps([t for t, asked in world.refusals if asked == path])
+            self.assertGreaterEqual(min(waits, default=900), 900, path)
+        self.assertEqual(world.server.STATE["pending_import"], False)
+        self.assertTrue(world.imports)
 
     def test_a_failed_bootstrap_does_not_open_flows_without_end(self):
         world = World(self)

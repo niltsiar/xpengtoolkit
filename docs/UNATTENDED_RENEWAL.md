@@ -518,8 +518,8 @@ Then set the blueprint's action to:
 ```
 
 `{{ message }}` is what the blueprint works out from whichever check fired, and
-`{{ trigger.id }}` names it: `credentials`, `mqtt`, `polling`, `renewal`, `recovered` or
-`mqtt_recovered`. Both are available to any action you put there.
+`{{ trigger.id }}` names it: `credentials`, `mqtt`, `polling`, `renewal`, `recovered`,
+`mqtt_recovered` or `polling_recovered`. Both are available to any action you put there.
 
 ### What it checks, and the version floor
 

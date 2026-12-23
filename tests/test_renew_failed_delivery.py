@@ -71,6 +71,12 @@ class TestNextDelay(unittest.TestCase):
         self.assertLess(server.RETRY_IMPORT_SECONDS, server.RETRY_LOGIN_SECONDS)
 
 
+class TestCommandMode(unittest.TestCase):
+    def test_the_old_name_is_sent_as_the_name_that_the_form_accepts(self):
+        with mock.patch.dict("os.environ", {"COMMAND_MODE": "charging"}):
+            self.assertEqual(_load().COMMAND_MODE, "safe_plus")
+
+
 class TestDelivery(unittest.TestCase):
     def _deliver(self, state, entry=None, **patches):
         with (

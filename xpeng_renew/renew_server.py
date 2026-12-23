@@ -54,6 +54,9 @@ MAX_IMPORT_REFUSALS = 5
 #: How long "credentials invalid" is ignored after a successful renewal. Doubled
 #: while renewals that it started do not make the credentials valid.
 INVALID_GRACE_SECONDS = 1800
+#: How long a Home Assistant path is not called after it refused the access token:
+#: each refusal counts toward its ban of this address.
+REFUSED_TOKEN_SECONDS = 900
 #: The earliest scheduled renewal after a start.
 STARTUP_SETTLE_SECONDS = 60
 #: The onboarding tool's exit code for "XPENG refused this login".
@@ -171,6 +174,8 @@ ENTRY_ID = _setting("entry_id")
 # requires `create_entry` back from the POST below). An older integration
 # ignores an unknown field; a newer one stores it.
 COMMAND_MODE = _setting("command_mode", "safe_plus") or "safe_plus"
+if COMMAND_MODE == "charging":  # the old name, which the form does not take
+    COMMAND_MODE = "safe_plus"
 # Whether the new entry may wake the car to refresh data. Sent with
 # command_mode; true keeps the behaviour every install had.
 ALLOW_WAKE = _setting_bool("allow_wake", True)
@@ -431,6 +436,29 @@ def _publish_pair() -> str:
     return PAIR_DIR
 
 
+#: When each path that refused the access token may be called again (monotonic).
+_TOKEN_REFUSED: dict[str, float] = {}
+
+
+def _core_open(request: urllib.request.Request, timeout: float):
+    """Call Home Assistant, but not a path that refused the token just now."""
+    path = request.full_url.removeprefix(CORE_API)
+    if time.monotonic() < _TOKEN_REFUSED.get(path, 0.0):
+        raise PermissionError(
+            "Home Assistant refused the access token (HTTP 401); the next try waits"
+        )
+    try:
+        return urllib.request.urlopen(request, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401:
+            _TOKEN_REFUSED[path] = time.monotonic() + REFUSED_TOKEN_SECONDS
+            _log(
+                "Home Assistant refused the access token for %s; check the token "
+                "and the rights of its user" % path
+            )
+        raise
+
+
 def _error_body(exc: urllib.error.HTTPError) -> str:
     """The start of an HTTP error's body, which can itself be cut short."""
     try:
@@ -450,7 +478,7 @@ def _call_service(path: str, payload: dict) -> tuple[int, str]:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=600) as response:
+        with _core_open(request, timeout=600) as response:
             return response.status, response.read().decode()[:400]
     except urllib.error.HTTPError as exc:
         return exc.code, _error_body(exc)
@@ -475,7 +503,7 @@ def _core_json(path: str, payload: dict | None = None, method: str = "POST"):
         method=method,
     )
     try:
-        with urllib.request.urlopen(request, timeout=120) as response:
+        with _core_open(request, timeout=120) as response:
             return response.status, json.loads(response.read().decode() or "null")
     except urllib.error.HTTPError as exc:
         return exc.code, _error_body(exc)

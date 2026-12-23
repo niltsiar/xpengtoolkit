@@ -81,7 +81,7 @@ blueprint:
           name: Also watch the renewal app's failure notice
           description: >-
             The renewal app posts a persistent notification after two consecutive failed
-            renewals; this forwards it. Turn off if that app is not installed.
+            renewals, or when XPENG refused the login; this forwards it. Turn off if that app is not installed.
           default: true
           selector:
             boolean: {}
@@ -100,8 +100,10 @@ variables:
       XPENG MQTT has been down for {{ mqtt_minutes }} minutes. Credentials are {{ states(credentials) }}.
     {% elif trigger.id == 'polling' %}
       XPENG polling is stuck on {{ states(polling) }} for {{ polling_minutes }} minutes.
+    {% elif trigger.id == 'renewal' %}
+      The XPENG credential renewal app has failed twice in a row, or XPENG refused its login. Its log is /config/xpeng-secrets-last-run.log (next to the app's pair_dir).
     {% else %}
-      The XPENG credential renewal app has failed twice in a row. Its log is /config/xpeng-secrets-last-run.log (next to the app's pair_dir).
+      XPENG health test: this automation can send messages.
     {% endif %}
 
 # A run waits for the recovery of the check that started it.
@@ -144,9 +146,9 @@ conditions: []
 
 actions:
   - sequence: !input notify_action
-  - alias: The renewal notice has no recovery to wait for
+  - alias: The renewal notice and a run by hand have no recovery to wait for
     condition: template
-    value_template: "{{ trigger.id != 'renewal' }}"
+    value_template: "{{ trigger.id in ['credentials', 'mqtt', 'polling'] }}"
   - variables:
       alerted_at: "{{ now().timestamp() }}"
       check: >-
