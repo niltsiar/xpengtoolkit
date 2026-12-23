@@ -38,6 +38,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Sequence
 
+from .energy_guard import charge_power_is_phantom
+
 #: Speed at or above this counts as moving. Below it the car may still be
 #: rolling in traffic, but at 30 s sampling a lower floor turns every creep into
 #: a trip start.
@@ -249,6 +251,8 @@ def normalize_sample(
     if power_fresh is None:
         power_fresh = drive_fresh
     power = _number(interval_charge.get("power")) if power_fresh else None
+    if charge_power_is_phantom(charge, interval_charge):
+        power = None
     charging_state = _number(charge.get("charging_state"))
 
     charging = (

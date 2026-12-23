@@ -56,6 +56,7 @@ def _load(name: str, path: pathlib.Path):
 
 _load("xpengtest.charge_current", PKG / "charge_current.py")
 _load("xpengtest.door_guard", PKG / "door_guard.py")
+_load("xpengtest.energy_guard", PKG / "energy_guard.py")
 mapping = _load("xpengtest.teslamate_mapping", PKG / "teslamate_mapping.py")
 charge_port = _load("xpengtest.charge_port", PKG / "charge_port.py")
 
@@ -319,8 +320,16 @@ class TestChargingState(unittest.TestCase):
     def test_power_alone_counts_as_charging(self):
         raw = json.loads(json.dumps(PARKED["msg_content"]))
         raw["instant"]["charge"].pop("charging_state")
-        raw["interval"]["charge"]["power"] = 3.0
+        raw["interval"]["charge"].update({"power": 3.0, "voltage": 230})
         self.assertTrue(mapping.is_charging(raw))
+
+    def test_power_without_cable_and_voltage_is_not_a_charge(self):
+        raw = json.loads(json.dumps(PARKED))
+        raw["msg_content"]["interval"]["charge"].update({"power": 1.6, "voltage": 0})
+        self.assertFalse(mapping.is_charging(raw))
+        charge = mapping.build_charge_state(telemetry(raw))
+        self.assertEqual(charge["charging_state"], "Disconnected")
+        self.assertIn(charge["charger_power"], (None, 0))
 
     def test_force_charging_keeps_a_session_across_a_code_blip(self):
         # The car alternates 2 <-> 15 mid-session while power keeps flowing.

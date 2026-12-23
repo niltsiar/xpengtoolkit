@@ -35,7 +35,7 @@ def _package() -> types.ModuleType:
     package = types.ModuleType("xpengtest")
     package.__path__ = []  # type: ignore[attr-defined]
     sys.modules["xpengtest"] = package
-    for name in ("cardata_store", "cardata_derive", "cardata_analytics"):
+    for name in ("energy_guard", "cardata_store", "cardata_derive", "cardata_analytics"):
         spec = importlib.util.spec_from_file_location(
             f"xpengtest.{name}", PKG / f"{name}.py"
         )

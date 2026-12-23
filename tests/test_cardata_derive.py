@@ -31,6 +31,7 @@ def _load(name: str, path: pathlib.Path):
     return module
 
 
+_load("xpengtest.energy_guard", PKG / "energy_guard.py")
 derive = _load("xpengtest.cardata_derive", PKG / "cardata_derive.py")
 
 VIN = "L1NNSGHA0SB000000"
@@ -73,7 +74,7 @@ def mqtt_frame(
             },
             "interval": {
                 "drive": {"speed": speed, "latitude": lat, "longitude": lon, "angle": 90.0},
-                "charge": {"power": power},
+                "charge": {"power": power, "voltage": 230 if power else 0},
             },
         },
     }
@@ -115,6 +116,12 @@ class NormalizeTest(unittest.TestCase):
             mqtt_frame(power=7.4), vin=VIN, ts=1)["charging"])
         self.assertFalse(derive.normalize_sample(
             mqtt_frame(charging_state=1, power=0.0), vin=VIN, ts=1)["charging"])
+
+    def test_power_without_cable_and_voltage_is_not_a_charge(self):
+        frame = mqtt_frame(charging_state=15, power=1.6)
+        frame["msg_content"]["interval"]["charge"]["voltage"] = 0
+        row = derive.normalize_sample(frame, vin=VIN, ts=1)
+        self.assertEqual((row["charging"], row["plugged"], row["power_kw"]), (0, 0, None))
 
     def test_sentinels_and_impossible_values_become_none(self):
         row = derive.normalize_sample(

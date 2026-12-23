@@ -106,12 +106,7 @@ def state_is_charging(state: Any) -> bool:
     if isinstance(instant, dict) and _dig(instant, "charge", "charging_state") == 2:
         return True
     interval = content.get("interval")
-    voltage = _as_float(_dig(interval, "charge", "voltage"))
-    if (
-        isinstance(instant, dict)
-        and cable_ruled_out(_dig(instant, "charge"))
-        and not (voltage is not None and voltage > 0)
-    ):
+    if charge_power_is_phantom(_dig(instant, "charge"), _dig(interval, "charge")):
         return False
     if isinstance(interval, dict):
         power = _as_float(_dig(interval, "charge", "power"))
@@ -138,6 +133,12 @@ def cable_ruled_out(charge: Any) -> bool:
     if charge.get("charge_gun_status") != 0:
         return False
     return charge.get("charge_connector_status") not in (1, 2, 3, 4, 5, 6)
+
+
+def charge_power_is_phantom(charge: Any, interval_charge: Any) -> bool:
+    """Whether a reported charge power cannot be a charge: no cable, no voltage."""
+    voltage = _as_float(_dig(interval_charge, "voltage"))
+    return cable_ruled_out(charge) and not (voltage is not None and voltage > 0)
 
 
 def charge_section(state: Any) -> dict:

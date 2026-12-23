@@ -35,6 +35,7 @@ from typing import Any, Iterable, Mapping
 
 from .charge_current import current_limit_amperes
 from .door_guard import trunk_open
+from .energy_guard import charge_power_is_phantom
 
 #: TeslaMate converts miles->km with 1.60934; use the same factor so the stored
 #: km values round-trip to what the car reported.
@@ -266,7 +267,11 @@ def is_driving(raw: Any) -> bool:
 
 
 def charge_power_kw(raw: Any) -> float | None:
-    """Charger power the car is drawing, in kW."""
+    """Charger power the car is drawing, in kW; None when it cannot be a charge."""
+    if charge_power_is_phantom(
+        dig(raw, "instant", "charge"), dig(raw, "interval", "charge")
+    ):
+        return None
     return as_float(dig(raw, "interval", "charge", "power"))
 
 
