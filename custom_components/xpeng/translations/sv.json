@@ -130,7 +130,8 @@
       "invalid_tenant": "Tenantdatan saknar något som krävs: den måste innehålla deviceId och en keys-pool som inte är tom, och varje nyckel måste vara base64 i det format som onboardingverktyget skriver. Kör onboardingverktyget igen och använd tenantfilen från samma körning – tokens och tenant hör ihop som ett par.",
       "invalid_tenant_path": "Det gick inte att läsa xpeng_tenant.json från den sökvägen på Home Assistant-värden. Kontrollera sökvägen, eller klistra in filinnehållet i stället.",
       "invalid_vin": "Tokenfilen innehåller inget VIN, och inget angavs. Ange det 17 tecken långa VIN:t för det fordon som tokens tillhör.",
-      "vin_mismatch": "Tokenparet tillhör ett annat fordon än den här posten. Importera det till posten för parets VIN i stället."
+      "vin_mismatch": "Tokenparet tillhör ett annat fordon än den här posten. Importera det till posten för parets VIN i stället.",
+      "pair_refused": "XPENG avvisar det här tokenparet eftersom inloggningen har gått ut. Inget ändrades. Kör onboardingverktyget igen och importera de två nya filerna."
     },
     "abort": {
       "already_configured": "Det här fordonet är redan konfigurerat",
@@ -750,6 +751,10 @@
         },
         "abort": {
           "entry_gone": "Den här integrationsposten finns inte längre, så det fanns inget att reparera."
+        },
+        "error": {
+          "pair_refused": "XPENG avvisar det här tokenparet eftersom inloggningen har gått ut. Inget ändrades. Kör onboardingverktyget igen och importera de två nya filerna.",
+          "vin_mismatch": "Tokenparet tillhör ett annat fordon än den här posten. Importera det till posten för parets VIN i stället."
         }
       }
     },
@@ -774,6 +779,10 @@
         },
         "abort": {
           "entry_gone": "Den här integrationsposten finns inte längre, så det fanns inget att reparera."
+        },
+        "error": {
+          "pair_refused": "XPENG avvisar det här tokenparet eftersom inloggningen har gått ut. Inget ändrades. Kör onboardingverktyget igen och importera de två nya filerna.",
+          "vin_mismatch": "Tokenparet tillhör ett annat fordon än den här posten. Importera det till posten för parets VIN i stället."
         }
       }
     }

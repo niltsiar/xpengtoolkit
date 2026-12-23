@@ -1,6 +1,7 @@
 """Config flow for the XPENG integration."""
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -49,7 +50,9 @@ from .display_units import (
     TYRE_PRESSURE_UNIT_OPTIONS,
 )
 from .frontend import CONF_ENABLE_VEHICLE_CARD
+from .login_state import login_state
 from .xpeng_api import resolve_cert_dir
+from .xpeng_errors import TOKEN_REFRESH_CODES, LoginExpiredError
 from .const import (
     AUTH_METHOD_EMAIL,
     AUTH_METHOD_GOOGLE,
@@ -388,8 +391,8 @@ def _import_mqtt_credentials(
     otherwise builds the documented shape from the account uid and the tenant's
     device id. An empty password is deliberate and already supported: the
     integration mints one through the API on its first refresh, which is why
-    tools/configure_ha_entry.py stores an empty password too — so importing
-    needs no network call of its own.
+    tools/configure_ha_entry.py stores an empty password too. That is also what
+    remains when XPENG did not answer `_test_pair_sync`.
     """
     account = tokens.get("mqttAccount")
     account = account if isinstance(account, dict) else {}
@@ -412,6 +415,45 @@ def _import_mqtt_credentials(
         str(account.get("password") or ""),
         str(account.get("serverSsl") or DEFAULT_SERVER),
     )
+
+
+def _test_pair_sync(
+    tokens: dict[str, Any], tenant: dict[str, Any], entry: ConfigEntry | None
+) -> bool:
+    """Mint one MQTT account with an imported pair (blocking).
+
+    True when XPENG accepted the pair: *tokens* then carries the account, so
+    nothing has to mint again. False when XPENG did not answer. A refusal raises.
+    A pair whose access token only aged is renewed once, as a running entry does.
+    """
+    from . import xpeng_api
+
+    lock = login_state(entry.entry_id).lock if entry else contextlib.nullcontext()
+    try:
+        with lock:
+            try:
+                account = xpeng_api.create_mqtt_account(None, tenant, tokens)
+            except LoginExpiredError as err:
+                if err.code not in TOKEN_REFRESH_CODES or not tokens.get("refreshToken"):
+                    raise
+                tokens.update(xpeng_api.refresh_login_tokens(None, tenant, tokens))
+                account = xpeng_api.create_mqtt_account(None, tenant, tokens)
+            if entry:
+                login_state(entry.entry_id).adopt(tokens)
+    except LoginExpiredError as err:
+        raise _TokenImportError(
+            "pair_refused", f"XPENG refuses the pair (code {err.code})"
+        ) from None
+    except Exception as err:  # noqa: BLE001 - only a refusal blocks an import
+        _LOGGER.warning(
+            "XPENG did not answer the test of the imported pair (%s)",
+            type(err).__name__,
+        )
+        return False
+    if not account.get("password"):
+        return False
+    tokens["mqttAccount"] = {**account, "tested": True}
+    return True
 
 
 def _read_text_file(path: str, key: str) -> str:
@@ -881,6 +923,21 @@ class XPengConfigFlow(ConfigFlow, domain=DOMAIN):
                         "the tokens carry no VIN and none was entered",
                     )
 
+                if self._reauth_mode:
+                    from .credential_import import _vin_check
+
+                    mismatch = _vin_check(
+                        self._vin, _vin_from_tokens(tokens), user_input.get(CONF_VIN)
+                    )
+                    if mismatch is not None:
+                        raise _TokenImportError(
+                            "vin_mismatch", "the pair is for another vehicle"
+                        )
+
+                _import_mqtt_credentials(tokens, tenant)
+                await self.hass.async_add_executor_job(
+                    _test_pair_sync, tokens, tenant, self._entry()
+                )
                 mqtt = _import_mqtt_credentials(tokens, tenant)
             except _TokenImportError as err:
                 # Log the reason but never the payload: both files are live
@@ -1003,13 +1060,6 @@ class XPengConfigFlow(ConfigFlow, domain=DOMAIN):
         # source lacks it cannot blank a value already recorded.
         if account_email:
             data[CONF_XPENG_EMAIL] = account_email
-        options = {
-            CONF_CONFIGURED_DEVICE_ID: self._ensure_device_id(),
-            CONF_SCAN_INTERVAL: DEFAULT_SCAN_INTERVAL,
-            CONF_MQTT_REFRESH_INTERVAL: DEFAULT_MQTT_REFRESH_INTERVAL,
-            CONF_REST_SCAN_INTERVAL: DEFAULT_REST_SCAN_INTERVAL,
-        }
-
         if self._reauth_mode:
             entry = self.hass.config_entries.async_get_entry(
                 self.context.get("entry_id", "")
@@ -1024,7 +1074,7 @@ class XPengConfigFlow(ConfigFlow, domain=DOMAIN):
                 # this entry, so an untouched submit writes back what it read.
                 options={
                     **_entry_options(entry),
-                    **options,
+                    CONF_CONFIGURED_DEVICE_ID: self._ensure_device_id(),
                     **_submitted_option_writes(form),
                 },
             )
@@ -1043,7 +1093,13 @@ class XPengConfigFlow(ConfigFlow, domain=DOMAIN):
         await self.async_set_unique_id(vin)
         self._abort_if_unique_id_configured()
 
-        options = {**options, **_setup_option_writes(form)}
+        options = {
+            CONF_CONFIGURED_DEVICE_ID: self._ensure_device_id(),
+            CONF_SCAN_INTERVAL: DEFAULT_SCAN_INTERVAL,
+            CONF_MQTT_REFRESH_INTERVAL: DEFAULT_MQTT_REFRESH_INTERVAL,
+            CONF_REST_SCAN_INTERVAL: DEFAULT_REST_SCAN_INTERVAL,
+            **_setup_option_writes(form),
+        }
 
         return self.async_create_entry(
             title=f"XPENG {vin[-6:]}",

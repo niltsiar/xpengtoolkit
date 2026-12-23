@@ -414,6 +414,20 @@ def _load_api_context(entry: ConfigEntry) -> tuple[dict | None, dict | None]:
 
     return None, None
 
+def _usable_imported_account(entry: ConfigEntry) -> dict[str, Any] | None:
+    """The MQTT account that the import of this entry minted, while it is good."""
+    from .mqtt_client import CREDENTIAL_EXPIRY_MARGIN, expires_at_from_account
+
+    account = (entry.data.get(CONF_LOGIN_TOKENS) or {}).get("mqttAccount")
+    if (
+        isinstance(account, dict)
+        and account.get("tested")
+        and account.get("password") == entry.data.get(CONF_PASSWORD)
+        and time.time() < expires_at_from_account(account) - CREDENTIAL_EXPIRY_MARGIN
+    ):
+        return account
+    return None
+
 def _available_tenants(
     entry: ConfigEntry, tenant_file: str
 ) -> list[tuple[dict, str]]:
@@ -654,8 +668,9 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
     (credential_import reads helpers from this module).
     """
     from homeassistant.core import ServiceCall, SupportsResponse
-    from homeassistant.exceptions import HomeAssistantError
+    from homeassistant.exceptions import HomeAssistantError, Unauthorized
 
+    from .command_gate import async_verify_caller_control
     from .config_flow import _TokenImportError
     from .credential_import import (
         IMPORT_CREDENTIALS_SCHEMA,
@@ -672,7 +687,8 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
 
     def _entry_for_import(entry_id: str | None) -> ConfigEntry | None:
         if entry_id:
-            return hass.config_entries.async_get_entry(entry_id)
+            entry = hass.config_entries.async_get_entry(entry_id)
+            return entry if entry is not None and entry.domain == DOMAIN else None
         entries = hass.config_entries.async_entries(DOMAIN)
         return entries[0] if entries else None
 
@@ -681,7 +697,18 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
         if entry is None:
             raise HomeAssistantError("No XPENG config entry to import credentials into")
         try:
-            return await async_import_credentials(
+            await async_verify_caller_control(hass, call, entry_id=entry.entry_id)
+        except Unauthorized as err:
+            # Over HTTP an Unauthorized becomes a 401, which counts toward the IP
+            # ban of the address the renewal app shares with its user.
+            raise HomeAssistantError(
+                "This user may not control the car of that config entry"
+            ) from err
+        user_id = call.context.user_id
+        user = await hass.auth.async_get_user(user_id) if user_id else None
+        admin = user is None or user.is_admin
+        try:
+            imported = await async_import_credentials(
                 hass,
                 entry,
                 tokens_json=call.data.get("tokens_json", ""),
@@ -689,6 +716,7 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
                 tenant_json=call.data.get("tenant_json", ""),
                 tenant_path=call.data.get("tenant_path", ""),
                 vin=call.data.get("vin", ""),
+                renewal_only=not admin,
             )
         except _TokenImportError as err:
             # The key names the failure ("invalid_tokens", "invalid_tenant", ...);
@@ -700,6 +728,9 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
             raise HomeAssistantError(
                 f"Credential import failed: {type(err).__name__}"
             ) from err
+        if not admin:
+            return {"entry_id": entry.entry_id, "renewed": True}
+        return imported
 
     hass.services.async_register(
         DOMAIN,
@@ -879,9 +910,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # The periodic refresh below already mints-and-stages correctly; this is the
     # same step, moved to the front of setup where the first connect needs it.
     try:
-        _fresh = await hass.async_add_executor_job(
-            _refresh_creds_sync, entry, refresh_state
-        )
+        _fresh = _usable_imported_account(entry)
+        if _fresh:
+            _record_credential_success(refresh_state)
+        else:
+            _fresh = await hass.async_add_executor_job(
+                _refresh_creds_sync, entry, refresh_state
+            )
         if _fresh:
             # No update listener exists yet, so there is no reload to skip.
             _write_minted_to_entry(

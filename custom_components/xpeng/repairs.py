@@ -37,11 +37,13 @@ from .config_flow import (
     _serialize_tenant,
     _tenant_from_text,
     _TokenImportError,
+    _test_pair_sync,
     _tokens_from_text,
     _submitted_option_writes,
     _vin_from_tokens,
 )
 from .command_policy import CommandPolicy
+from .credential_import import _vin_check
 from .const import (
     AUTH_METHOD_IMPORT,
     CONF_AUTH_METHOD,
@@ -123,13 +125,16 @@ class ReauthRequiredRepairFlow(RepairsFlow):
 
                 tokens = _tokens_from_text(tokens_text)
                 tenant = _tenant_from_text(tenant_text)
-                mqtt = _import_mqtt_credentials(tokens, tenant)
-
-                vin = (
-                    (user_input.get(CONF_VIN) or "").strip().upper()
-                    or entry.data.get(CONF_VIN, "")
-                    or _vin_from_tokens(tokens)
+                vin = entry.data.get(CONF_VIN, "") or _vin_from_tokens(tokens)
+                if _vin_check(vin, _vin_from_tokens(tokens)) is not None:
+                    raise _TokenImportError(
+                        "vin_mismatch", "the pair is for another vehicle"
+                    )
+                _import_mqtt_credentials(tokens, tenant)
+                await self.hass.async_add_executor_job(
+                    _test_pair_sync, tokens, tenant, entry
                 )
+                mqtt = _import_mqtt_credentials(tokens, tenant)
             except _TokenImportError as err:
                 # Log the reason, never the payload: both files are live
                 # credentials and logs get attached to support threads.

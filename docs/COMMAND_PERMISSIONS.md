@@ -110,6 +110,18 @@ sends queries only, and the sensors are staler for it. The watchdog honours it t
 degrading to a passive query instead of a force-upload. Charge and drive polls are
 unaffected - the car is already awake.
 
+## Importing credentials
+
+`xpeng.import_credentials` sends nothing to the car, so no group governs it. The
+caller still counts:
+
+* An administrator, or a call with no user (an automation or a script), can import any
+  pair for the car of the entry. When XPENG refuses the pair, nothing changes. When
+  XPENG does not answer, the pair is imported untested and the log has a warning.
+* A user without admin rights must be allowed to control an entity of the entry, and can
+  only renew it: the pair must belong to the same car and the same XPENG account, and
+  XPENG must accept it during the call. The response then names only the entry.
+
 ## What this does *not* protect against
 
 The reassuring version would be a lie:

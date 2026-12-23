@@ -130,7 +130,8 @@
       "invalid_tenant": "Er ontbreekt iets verplichts in de tenantgegevens: ze moeten deviceId en een niet-lege keys-pool bevatten, en elke sleutel moet base64 zijn in de indeling die de onboardingtool schrijft. Voer de onboardingtool opnieuw uit en gebruik het tenantbestand uit diezelfde run - de tokens en de tenant vormen een gekoppeld paar.",
       "invalid_tenant_path": "Kon dat pad naar xpeng_tenant.json niet lezen op de Home Assistant-host. Controleer het pad, of plak in plaats daarvan de bestandsinhoud.",
       "invalid_vin": "Het tokenbestand bevat geen VIN en er is ook geen VIN ingevoerd. Voer het VIN van 17 tekens in van het voertuig waartoe deze tokens behoren.",
-      "vin_mismatch": "Het tokenpaar hoort bij een ander voertuig dan deze vermelding. Importeer het in de vermelding van de VIN van het paar."
+      "vin_mismatch": "Het tokenpaar hoort bij een ander voertuig dan deze vermelding. Importeer het in de vermelding van de VIN van het paar.",
+      "pair_refused": "XPENG weigert dit tokenpaar omdat de aanmelding is verlopen. Er is niets gewijzigd. Voer de onboardingtool opnieuw uit en importeer de twee nieuwe bestanden."
     },
     "abort": {
       "already_configured": "Dit voertuig is al geconfigureerd",
@@ -750,6 +751,10 @@
         },
         "abort": {
           "entry_gone": "Deze integratievermelding bestaat niet meer, dus er viel niets te repareren."
+        },
+        "error": {
+          "pair_refused": "XPENG weigert dit tokenpaar omdat de aanmelding is verlopen. Er is niets gewijzigd. Voer de onboardingtool opnieuw uit en importeer de twee nieuwe bestanden.",
+          "vin_mismatch": "Het tokenpaar hoort bij een ander voertuig dan deze vermelding. Importeer het in de vermelding van de VIN van het paar."
         }
       }
     },
@@ -774,6 +779,10 @@
         },
         "abort": {
           "entry_gone": "Deze integratievermelding bestaat niet meer, dus er viel niets te repareren."
+        },
+        "error": {
+          "pair_refused": "XPENG weigert dit tokenpaar omdat de aanmelding is verlopen. Er is niets gewijzigd. Voer de onboardingtool opnieuw uit en importeer de twee nieuwe bestanden.",
+          "vin_mismatch": "Het tokenpaar hoort bij een ander voertuig dan deze vermelding. Importeer het in de vermelding van de VIN van het paar."
         }
       }
     }

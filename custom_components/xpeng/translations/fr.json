@@ -130,7 +130,8 @@
       "invalid_tenant": "Il manque quelque chose d'obligatoire dans les données de tenant : elles doivent contenir deviceId et un pool de clés non vide, et chaque clé doit être en base64 au format écrit par l'outil d'onboarding. Réexécutez l'outil d'onboarding et utilisez le fichier de tenant de cette même exécution — les jetons et le tenant forment une paire assortie.",
       "invalid_tenant_path": "Impossible de lire ce chemin xpeng_tenant.json sur l'hôte Home Assistant. Vérifiez le chemin, ou collez plutôt le contenu du fichier.",
       "invalid_vin": "Le fichier de jetons ne contient aucun VIN et aucun n'a été saisi. Saisissez le VIN à 17 caractères du véhicule auquel ces jetons appartiennent.",
-      "vin_mismatch": "La paire de jetons appartient à un autre véhicule que cette entrée. Importez-la dans l'entrée correspondant au VIN de la paire."
+      "vin_mismatch": "La paire de jetons appartient à un autre véhicule que cette entrée. Importez-la dans l'entrée correspondant au VIN de la paire.",
+      "pair_refused": "XPENG refuse cette paire de jetons, car sa connexion a expiré. Rien n'a été modifié. Réexécutez l'outil d'onboarding et importez les deux nouveaux fichiers."
     },
     "abort": {
       "already_configured": "Ce véhicule est déjà configuré",
@@ -750,6 +751,10 @@
         },
         "abort": {
           "entry_gone": "Cette entrée d'intégration n'existe plus ; il n'y avait donc rien à réparer."
+        },
+        "error": {
+          "pair_refused": "XPENG refuse cette paire de jetons, car sa connexion a expiré. Rien n'a été modifié. Réexécutez l'outil d'onboarding et importez les deux nouveaux fichiers.",
+          "vin_mismatch": "La paire de jetons appartient à un autre véhicule que cette entrée. Importez-la dans l'entrée correspondant au VIN de la paire."
         }
       }
     },
@@ -774,6 +779,10 @@
         },
         "abort": {
           "entry_gone": "Cette entrée d'intégration n'existe plus ; il n'y avait donc rien à réparer."
+        },
+        "error": {
+          "pair_refused": "XPENG refuse cette paire de jetons, car sa connexion a expiré. Rien n'a été modifié. Réexécutez l'outil d'onboarding et importez les deux nouveaux fichiers.",
+          "vin_mismatch": "La paire de jetons appartient à un autre véhicule que cette entrée. Importez-la dans l'entrée correspondant au VIN de la paire."
         }
       }
     }

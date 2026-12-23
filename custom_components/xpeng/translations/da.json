@@ -130,7 +130,8 @@
       "invalid_tenant": "Tenant-dataene mangler noget påkrævet: de skal indeholde deviceId og en ikke-tom pulje af nøgler, og hver nøgle skal være base64 i det format, onboardingværktøjet skriver. Kør onboardingværktøjet igen, og brug tenant-filen fra samme kørsel - tokens og tenant hører sammen som et par.",
       "invalid_tenant_path": "Kunne ikke læse den xpeng_tenant.json-sti på Home Assistant-værten. Kontroller stien, eller indsæt filens indhold i stedet.",
       "invalid_vin": "Token-filen indeholder ingen VIN, og der blev ikke angivet nogen. Angiv den 17-tegns VIN for den bil, disse tokens tilhører.",
-      "vin_mismatch": "Tokenparret tilhører et andet køretøj end denne post. Importér det til posten for parrets VIN i stedet."
+      "vin_mismatch": "Tokenparret tilhører et andet køretøj end denne post. Importér det til posten for parrets VIN i stedet.",
+      "pair_refused": "XPENG afviser dette tokenpar, fordi dets login er udløbet. Intet blev ændret. Kør onboardingværktøjet igen, og importér de to nye filer."
     },
     "abort": {
       "already_configured": "Denne bil er allerede konfigureret",
@@ -750,6 +751,10 @@
         },
         "abort": {
           "entry_gone": "Denne integrationspost findes ikke længere, så der var intet at reparere."
+        },
+        "error": {
+          "pair_refused": "XPENG afviser dette tokenpar, fordi dets login er udløbet. Intet blev ændret. Kør onboardingværktøjet igen, og importér de to nye filer.",
+          "vin_mismatch": "Tokenparret tilhører et andet køretøj end denne post. Importér det til posten for parrets VIN i stedet."
         }
       }
     },
@@ -774,6 +779,10 @@
         },
         "abort": {
           "entry_gone": "Denne integrationspost findes ikke længere, så der var intet at reparere."
+        },
+        "error": {
+          "pair_refused": "XPENG afviser dette tokenpar, fordi dets login er udløbet. Intet blev ændret. Kør onboardingværktøjet igen, og importér de to nye filer.",
+          "vin_mismatch": "Tokenparret tilhører et andet køretøj end denne post. Importér det til posten for parrets VIN i stedet."
         }
       }
     }

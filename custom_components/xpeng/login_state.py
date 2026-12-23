@@ -29,6 +29,10 @@ class LoginState:
         while len(self._renewed) > 4:
             self._renewed.pop(next(iter(self._renewed)))
 
+    def adopt(self, tokens: dict[str, Any]) -> None:
+        """Take *tokens* as they are: XPENG accepted them just now."""
+        self._renewed.pop(tokens["accessToken"], None)
+
     def newest(self, tokens: dict[str, Any]) -> dict[str, Any]:
         """The tokens that replaced *tokens*, or *tokens* when none did."""
         while renewed := self._renewed.get(tokens.get("accessToken", "")):

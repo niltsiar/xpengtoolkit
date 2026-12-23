@@ -239,7 +239,11 @@ def install():
     package = types.ModuleType("custom_components")
     package.__path__ = [str(ROOT / "custom_components")]
     sys.modules["custom_components"] = package
-    return importlib.import_module("custom_components.xpeng")
+    component = importlib.import_module("custom_components.xpeng")
+    # No test may reach the network, not even through a path it forgot to stub.
+    importlib.import_module("custom_components.xpeng.xpeng_api").send_request = (
+        lambda *args, **kwargs: {"error": "URLError: no network in tests"})
+    return component
 
 
 class Entry:
