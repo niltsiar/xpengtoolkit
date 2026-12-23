@@ -251,7 +251,7 @@ google_maps_embed_key: "YOUR_BROWSER_KEY"
 
 ## Renamed entities and multiple cars
 
-Choose `image_entity` or `entity_prefix` explicitly for each vehicle. If only one standard XPENG image exists, it can be selected automatically. The card refuses ambiguous auto-discovery. When Home Assistant's frontend entity registry includes unique IDs, renamed entities are resolved on the selected image's device. Set explicit role overrides for any custom names:
+Choose `image_entity` or `entity_prefix` explicitly for each vehicle. If only one standard XPENG image exists, it can be selected automatically. The card refuses ambiguous auto-discovery. With `image_entity` set, renamed entities are found on the image's device. Without it, or to use another entity, set explicit role overrides:
 
 ```yaml
 entities:
