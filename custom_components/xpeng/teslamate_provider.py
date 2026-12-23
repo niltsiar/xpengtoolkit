@@ -178,6 +178,8 @@ class TeslaMateProvider:
         self._options = options
         self._cars: dict[str, _CarState] = {}
         self._clients: dict[Any, str] = {}
+        #: The event loop keeps only weak references to its tasks.
+        self._broadcasts: set[asyncio.Task[None]] = set()
         self._task: asyncio.Task[None] | None = None
         self._remove_listener: Callable[[], None] | None = None
         self._runner: Any = None
@@ -614,7 +616,9 @@ class TeslaMateProvider:
         """Called from the coordinator's listener; schedule a broadcast."""
         if self._loop is None or self._loop.is_closed():
             return
-        self._loop.create_task(self._broadcast())
+        task = self._loop.create_task(self._broadcast())
+        self._broadcasts.add(task)
+        task.add_done_callback(self._broadcasts.discard)
 
     async def _broadcast(self) -> None:
         clients = list(self._clients.items())

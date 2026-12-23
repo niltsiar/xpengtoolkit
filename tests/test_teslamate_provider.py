@@ -22,12 +22,14 @@ non-empty ``refresh_token``, and a 13-field stream value decoded the way
 from __future__ import annotations
 
 import asyncio
+import gc
 import importlib
 import json
 import pathlib
 import sys
 import types
 import unittest
+import weakref
 from pathlib import Path
 from unittest import mock
 
@@ -512,6 +514,32 @@ if HAVE_AIOHTTP:  # pragma: no branch - the whole suite is skipped without it
                 decoded = decode_stream_value(message["value"])
                 self.assertEqual(decoded["shift_state"], "D")
                 self.assertGreater(decoded["speed"], 0)
+
+        async def test_a_waiting_broadcast_survives_garbage_collection(self):
+            class SlowClient:
+                closed = False
+                sent = 0
+
+                def __init__(self):
+                    self.gates = []
+
+                async def send_json(self, _message):
+                    gate = asyncio.get_running_loop().create_future()
+                    self.gates.append(weakref.ref(gate))
+                    await gate
+                    self.sent += 1
+
+            client = SlowClient()
+            self.provider._clients[client] = "1"
+            self.source.update([snapshot(DRIVING_RAW)])
+            await asyncio.sleep(0)
+            gc.collect()
+            gate = client.gates[0]()
+            self.assertIsNotNone(gate, "the broadcast task was collected")
+            gate.set_result(None)
+            await asyncio.sleep(0.05)
+            self.assertEqual(client.sent, 1)
+            self.provider._clients.clear()
 
         async def test_stream_rejects_a_bad_token_the_way_teslamate_expects(self):
             # Any client_error value other than this prefix raises on TeslaMate's
