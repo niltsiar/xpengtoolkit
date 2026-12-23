@@ -146,6 +146,9 @@ class TelemetryTests(unittest.TestCase):
         tlm = abrp.telemetry(raw, sampled_at=1)
         self.assertEqual(tlm["is_charging"], 0)
         self.assertNotIn("power", tlm)
+        del raw["msg_content"]["instant"]["charge"]["charging_state"]
+        self.assertEqual(abrp.telemetry(raw, sampled_at=1)["is_charging"], 0)
+        raw["msg_content"]["instant"]["charge"]["charging_state"] = 15
         # The connector fields can be older than the first reading of a charge.
         raw["msg_content"]["interval"]["charge"]["voltage"] = 230
         tlm = abrp.telemetry(raw, sampled_at=1)

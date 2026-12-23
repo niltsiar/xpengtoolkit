@@ -324,8 +324,9 @@ def own_rows(vins: set[str], vin: str) -> Callable[[str | None], bool]:
     """Which rows of an export belong to the car ``vin``.
 
     ``vins`` holds every VIN of the file. One authorisation can cover two cars.
-    A file with one VIN, or with none, is taken as this car's own: XPENG can
-    mask the VIN. Several VINs without this one raise ``ValueError``.
+    A file with one VIN, or with none, is taken as this car's own, because XPENG
+    can mask the VIN; a serial number that is not this car's proves another car.
+    That, and several VINs without this one, raise ``ValueError``.
     """
     wanted = _normal_vin(vin)
     if wanted in vins:
@@ -338,6 +339,9 @@ def own_rows(vins: set[str], vin: str) -> Callable[[str | None], bool]:
             f"the export has data of {len(vins)} cars and this car is not one of "
             "them; nothing was imported"
         )
+    serials = [value[-6:] for value in vins if len(value) == 17]
+    if serials and serials[0].isdigit() and serials[0] != wanted[-6:]:
+        raise ValueError("the export is of another car; nothing was imported")
     return lambda value: True
 
 

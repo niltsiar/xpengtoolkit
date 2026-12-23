@@ -225,13 +225,16 @@ class ImportTest(unittest.TestCase):
                 self.assertEqual(count, 0, table)
             self.assertIn("2 cars", store.imports_recent(conn)[0]["error"])
 
-    def test_an_export_with_one_other_vin_is_taken_as_this_car(self):
-        # XPENG can mask the VIN of an export.
+    def test_an_export_of_one_other_car_is_refused(self):
         result = importer.import_zip(
             self.zip_path, store_path=self.store_path, vin="L1NNSGHA0SB999999",
             tz=timezone.utc,
         )
-        self.assertEqual((result["trips"], result["charges"]), (1, 1))
+        self.assertIn("another car", result["error"])
+
+    def test_an_export_with_a_masked_vin_is_taken_as_this_car(self):
+        for masked in ("L1N****A3SB800783", "L1NXXXXA3SB800783", "L1NNSGHA3SB******", "DEMO"):
+            self.assertTrue(package.cardata_export.parse.own_rows({masked}, VIN)(masked), masked)
 
     def test_a_charge_keeps_its_curve(self):
         importer.import_zip(
@@ -553,6 +556,62 @@ class WatcherTest(unittest.TestCase):
                 self.assertEqual(len(stats["history"]), 1)
             finally:
                 runner.stop()
+
+
+class SharedFolderTest(unittest.TestCase):
+    """Two cars watch one folder, which is the default for each entry."""
+
+    OTHER = "L1NNSGHA0SB000000"
+
+    def _import(self, data, prepare=lambda watch: None):
+        import time
+
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        watch = f"{tmp}/incoming"
+        os.makedirs(watch)
+        prepare(watch)
+        with open(f"{watch}/export.zip", "wb") as handle:
+            handle.write(data)
+        runners = [
+            importer.CardataImporter(
+                store_path=f"{tmp}/{vin}.db", vin=vin, directory=watch, tz=timezone.utc
+            )
+            for vin in (VIN, self.OTHER)
+        ]
+        for runner in runners:
+            runner.start()
+        try:
+            deadline = time.time() + 20
+            while time.time() < deadline and os.path.isfile(f"{watch}/export.zip"):
+                time.sleep(0.1)
+        finally:
+            for runner in runners:
+                runner.stop()
+        trips = []
+        for runner in runners:
+            with store.opened(runner.store_path) as conn:
+                trips.append(len(store.trips_between(conn, runner.vin, 0, 2**40)))
+        return trips, os.listdir(f"{watch}/imported")
+
+    def test_each_car_gets_its_rows_of_one_export(self):
+        self.assertEqual(self._import(export_zip(self.OTHER)), ([1, 1], ["export.zip"]))
+
+    def test_an_export_of_one_car_reaches_that_car_only(self):
+        self.assertEqual(self._import(export_zip()), ([1, 0], ["export.zip"]))
+
+    def test_a_file_that_cannot_be_moved_is_not_read_without_a_pause(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = f"{tmp}/export.zip"
+            with open(path, "wb") as handle:
+                handle.write(export_zip())
+            runner = importer.CardataImporter(
+                store_path=f"{tmp}/cardata.db", vin=VIN, directory=tmp, tz=timezone.utc
+            )
+            with mock.patch.object(importer.shutil, "move", side_effect=OSError("read-only")):
+                self.assertTrue(runner._process(path))
+            self.assertFalse(runner._scan_requested)
 
 
 class AFreshBrokenFileTest(unittest.TestCase):

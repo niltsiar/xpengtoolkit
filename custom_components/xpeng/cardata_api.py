@@ -558,9 +558,14 @@ class CardataImportView(_CardataView):
 
         directory = importer.directory
         incoming = os.path.join(directory, ".uploads")
-        await self.hass.async_add_executor_job(
-            functools.partial(os.makedirs, incoming, exist_ok=True)
-        )
+        try:
+            await self.hass.async_add_executor_job(
+                functools.partial(os.makedirs, incoming, exist_ok=True)
+            )
+        except OSError as err:
+            raise web.HTTPServiceUnavailable(
+                reason=f"The import folder {directory} cannot be used: {err.strerror}"
+            ) from err
 
         saved: str | None = None
         try:

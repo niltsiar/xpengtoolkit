@@ -419,6 +419,15 @@ def _check_unpacked_size(path: str) -> None:
         )
 
 
+def _file_key(path: str) -> tuple[str, int, int]:
+    """This content of *path*: a file that changes gets another key."""
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return path, 0, 0
+    return path, stat.st_size, stat.st_mtime_ns
+
+
 def _digest(path: str) -> str:
     hasher = hashlib.sha256()
     with open(path, "rb") as handle:
@@ -428,6 +437,13 @@ def _digest(path: str) -> str:
 
 
 # ── the folder watcher ──────────────────────────────────────
+
+#: The running importers by VIN, and the result of each for a file that another
+#: one still has to try. Two cars share the default folder, and one export can
+#: hold both of them.
+_RUNNING: dict[str, CardataImporter] = {}
+_RESULTS: dict[tuple[str, int, int], dict[str, str]] = {}
+_SHARED_LOCK = threading.Lock()
 
 
 class CardataImporter:
@@ -502,6 +518,8 @@ class CardataImporter:
                 # falling back beside the database, which is always writable.
                 self.directory = beside_database
         self._prepare_directory()
+        with _SHARED_LOCK:
+            _RUNNING[self.vin] = self
         self._thread = threading.Thread(
             target=self._run, name=f"xpeng-cardata-import-{self.vin}", daemon=True
         )
@@ -559,6 +577,9 @@ class CardataImporter:
 
     def stop(self) -> None:
         self._stop.set()
+        with _SHARED_LOCK:
+            if _RUNNING.get(self.vin) is self:
+                del _RUNNING[self.vin]
         self._queue.put(None)
         if self._thread is not None:
             self._thread.join(timeout=10)
@@ -842,6 +863,7 @@ class CardataImporter:
             for name in names
             if name.lower().endswith(".zip")
             and os.path.isfile(os.path.join(self.directory, name))
+            and not self._waits_for_another_car(os.path.join(self.directory, name))
         ]
         # Newest first: the newest rolling export covers the last 30 days, and
         # every older download is then either a subset (skipped) or the next
@@ -921,7 +943,7 @@ class CardataImporter:
                         "XPENG cardata: %s is already covered, skipping archive",
                         os.path.basename(path),
                     )
-                    self._move(path, "covered")
+                    self._finish(path, "covered")
         except Exception:  # noqa: BLE001 - a status problem must not stop the watcher
             _LOGGER.debug("XPENG cardata coverage check failed", exc_info=True)
             if pending:
@@ -975,8 +997,7 @@ class CardataImporter:
             if fresh:
                 return False
             del self._held_failures[path]
-            self._move(path, "failed")
-            self._scan_requested = True
+            self._scan_requested = self._finish(path, "failed")
             return False
         self._held_failures.pop(path, None)
         if size == 0 or not zipfile.is_zipfile(path):
@@ -991,8 +1012,7 @@ class CardataImporter:
                 # a self-scheduled rescan would spin on the same partial file.
                 return False
             self._last_error = f"{os.path.basename(path)} is not a readable zip"
-            self._move(path, "failed")
-            self._scan_requested = True
+            self._scan_requested = self._finish(path, "failed")
             return False
         imported = False
         self._status = STATUS_PARSING
@@ -1015,8 +1035,7 @@ class CardataImporter:
                 if fresh and result.get("archive_error"):
                     self._held_failures[path] = signature
                     return False
-                self._move(path, "failed")
-                self._scan_requested = True
+                self._scan_requested = self._finish(path, "failed")
             else:
                 imported = True
                 self._imported += 1
@@ -1026,13 +1045,14 @@ class CardataImporter:
                         "XPENG cardata: %s was already imported, skipping",
                         result["filename"],
                     )
+                finished = True
                 if keep_imported:
-                    self._move(path, "imported")
+                    finished = self._finish(path, "imported")
                 else:
                     os.unlink(path)
                 self.attach_gps()
                 # Coverage changed (or the file was a duplicate): look again.
-                self._scan_requested = True
+                self._scan_requested = finished
             _LOGGER.info(
                 "XPENG cardata import %s: %s trips, %s charges, %s skipped",
                 result["filename"], result["trips"], result["charges"], result["skipped"],
@@ -1040,13 +1060,49 @@ class CardataImporter:
         except Exception as err:  # noqa: BLE001 - the watcher must never die
             self._last_error = f"{type(err).__name__}: {err}"
             _LOGGER.warning("XPENG cardata import failed for %s: %s", path, err)
-            self._move(path, "failed")
+            self._finish(path, "failed")
         finally:
             self._status = STATUS_IDLE
             self._current = None
         return imported
 
-    def _move(self, path: str, folder: str) -> None:
+    def _others(self, results: dict[str, str]) -> list[CardataImporter]:
+        """The importers of this folder that have no result for a file yet."""
+        return [
+            other for vin, other in _RUNNING.items()
+            if vin not in results and other.directory == self.directory
+        ]
+
+    def _waits_for_another_car(self, path: str) -> bool:
+        with _SHARED_LOCK:
+            results = _RESULTS.get(_file_key(path), {})
+            return self.vin in results and bool(self._others(results))
+
+    def _finish(self, path: str, folder: str) -> bool:
+        """Move a file once each car that watches the folder has tried it.
+
+        The best result names the folder. False when the file is still there.
+        """
+        key = _file_key(path)
+        with _SHARED_LOCK:
+            results = _RESULTS.setdefault(key, {})
+            results[self.vin] = folder
+            others = self._others(results)
+            if not others:
+                del _RESULTS[key]
+        for other in others:
+            other.request_scan()
+        if others:
+            return False
+        return self._move(
+            path,
+            next(
+                name for name in ("imported", "covered", "failed")
+                if name in results.values()
+            ),
+        )
+
+    def _move(self, path: str, folder: str) -> bool:
         target_dir = os.path.join(self.directory, folder)
         try:
             os.makedirs(target_dir, exist_ok=True)
@@ -1063,3 +1119,5 @@ class CardataImporter:
             shutil.move(path, target)
         except OSError as err:
             _LOGGER.warning("Could not move imported file %s: %s", path, err)
+            return False
+        return True

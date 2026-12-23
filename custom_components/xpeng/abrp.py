@@ -185,13 +185,16 @@ def telemetry(
         payload["lon"] = longitude
 
     power = _number(_dig(interval, "charge", "power"))
-    if charge_power_is_phantom(_dig(instant, "charge"), _dig(interval, "charge")):
+    phantom = charge_power_is_phantom(
+        _dig(instant, "charge"), _dig(interval, "charge")
+    )
+    if phantom:
         power = None
     charge_code = _number(_dig(instant, "charge", "charging_state"))
     charging = charge_code == CHARGING_STATE_CHARGING or (
         power is not None and power > CHARGING_POWER_FLOOR_KW
     )
-    if charge_code is not None or power is not None:
+    if charge_code is not None or power is not None or phantom:
         payload["is_charging"] = 1 if charging else 0
     if charging:
         if power is not None and power > CHARGING_POWER_FLOOR_KW:

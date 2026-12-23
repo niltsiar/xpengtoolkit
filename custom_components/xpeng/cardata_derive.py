@@ -940,8 +940,8 @@ def segment_charges(
 
     A sample counts as charging if the car says so, or if it is parked and the
     SoC/range rose since the previous sample. Without a cable or a charge flag,
-    the whole session must gain more than the rounding of the SoC. The higher-rate bulk of a charge
-    can arrive over REST, where only the state of charge is present.
+    the whole session must gain more than the rounding of the SoC. The higher-rate
+    bulk of a charge can arrive over REST, where only the state of charge is present.
     """
     charges: list[dict[str, Any]] = []
     curves: dict[str, list[dict[str, Any]]] = {}

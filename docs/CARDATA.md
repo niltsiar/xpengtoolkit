@@ -169,9 +169,11 @@ just a path: rclone, a desktop sync client, Samba or `scp` all work.
 
 One export can hold several cars of the same account. Only the rows with the VIN
 of this car are imported. If the file has several VINs and none is this car's,
-the import fails with a message and stores nothing. A file with one VIN, or with
-none, is taken as this car's, because XPENG can mask the VIN. A ZIP that unpacks
-to more than 40 GB, about five years of data, is refused.
+the import fails with a message and stores nothing. The same happens when the only
+VIN has the serial number of another car. A file with one masked VIN, or with none,
+is taken as this car's. When two cars watch the same folder, a file stays there
+until both have tried it. A ZIP that unpacks to more than 40 GB, about five years of
+data, is refused.
 
 The parse rules are the same measured rules
 the EVConduit pipeline uses (current is negative into the pack, charging is
