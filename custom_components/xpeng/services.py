@@ -236,6 +236,9 @@ SEND_NAVIGATION_SCHEMA = vol.Schema(
 )
 
 
+#: ``hass.data`` key that holds the function which removes the listener.
+XOS_LISTENER_KEY = f"{DOMAIN}_xos_listener"
+
 #: Warned once per setup when a call names no vehicle on a multi-car install.
 #: Not per call: these handlers sit in automations, and a warning on every
 #: command of every multi-entry install would be the loudest thing in the log.
@@ -669,12 +672,9 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         )
 
     async def _do_capture_snapshot(
-        reason: str, entry_data: dict[str, Any] | None = None,
+        reason: str, entry_data: dict[str, Any],
     ) -> str | None:
         """Build and persist a snapshot. Returns path or None."""
-        entry_data = entry_data or _get_entry_data(hass)
-        if not entry_data:
-            return None
         coordinator = entry_data["coordinator"]
         snapshot = _build_snapshot(coordinator, reason)
         try:
@@ -697,9 +697,16 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         old_v = event.data.get("old_version")
         new_v = event.data.get("new_version")
         reason = f"xos_changed_{old_v}_to_{new_v}"
-        hass.async_create_task(_do_capture_snapshot(reason))
+        for entry_data in hass.data.get(DOMAIN, {}).values():
+            if entry_data["coordinator"].vin == event.data.get("vin"):
+                hass.async_create_task(_do_capture_snapshot(reason, entry_data))
+                return
 
-    hass.bus.async_listen("xpeng_xos_version_changed", _on_xos_version_changed)
+    # Every entry runs this setup, but one listener serves them all.
+    if XOS_LISTENER_KEY not in hass.data:
+        hass.data[XOS_LISTENER_KEY] = hass.bus.async_listen(
+            "xpeng_xos_version_changed", _on_xos_version_changed
+        )
 
     async def handle_clear_stuck_commands(call: ServiceCall) -> None:
         """Clear the user's stuck-command queue server-side.
@@ -952,6 +959,8 @@ async def async_unload_services(hass: HomeAssistant) -> None:
     # Re-arm the multi-car warning: an unload/reload is exactly when an owner
     # may have added or removed a second car.
     _ambiguity_warned = False
+    if remove_listener := hass.data.pop(XOS_LISTENER_KEY, None):
+        remove_listener()
     for service in (
         SERVICE_CLIMATE_ON,
         SERVICE_CLIMATE_OFF,

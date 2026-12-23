@@ -143,6 +143,30 @@ class CommandErrorTests(unittest.IsolatedAsyncioTestCase):
             data["mqtt_client"].send_command.assert_called_with(
                 rc.VIN, 8, {"action": 2, "settings": settings})
 
+    async def test_an_xos_update_makes_one_snapshot_of_its_car(self):
+        first, second = rc.entry(), rc.entry(rc.tokens(vin="OTHER"), "entry-2")
+        second.data["vin"] = "OTHER"
+        hass = rc.Hass(first, second)
+        written = self.enterContext(mock.patch(
+            "custom_components.xpeng.services._write_snapshot"))
+        hass.config.config_dir = "unused"
+
+        async def update_of(vin):
+            written.reset_mock()
+            hass.bus.async_fire("xpeng_xos_version_changed", {
+                "vin": vin, "old_version": "1", "new_version": "2"})
+            await rc.settle(hass)
+            return [call.args[1]["vin"] for call in written.call_args_list]
+
+        async with rc.running(xpeng, hass, first), rc.running(xpeng, hass, second):
+            self.assertEqual(await update_of("OTHER"), ["OTHER"])
+            await xpeng.async_unload_entry(hass, first)
+            self.assertEqual(await update_of("OTHER"), ["OTHER"])
+            await xpeng.async_unload_entry(hass, second)
+            self.assertEqual(hass.bus.listeners["xpeng_xos_version_changed"], [])
+        async with rc.running(xpeng, hass, first):
+            self.assertEqual(await update_of(rc.VIN), [rc.VIN])
+
     async def test_a_refused_rest_switch_raises_and_leaves_the_state(self):
         hass, data = await self.live()
         data["coordinator"].set_rest_data(
