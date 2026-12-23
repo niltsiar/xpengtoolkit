@@ -267,7 +267,7 @@ class ParkedAnalyticsTest(unittest.TestCase):
 
     def test_totals_price_the_parked_energy(self):
         episodes = [
-            episode(DEC1, 10, 2.0),
+            episode(DEC1, 10, 2.0, wakes=2),
             episode(DEC1 + 86400, 8, 1.0),
         ]
         payload = self._payload(episodes)
@@ -275,6 +275,7 @@ class ParkedAnalyticsTest(unittest.TestCase):
         self.assertEqual(payload["totals"]["drain_pct"], 3.0)
         self.assertAlmostEqual(payload["totals"]["drain_kwh"], 2.4, places=2)
         self.assertAlmostEqual(payload["totals"]["cost"], 0.72, places=2)
+        self.assertEqual(payload["rate"], 0.30)
         self.assertAlmostEqual(payload["totals"]["rate_pct_per_day"], 4.0, places=1)
 
     def test_implausible_sessions_are_shown_but_not_counted(self):

@@ -250,7 +250,10 @@ class CardataRecorder:
         if self._last_stored_ts is not None and ts <= self._last_stored_ts:
             ts = self._last_stored_ts + 1
         sample = cardata_derive.normalize_sample(
-            data, vin=self.vin, ts=ts, source=source, drive_fresh=drive_fresh
+            data, vin=self.vin, ts=ts, source=source, drive_fresh=drive_fresh,
+            power_fresh=fresh_frame and bool(
+                getattr(self.coordinator, "last_frame_has_charge_power", True)
+            ),
         )
         if sample is None:
             return

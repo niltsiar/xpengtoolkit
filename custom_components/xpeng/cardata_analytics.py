@@ -801,11 +801,11 @@ def parked_drain(
             )
 
     if total_wakes:
-        rate = totals["wakes_per_day"]
+        per_day = totals["wakes_per_day"]
         wake_note = (
             f"{total_wakes} wake-up{'s' if total_wakes != 1 else ''} in "
             f"{totals['wakes_hours']:.1f} parked hours"
-            + (f" ({rate:.1f}/day)" if rate is not None else "")
+            + (f" ({per_day:.1f}/day)" if per_day is not None else "")
             + f"; {integration_wakes} asked for by this integration."
         )
     else:

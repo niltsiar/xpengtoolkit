@@ -94,7 +94,7 @@ when a full state follows at least ten minutes without one (schema 6,
 `wakes`), which is the car booting its telemetry after being asleep — partial
 frames are the chatter of a car that is already awake and are not counted. Each
 wake is attributed either to this integration (a force-upload sent within the
-previous five minutes, from the watchdog, a button, or the active cadence) or to
+previous five minutes, for any reason) or to
 the car itself; the tab shows the count, the per-day rate and how many were
 self-inflicted. `drain_kwh_per_wake` divides only the drain inside the watched
 window by the wakes recorded there — the park's drain prorated by time, not a
@@ -183,8 +183,10 @@ source (mind the `{z}/{y}/{x}` order: Esri's path is not the usual
 **Measured exports supersede live estimates.** A live charge is derived from the
 app's state of charge, which can lag or recalibrate mid-session (a Tesla
 Supercharger receipt can be far above it). The XPENG export has the 1 Hz pack
-energy and charger input, so when an export charge overlaps a live charge it
-replaces it rather than being skipped at the live boundary. The charge page then
+energy and charger input, so when the export charges cover a live charge they
+replace it rather than being skipped at the live boundary. A cost saved on the
+live charge moves with it. When an export describes only a part of the session,
+the live charge stays and the part is skipped. The charge page then
 shows both figures: **Energy** (what reached the battery) and **Charger drew**
 (`energy_input_kwh`, which matches the charging receipt). The export for a day
 arrives T-1.
@@ -193,8 +195,8 @@ arrives T-1.
 account, paste its profile API key (the one the EVConduit integration uses) on
 the Backfill tab, set the base URL and tick auto-pull. Every six hours, and on
 "Pull now", the importer lists `GET /api/v1/xpeng/export-files`. It skips
-windows already recorded (including the newest day) and windows that start
-after local recording began, downloads the rest through the returned signed URL,
+windows already recorded (including the newest day) and windows after the start
+of local recording that hold no live charge to replace, downloads the rest through the returned signed URL,
 imports them and deletes each downloaded ZIP after a successful import. A ZIP
 whose import fails stays in the `failed/` folder, like a failed folder import.
 An export that fails to download or to import is tried again on the next pull.
@@ -211,9 +213,8 @@ least two fixes. The car's device is picked by name (XPENG/XPG/G6) and can be
 changed on the Backfill tab. Only export trips without a track are touched — a
 live trip keeps the car's own GPS.
 
-**Live data wins.** Only sessions that end before the oldest local sample are
-imported. A ZIP that covers a period the recorder already saw is skipped, so a
-backfilled drive can never overwrite one the car reported live — and the live
+**Live drives win.** Only trips that end before the oldest local sample are
+imported, so a backfilled drive can never overwrite one the car reported live — and the live
 one keeps its GPS track. The export has no coordinates, so backfilled trips have
 no map.
 
@@ -250,7 +251,8 @@ The rate prices every charge the same; a public or free charger did not. Open
 the charge from the Charging tab or the recent list: the **Cost** card has a
 field for the total paid. Enter it (0 is a free charge) and **Save cost**; leave
 it empty and save to go back to the configured rate. The figure is stored on the
-charge row and kept across the live rebuild (matched by charge id), and the
+charge row, kept across the live rebuild (matched by charge id) and moved to the
+measured charge that an export brings, and the
 totals — Charging, the Overview cost KPI and the monthly report — add up each
 charge's own cost where one is saved and the rate where none is. Saving is
 admin-only, like the rate itself.

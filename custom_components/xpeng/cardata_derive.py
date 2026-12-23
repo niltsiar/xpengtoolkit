@@ -202,15 +202,14 @@ def cable_attached(charge: Mapping[str, Any]) -> bool:
 #: they are whatever the car pushed before the fan-out went quiet. Recorded as
 #: fresh, a stale "D" and a stale speed kept a parked afternoon as one
 #: continuous drive (12:42-14:08 + 23:11-00:23 -> one 11h 45m trip, 2026-12-20).
-#: The charger power in ``interval.charge`` is the same: the widget has no power.
 DRIVE_BLOCK_FIELDS: tuple[str, ...] = (
-    "speed_kmh", "shift", "lat", "lon", "heading", "power_kw",
+    "speed_kmh", "shift", "lat", "lon", "heading",
 )
 
 
 def normalize_sample(
     state: Any, *, vin: str, ts: int, source: str = "mqtt",
-    drive_fresh: bool = True,
+    drive_fresh: bool = True, power_fresh: bool | None = None,
 ) -> dict[str, Any] | None:
     """One telemetry row from a coordinator state, or None when it has nothing.
 
@@ -221,7 +220,9 @@ def normalize_sample(
     partial frame that carried no drive block of its own (``has_drive_data``).
     Those rows must not pass on the drive block they inherited from an older
     frame - see ``DRIVE_BLOCK_FIELDS``. The odometer, SoC and range still count:
-    the odometer is how a polled drive is seen.
+    the odometer is how a polled drive is seen. ``power_fresh`` says the same for
+    the charger power, and follows ``drive_fresh`` when not given: a held power
+    would keep a finished charge running.
     """
     if not isinstance(state, Mapping):
         return None
@@ -245,7 +246,9 @@ def normalize_sample(
     soc = _valid_soc(charge.get("battery_soc"))
     odometer_km = _number(odometer.get("total_mileage"))
     speed = _valid_speed(interval_drive.get("speed"))
-    power = _number(interval_charge.get("power"))
+    if power_fresh is None:
+        power_fresh = drive_fresh
+    power = _number(interval_charge.get("power")) if power_fresh else None
     charging_state = _number(charge.get("charging_state"))
 
     charging = (

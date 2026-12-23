@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib.util
 import pathlib
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -150,6 +151,14 @@ class StoreTest(unittest.TestCase):
             self.assertIn(column, columns)
         self.assertEqual(kept[0]["soc"], 55.0, "existing rows survive the migration")
         self.assertIsNone(kept[0]["xguard"], "the new columns start unknown")
+
+    def test_a_locked_store_fails_the_migration_instead_of_half_doing_it(self):
+        class Locked:
+            def execute(self, _statement):
+                raise sqlite3.OperationalError("database is locked")
+
+        with self.assertRaises(sqlite3.OperationalError):
+            store._upgrade(Locked(), 6)
 
     def test_replacing_trips_removes_the_old_window_only(self):
         def trip(ts: int) -> dict:

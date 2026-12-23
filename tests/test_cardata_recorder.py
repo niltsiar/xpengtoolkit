@@ -198,6 +198,19 @@ class RecorderTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(rows[1]["shift"])
         self.assertIsNone(rows[1]["speed_kmh"])
 
+    async def test_a_charge_partial_keeps_its_own_power(self):
+        """While it charges, the car sends partials with no drive block."""
+        self.coordinator.push(frame(soc=60), kind="full")
+        self.coordinator.last_frame_has_drive_data = False
+        self.coordinator.push(frame(soc=60, power=7.0), kind="partial")
+        self.coordinator.last_frame_has_charge_power = False
+        self.coordinator.push(frame(soc=61, power=7.0), kind="partial")
+        await self.recorder.async_stop()
+        self.assertEqual(
+            [(row["power_kw"], row["charging"]) for row in self._rows()],
+            [(0.0, 0), (7.0, 1), (None, 0)],
+        )
+
     async def test_a_partial_with_its_own_drive_block_still_reports_the_gear(self):
         self.coordinator.push(
             frame(odometer=12000.0, shift=1, speed=40.0), kind="full"
@@ -597,6 +610,48 @@ class RebuildBoundaryTest(unittest.TestCase):
         charges = self._charges()
         self.assertEqual(len(charges), 1)
         self.assertEqual(charges[0]["started_at"], start)
+
+    def test_a_replaced_charge_does_not_come_back_as_the_window_passes(self):
+        """The live samples of the session go on 5 minutes after the export ends."""
+        start = T0 + 40_000
+        self._insert([
+            dict(self._polled(start + i * 60, 14800.0, 40.0 + i * 0.15),
+                 charging=1, plugged=1, power_kw=11.0)
+            for i in range(241)
+        ])
+        self.recorder._rebuild(start + 86400)
+        (live,) = self._charges()
+        measured = {
+            **{key: None for key in (
+                "energy_input_kwh", "pack_volt_start", "pack_volt_end",
+                "pack_volt_min", "pack_volt_max", "pack_volt_mean",
+                "pack_temp_min", "pack_temp_max", "coverage", "implied_pack_kwh",
+            )},
+            **live, "id": "export", "ended_at": live["ended_at"] - 300,
+        }
+        with store.opened(self.path) as conn:
+            kept, replaced = store.settle_export_charges(
+                conn, VIN, [measured], tolerance=120
+            )
+            store.upsert_export_charges(conn, kept)
+        self.assertEqual(replaced, 1)
+        window = recorder_module.REBUILD_DAYS * 86400
+        for edge in range(start - 600, start + 241 * 60 + 600, 300):
+            self.recorder._rebuild(edge + window)
+            self.assertEqual([c["id"] for c in self._charges()], ["export"], edge)
+
+    def test_damage_older_than_the_samples_leaves_the_window_alone(self):
+        with store.opened(self.path) as conn:
+            for name, begin in (("a", T0), ("b", T0 + 300)):
+                conn.execute(
+                    "INSERT INTO trips(id, vin, started_at, ended_at) VALUES(?, ?, ?, ?)",
+                    (name, VIN, begin, T0 + 3600),
+                )
+            store.insert_samples(conn, [self._polled(T0 + 86400, 14784.0)])
+            start = T0 + 30 * 86400
+            self.assertEqual(
+                store.rebuild_start(conn, VIN, start, start + 3 * 86400), start
+            )
 
     def test_a_store_damaged_by_the_old_window_heals(self):
         samples = self._drive()
