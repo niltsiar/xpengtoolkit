@@ -212,6 +212,8 @@ class XPengDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         #: Whether the last accepted frame carried its own drive block; the
         #: local recorder clears the inherited drive fields when it did not.
         self.last_frame_has_drive_data: bool = True
+        #: The same for the charger power in ``interval.charge``.
+        self.last_frame_has_charge_power: bool = True
         self.last_frame_at: float | None = None
         self.last_frame_kind: str | None = None
         self.last_frame_bytes: int | None = None
@@ -580,6 +582,7 @@ class XPengDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # only when the frame itself (or a state it replaced) reported them
         # (#54). A partial without a drive block has nothing to say about them.
         self.last_frame_has_drive_data = has_drive_data
+        self.last_frame_has_charge_power = data.pop("has_interval_charge_data", True)
         # Held before anything below replaces it: whether this frame moved an
         # energy value is decided against the state it is replacing.
         previous = self._last_full_data
@@ -960,6 +963,10 @@ class XPengDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._last_widget_soc, self._last_widget_soc_at = soc, time.time()
             if previous is not None and soc > previous:
                 evidence = f"battery {previous:.0f}% -> {soc:.0f}%"
+                car_soc = self.activity.car_soc
+                if car_soc is not None and soc <= car_soc:
+                    # The widget catches up with what the car already reported.
+                    evidence = None
         if evidence and awake and parked and not self.is_charging:
             # A parked car does not gain charge by itself, and a charging car
             # often pushes nothing when the session starts: the widget is then

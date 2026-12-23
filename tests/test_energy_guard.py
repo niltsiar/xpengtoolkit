@@ -538,6 +538,7 @@ class TheWatchdogAnswerIsNotMarkedSpecial(unittest.TestCase):
                     "has_door_data",
                     "has_drive_data",
                     "has_fresh_energy_data",
+                    "has_interval_charge_data",
                     "has_interval_drive_data",
                     "has_window_data",
                     "msg_content",

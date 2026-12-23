@@ -93,7 +93,9 @@ def state_is_charging(state: Any) -> bool:
     The same two signals the coordinator's ``is_charging`` uses: the car's own
     ``charging_state`` 2, and non-zero ``interval.charge.power``, which catches
     a charger the car has not admitted to yet (EVCC and friends) - unless the
-    car's connector fields say there is no cable (``cable_ruled_out``).
+    car's connector fields say there is no cable (``cable_ruled_out``) and the
+    frame shows no charging voltage either: the connector fields can be older
+    than the first power reading of a session.
     """
     if not isinstance(state, dict):
         return False
@@ -103,9 +105,14 @@ def state_is_charging(state: Any) -> bool:
     instant = content.get("instant")
     if isinstance(instant, dict) and _dig(instant, "charge", "charging_state") == 2:
         return True
-    if isinstance(instant, dict) and cable_ruled_out(_dig(instant, "charge")):
-        return False
     interval = content.get("interval")
+    voltage = _as_float(_dig(interval, "charge", "voltage"))
+    if (
+        isinstance(instant, dict)
+        and cable_ruled_out(_dig(instant, "charge"))
+        and not (voltage is not None and voltage > 0)
+    ):
+        return False
     if isinstance(interval, dict):
         power = _as_float(_dig(interval, "charge", "power"))
         if power is not None and power > 0:

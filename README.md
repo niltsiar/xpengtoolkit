@@ -204,10 +204,11 @@ car is doing:
 | Parked and idle | One *passive* query per `parked_scan_interval` (default 1 hour). A sleeping car answers that with a small stub without waking. |
 
 When 3 force-uploads in a row get no state from the car, the periodic query goes
-back to passive until the car sends one.
+back to passive until the car sends one, with one more force-upload every 10
+minutes while the last energy data is under 15 minutes old.
 
 A parked car is **never** force-woken on a schedule. The only force-uploads sent
-to a possibly-sleeping car are a single one on a genuine Home Assistant restart,
+to a car that can be asleep are a single one on a genuine Home Assistant restart,
 to seed the entity values, and the watchdog's stall and cloud-stall escalations
 below. They share one cap of two parked-car wakes a day. While the car is charging
 or a charging hint is active, the cloud stall has its own cap of 4 a day instead.
@@ -272,7 +273,7 @@ minutes and 24 a day, only for evidence under 10 minutes old and newer than the 
 arm. A `Standby` vehicle mode is not movement. While motion is suspected (fresh
 evidence, an arm in the last 10 minutes, or a widget that answers with an expired
 login during such an episode) the widget is read every 60 seconds instead of every
-`rest_scan_interval`. Saving new login tokens, or importing credentials, triggers an
+2 minutes. Saving new login tokens, or importing credentials, triggers an
 immediate widget read. Neither an active `charging_hint` nor a stale `is_charging`
 vetoes a motion arm, because a rising odometer is physical movement. A frame
 that carries its own drive block and shows P clears the evidence, except when its

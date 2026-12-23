@@ -1681,7 +1681,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if force:
             missed = poll_status.force_upload_missed(
                 query_timer_state.get("last_force_upload"),
-                coordinator.last_full_at,
+                coordinator.last_frame_at,
                 now,
             )
             if missed is False:
@@ -1691,11 +1691,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     query_timer_state.get("force_misses", 0) + 1
                 )
             misses = query_timer_state.get("force_misses", 0)
-            if misses >= poll_status.FORCE_UPLOAD_MAX_MISSES:
+            if (
+                misses >= poll_status.FORCE_UPLOAD_MAX_MISSES
+                and now - query_timer_state["last_force_upload"]
+                < poll_status.FORCE_UPLOAD_RETRY_SECONDS
+            ):
                 # The verdict that made this tick active comes from a state
                 # the car has not refreshed through several wake requests, so
-                # stop waking it: a passive query is still answered by a car
-                # that really is awake, and its full state ends this.
+                # stop waking it. A car that is awake answers few passive
+                # queries, so one force-upload per FORCE_UPLOAD_RETRY_SECONDS
+                # stays: a link that was down for minutes must not end the
+                # polling of a running charge.
                 if misses == poll_status.FORCE_UPLOAD_MAX_MISSES:
                     _LOGGER.info(
                         "Periodic query: %d force-uploads in a row went "
@@ -1750,10 +1756,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # Issue #34: `sensor.py` has always read this and nothing ever wrote it,
         # so the diagnostic said 0 however the entry was configured - a reporter
         # with "REST API polling is configured to 300 seconds" against a
-        # snapshot reading 0 could not tell a misconfiguration from a bug. It is
-        # also the interval the widget-only fallback poll runs at, which is the
-        # cadence being asked about when the fallback looks asleep. 0 when the
-        # REST tier is unavailable, because then nothing is polling.
+        # snapshot reading 0 could not tell a misconfiguration from a bug. The
+        # widget-only fallback poll runs at this interval or at 120 s, whichever
+        # is shorter. 0 when the REST tier is unavailable, because then nothing
+        # is polling.
         rest_interval_seconds=(int(rest_scan_interval) if api_available else 0),
         # The periodic timer sets its own `last_sent` to now at setup, so the
         # first query is a whole interval away - an hour, on a parked car.
@@ -2141,11 +2147,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # While the car is awake - switched on, running its climate, or just
     # unlocked - but the push stream is quiet (it stops shortly after shifting
     # to P, and a parked car often pushes nothing at all), ask for a full state
-    # every tick. The car is awake, so this wakes nothing, and the first reply
+    # about every minute, or every 20 s once it is on in P. The car is awake, so this wakes nothing, and the first reply
     # after someone gets in shows the car switched on: that is the earliest a
     # drive can be seen. The poll ends when the car is off, locked and its
     # climate is off (the car does not reliably push that itself), after
-    # AWAKE_POLL_MAX_MISSES unanswered requests, or after AWAKE_POLL_MAX_SECONDS.
+    # AWAKE_POLL_MAX_MISSES unanswered requests, after AWAKE_POLL_MAX_SECONDS, or
+    # when the car has sent nothing for ACTIVE_ENERGY_MAX_AGE_SECONDS.
     AWAKE_POLL_MAX_SECONDS = 3600
     AWAKE_POLL_MAX_MISSES = 2
     # The poll is checked every AWAKE_POLL_TICK_SECONDS. Waiting for the car to
@@ -2168,13 +2175,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     AWAKE_POLL_RECONNECT_AFTER_SECONDS = 600
     presence_state: dict[str, Any] = {"lock": None, "unlocked_at": 0.0, "reason": None}
 
+    def _car_reported_recently(now: float) -> bool:
+        return (
+            now - max(mqtt_client.car_report_ts, coordinator.widget_awake_at)
+            <= ACTIVE_ENERGY_MAX_AGE_SECONDS
+        )
+
     def _awake_reason(now: float) -> str | None:
         # The held state can say "on", "climate on" or "unlocked" for hours after
         # the car went to sleep, and a force-upload would then wake it.
-        if (
-            now - max(mqtt_client.car_report_ts, coordinator.widget_awake_at)
-            > ACTIVE_ENERGY_MAX_AGE_SECONDS
-        ):
+        if not _car_reported_recently(now):
             return None
         if mqtt_client.car_power_on:
             return "the car is switched on"
@@ -2242,7 +2252,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             st["awake_poll_started"] = 0.0
             st["awake_poll_last_send"] = 0.0
             st["awake_poll_misses"] = 0
-            st["awake_poll_stopped_at"] = 0.0
+            if _car_reported_recently(now):
+                # Only the car's own "off" ends a stop. Silence does not: the
+                # next hourly answer would start another hour of requests.
+                st["awake_poll_stopped_at"] = 0.0
             st["awake_poll_reason"] = None
             st["awake_poll_ready"] = None
             return

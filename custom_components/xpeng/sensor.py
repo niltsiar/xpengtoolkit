@@ -26,6 +26,7 @@ from .drive_evidence import vehicle_mode
 from .const import (
     DOMAIN,
     G6_REVERSE_SHIFT_CODE,
+    VEHICLE_MODES,
     SENSOR_DESCRIPTIONS,
     XPengSensorEntityDescription,
 )
@@ -190,6 +191,13 @@ class XPengSensor(XPengEntity, SensorEntity):
             # HA's settings takes precedence over it.
             self._attr_suggested_unit_of_measurement = tyre_pressure_unit
 
+    def _is_g6_reverse(self, shift: Any) -> bool:
+        return (
+            shift == G6_REVERSE_SHIFT_CODE
+            and self.coordinator.vin_info is not None
+            and self.coordinator.vin_info.model_family == "G6"
+        )
+
     @property
     def native_value(self) -> Any:
         """Return the sensor value."""
@@ -198,9 +206,7 @@ class XPengSensor(XPengEntity, SensorEntity):
             return None
         if (
             self.entity_description.key == "shift_state"
-            and raw == G6_REVERSE_SHIFT_CODE
-            and self.coordinator.vin_info is not None
-            and self.coordinator.vin_info.model_family == "G6"
+            and self._is_g6_reverse(raw)
         ):
             return "R"
         value = (
@@ -255,6 +261,10 @@ class XPengVehicleModeSensor(XPengSensor):
 
     @property
     def native_value(self) -> Any:
+        if self._is_g6_reverse(
+            self._get_nested_value("msg_content.instant.drive.shift_state")
+        ):
+            return VEHICLE_MODES[2]
         value = vehicle_mode(self.coordinator.data)
         if value not in (self.entity_description.options or ()):
             return None

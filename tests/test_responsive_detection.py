@@ -6,6 +6,7 @@ import ast
 import asyncio
 import logging
 import time
+from datetime import timedelta
 from types import SimpleNamespace
 import unittest
 
@@ -65,6 +66,16 @@ class DriveDataFlag(unittest.TestCase):
         client._on_message(None, None, _Msg(_state(instant={"drive": {"shift_state": 1}})))
         self.assertTrue(calls[-1]["has_drive_data"])
 
+    def test_the_charger_power_flag_follows_the_frame_too(self):
+        held = {"code": 200, "instant": {"charge": {"battery_soc": 62}},
+                "interval": {"charge": {"power": 7}}}
+        client, calls = _client(held)
+        client._on_message(None, None, _Msg(_state(instant={"charge": {"battery_soc": 63}})))
+        self.assertFalse(calls[-1]["has_interval_charge_data"])
+        client._on_message(None, None, _Msg(_state(
+            instant={"charge": {"battery_soc": 64}}, interval={"charge": {"power": 7}})))
+        self.assertTrue(calls[-1]["has_interval_charge_data"])
+
 
 class CarPowerState(unittest.TestCase):
     def test_a_refused_replay_does_not_switch_the_car_on(self):
@@ -75,6 +86,22 @@ class CarPowerState(unittest.TestCase):
             "ext": {"vehicleMode": 1}, "power": {"power_mode": 1}})))
         self.assertIsNone(client.car_power_on)
         self.assertEqual(client.car_report_ts, 0.0)
+
+    ON = {"ext": {"vehicleMode": 1}, "power": {"power_mode": 1}}
+
+    def test_an_accepted_full_state_and_its_repeat_report_the_car_on(self):
+        client, _calls = _client()
+        client._on_message(None, None, _Msg(_state(instant=self.ON)))
+        self.assertIs(client.car_power_on, True)
+        client.car_report_ts = 0.0
+        client._on_message(None, None, _Msg(_state(instant={"power": {"power_mode": 1}})))
+        self.assertGreater(client.car_report_ts, 0.0)
+
+    def test_a_refused_partial_does_not_switch_the_car_on(self):
+        client, _calls = _client({"code": 200, "instant": {"charge": {"battery_soc": 63}}})
+        client.set_state_callback(lambda data: False)
+        client._on_message(None, None, _Msg(_state(instant={"power": {"power_mode": 1}})))
+        self.assertIsNone(client.car_power_on)
 
     def test_ignition_or_power_mode_means_on(self):
         for power, expected in (
@@ -107,7 +134,8 @@ def _policy():
 def _awake_poll_namespace():
     nodes = [n for n in ast.walk(INIT_TREE)
              if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-             and n.name in ("_awake_reason", "_awake_car_poll")]
+             and n.name in ("_car_reported_recently", "_awake_reason",
+                            "_awake_car_poll")]
     module = ast.Module(body=nodes, type_ignores=[])
     ns = {"_LOGGER": logging.getLogger("xpeng.test")}
     exec(compile(ast.fix_missing_locations(module), "<xpeng_init>", "exec"), ns)
@@ -342,6 +370,29 @@ class CarOnPoll(unittest.IsolatedAsyncioTestCase):
             await self.tick()
         self.assertEqual(len(self.sent), 60)
 
+    async def test_silence_after_the_cap_does_not_restart_it(self):
+        """Left on in P: after the cap, only the hourly query gets an answer."""
+        for _ in range(70):
+            await self.tick()
+        for _ in range(3):
+            self.now += 3000
+            await self.tick()
+            self.client.car_power_report_ts = self.now - 30
+            for _ in range(5):
+                await self.tick()
+        self.assertEqual(len(self.sent), 60)
+
+    async def test_the_cars_own_off_ends_the_stop(self):
+        for _ in range(70):
+            await self.tick()
+        self.client.car_power_on = False
+        self.client.car_power_report_ts = self.now - 30
+        await self.tick()
+        self.client.car_power_on = True
+        self.client.car_power_report_ts = self.now - 50
+        await self.tick()
+        self.assertEqual(len(self.sent), 61)
+
     async def test_a_power_change_after_the_cap_starts_a_new_episode(self):
         for _ in range(70):
             await self.tick()
@@ -375,7 +426,8 @@ class VehicleUpdateHook(unittest.TestCase):
     def setUp(self):
         nodes = [n for n in ast.walk(INIT_TREE)
                  if isinstance(n, ast.FunctionDef)
-                 and n.name in ("_awake_reason", "_on_vehicle_update")]
+                 and n.name in ("_car_reported_recently", "_awake_reason",
+                                "_on_vehicle_update")]
         self.ns = {"_LOGGER": logging.getLogger("xpeng.test")}
         exec(compile(ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])),
                      "<xpeng_init>", "exec"), self.ns)
@@ -429,10 +481,6 @@ class VehicleUpdateHook(unittest.TestCase):
         self.assertEqual(len(self.scheduled), 2)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class ChargeEvidence(unittest.IsolatedAsyncioTestCase):
     """The widget SOC going up is the first sign of a charge the car keeps quiet about."""
 
@@ -453,6 +501,7 @@ class ChargeEvidence(unittest.IsolatedAsyncioTestCase):
         coord._last_full_data = {"msg_content": {"instant": {"charge": charge}}}
         coord._accumulate_parked_soc = lambda *a, **k: None
         coord.widget_awake_at = 0.0
+        coord.activity = SimpleNamespace(car_soc=None)
         self.calls = []
         coord.on_charge_evidence = lambda: self.calls.append(1)
         read = coord.observe_widget_soc
@@ -492,6 +541,20 @@ class ChargeEvidence(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls, [])
         coord.observe_widget_soc({"charge": {"battery_soc": 87}})
         self.assertEqual(self.calls, [1])
+
+    def test_a_late_widget_that_catches_up_with_the_car_is_not_evidence(self):
+        coord = self._coordinator()
+        coord.activity.car_soc = 90.0
+        coord.observe_widget_soc({"charge": {"battery_soc": 89}})
+        coord.observe_widget_soc({"charge": {"battery_soc": 90}})
+        self.assertEqual(self.calls, [])
+        coord.observe_widget_soc({"charge": {"battery_soc": 91}})
+        self.assertEqual(self.calls, [1])
+
+    def test_a_fresh_widget_timer_proves_the_car_awake(self):
+        coord = self._coordinator()
+        coord.observe_widget_soc({"charge": {"battery_soc": 61}})
+        self.assertAlmostEqual(coord.widget_awake_at, time.time(), delta=5)
 
     def test_a_drop_is_not_evidence(self):
         coord = self._coordinator()
@@ -572,8 +635,9 @@ class ChargeEvidence(unittest.IsolatedAsyncioTestCase):
         counts, refused = {}, []
         policy = _policy()
         client = SimpleNamespace(connected=True, last_msg_ts=now[0] - 3600)
+        can_wake = [False]
         coord = SimpleNamespace(is_charging=False,
-                                command_policy=SimpleNamespace(can_wake=lambda: True))
+                                command_policy=SimpleNamespace(can_wake=lambda: can_wake[0]))
         ns.update(time=SimpleNamespace(time=lambda: now[0]), vin="TESTVIN",
                   mqtt_client=client, coordinator=coord,
                   hass=SimpleNamespace(async_add_executor_job=executor),
@@ -585,6 +649,9 @@ class ChargeEvidence(unittest.IsolatedAsyncioTestCase):
                   _log_refusal=lambda *a: refused.append(a[:2]),
                   CHARGE_EVIDENCE_MIN_GAP_SECONDS=600,
                   AWAKE_POLL_RECONNECT_AFTER_SECONDS=600)
+        await ns["_charge_evidence_query"]()
+        self.assertEqual(sent, [])
+        can_wake[0] = True
         await ns["_charge_evidence_query"]()
         self.assertEqual(sent, ["charge_evidence"])
         self.assertEqual(len(reconnects), 1)
@@ -603,3 +670,60 @@ class ChargeEvidence(unittest.IsolatedAsyncioTestCase):
         await ns["_charge_evidence_query"]()
         self.assertEqual(len(sent), 2)
         self.assertEqual(refused, [("charge_evidence", "cap")])
+
+
+class TheWakePathsAreConnected(unittest.TestCase):
+    """The statements of async_setup_entry that start and stop the new checks."""
+
+    def test_setup_starts_them_and_unload_stops_them(self):
+        setup = next(n for n in INIT_TREE.body
+                     if isinstance(n, ast.AsyncFunctionDef) and n.name == "async_setup_entry")
+        names = [getattr(n, "name", None) for n in setup.body]
+        block = setup.body[names.index("_on_charge_evidence"):names.index("cancel_watchdog") + 1]
+        started, stopped, tasks = {}, [], []
+
+        def track(_hass, action, interval):
+            started[action.__name__] = interval.total_seconds()
+            return lambda: stopped.append(action.__name__)
+
+        def listen(callback):
+            started[callback.__name__] = None
+            return lambda: stopped.append(callback.__name__)
+
+        async def query():
+            tasks.append("query")
+
+        coordinator = SimpleNamespace(async_add_listener=listen)
+        ns = {
+            "coordinator": coordinator, "async_track_time_interval": track,
+            "timedelta": timedelta, "AWAKE_POLL_TICK_SECONDS": 10,
+            "_silence_watchdog_locked": lambda now: None,
+            "_charge_evidence_query_locked": query,
+            "hass": SimpleNamespace(
+                loop=SimpleNamespace(call_soon_threadsafe=lambda fn: fn()),
+                async_create_task=asyncio.run,
+            ),
+        }
+        ns["_silence_watchdog_locked"].__name__ = "_silence_watchdog_locked"
+        code = ast.parse("from __future__ import annotations")
+        code.body += block
+        exec(compile(ast.fix_missing_locations(code), "<xpeng_init>", "exec"), ns)
+        self.assertEqual(started, {
+            "_on_vehicle_update": None, "_silence_watchdog_locked": 60.0,
+            "_awake_poll_tick": 10.0,
+        })
+        coordinator.on_charge_evidence()
+        self.assertEqual(tasks, ["query"])
+
+        async def poll():
+            tasks.append("poll")
+
+        ns["_awake_car_poll_locked"] = poll
+        asyncio.run(ns["_awake_poll_tick"](None))
+        self.assertEqual(tasks, ["query", "poll"])
+        ns["cancel_watchdog"]()
+        self.assertEqual(sorted(stopped), sorted(started))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1541,6 +1541,9 @@ class XPengMQTTClient:
             # Only this frame's own block: a held speed or position is as old as
             # the frame that sent it, and must not renew motion evidence or the
             # GPS fix age.
+            has_interval_charge_data = isinstance(frame_interval, dict) and bool(
+                frame_interval.get("charge")
+            )
             has_interval_drive_data = isinstance(frame_interval, dict) and bool(
                 frame_interval.get("drive")
             )
@@ -1599,6 +1602,7 @@ class XPengMQTTClient:
                     # speed 0, and a merged partial inherits the baseline's.
                     "has_drive_data": bool(instant.get("drive")),
                     "has_interval_drive_data": has_interval_drive_data,
+                    "has_interval_charge_data": has_interval_charge_data,
                     # A full state is the shape a sleeping car only sends after
                     # it has woken: the park analysis counts these, after a quiet
                     # gap, as wake-ups. The size is kept because it is the cheapest
@@ -1744,6 +1748,7 @@ class XPengMQTTClient:
                     "has_window_data": bool(instant.get("window")),
                     "has_drive_data": bool(instant.get("drive")),
                     "has_interval_drive_data": has_interval_drive_data,
+                    "has_interval_charge_data": has_interval_charge_data,
                     # A partial never counts as a wake: the car sends these while
                     # it is already awake. Recorded anyway so the frame clock runs.
                     "frame_kind": "partial",

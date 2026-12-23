@@ -61,6 +61,11 @@ class PowerWithoutACableIsNotACharge(unittest.TestCase):
     def test_an_unplugged_car_is_not_charging(self):
         self.assertFalse(energy_guard.state_is_charging(_state(1600, **UNPLUGGED)))
 
+    def test_a_charging_voltage_outweighs_connector_fields_from_before_it(self):
+        state = _state(7200, **UNPLUGGED)
+        state["msg_content"]["interval"]["charge"]["voltage"] = 230
+        self.assertTrue(energy_guard.state_is_charging(state))
+
     def test_power_with_a_cable_in_still_counts(self):
         """EVCC and friends: the session is awake, so the gun reads a cable."""
         plugged = dict(UNPLUGGED, charge_gun_status=4, charging_state=1)
@@ -83,7 +88,7 @@ class ForceUploadMissed(unittest.TestCase):
     def test_too_recent_is_undecided(self):
         self.assertIsNone(poll_status.force_upload_missed(995.0, 900.0, 1000.0))
 
-    def test_a_full_state_since_is_an_answer(self):
+    def test_a_state_since_is_an_answer(self):
         self.assertFalse(poll_status.force_upload_missed(940.0, 941.0, 1000.0))
 
     def test_nothing_since_is_a_miss(self):
@@ -111,7 +116,7 @@ class ThePeriodicQueryStopsWaking(unittest.IsolatedAsyncioTestCase):
             vehicle_parked=True,
             is_charging=True,
             external_charging_hint=False,
-            last_full_at=None,
+            last_frame_at=None,
             energy_data_age_seconds=lambda: 60.0,
             motion_evidence_recent=lambda: False,
             set_poll_status=lambda **kw: None,
@@ -156,7 +161,7 @@ class ThePeriodicQueryStopsWaking(unittest.IsolatedAsyncioTestCase):
 
     async def test_an_answer_brings_the_force_upload_back(self):
         await self._minutes(5)
-        self.coordinator.last_full_at = self.now + 1  # a passive query answered
+        self.coordinator.last_frame_at = self.now + 1  # a passive query answered
         await self._minutes(2)
         self.assertEqual(self.sent[-2:], ["force", "force"])
 
@@ -164,8 +169,22 @@ class ThePeriodicQueryStopsWaking(unittest.IsolatedAsyncioTestCase):
         for _ in range(5):
             self.now += 60
             await self.query(None)
-            self.coordinator.last_full_at = self.now + 1
+            self.coordinator.last_frame_at = self.now + 1
         self.assertEqual(self.sent, ["force"] * 5)
+
+    async def test_one_force_upload_per_ten_minutes_stays(self):
+        """The link was down for a while; the car still charges."""
+        await self._minutes(23)
+        self.assertEqual(
+            [i for i, kind in enumerate(self.sent, 1) if kind == "force"],
+            [1, 2, 3, 13, 23],
+        )
+
+    async def test_a_passive_query_is_not_taken_for_a_force_upload(self):
+        self.coordinator.energy_data_age_seconds = lambda: 1000.0
+        await self._minutes(3)
+        self.assertEqual(self.sent, ["passive"] * 3)
+        self.assertNotIn("last_force_upload", self.timer)
 
 
 if __name__ == "__main__":

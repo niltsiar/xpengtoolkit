@@ -122,6 +122,27 @@ class GearSensor(unittest.TestCase):
             with self.subTest(vin=vin):
                 self.assertEqual(self.shown(vin, 3), "P")
 
+    def test_a_reversing_g6_is_driving(self):
+        """The gear says R there, so the vehicle mode must not say Standby."""
+        evidence = importlib.util.spec_from_file_location(
+            "drive_evidence_mode", COMP / "drive_evidence.py")
+        module = importlib.util.module_from_spec(evidence)
+        sys.modules[evidence.name] = module
+        evidence.loader.exec_module(module)
+        modes = {0: "Parked", 1: "Standby", 2: "Driving"}
+        base = load_class("XPengSensor", "sensor.py", G6_REVERSE_SHIFT_CODE=3)
+        cls = load_class("XPengVehicleModeSensor", "sensor.py", XPengSensor=base,
+                         VEHICLE_MODES=modes, vehicle_mode=module.vehicle_mode)
+        description = SimpleNamespace(key="vehicle_mode", options=list(modes.values()))
+        data = {"msg_content": {"instant": {
+            "ext": {"vehicleMode": 2}, "drive": {"shift_state": 3}}}}
+        shown = {
+            vin: cls(SimpleNamespace(raw=3, data=data, vin_info=decode_vin(vin)),
+                     description).native_value
+            for vin in (self.G6, self.G9)
+        }
+        self.assertEqual(shown, {self.G6: "Driving", self.G9: "Standby"})
+
     def test_the_other_codes_do_not_depend_on_the_model(self):
         for vin in (self.G6, self.G9, self.UNKNOWN, None):
             for raw, name in ((0, "N"), (1, "D"), (2, "R"), (4, "P")):
