@@ -86,6 +86,41 @@ def query_interval_seconds(
     return parked_scan_interval
 
 
+#: Force-uploads in a row the car may leave unanswered before the periodic query
+#: stops asking it to wake and asks passively instead, until the car answers.
+FORCE_UPLOAD_MAX_MISSES = 3
+
+#: After those misses, one force-upload is still allowed this long after the last.
+FORCE_UPLOAD_RETRY_SECONDS = 600.0
+
+#: How long a force-upload is given to be answered before it counts as missed.
+#: A car that is awake answers within a second or two.
+FORCE_UPLOAD_ANSWER_SECONDS = 15.0
+
+
+def force_upload_missed(
+    last_force_upload: float | None, last_frame_at: float | None, now: float
+) -> bool | None:
+    """Whether the last force-upload went unanswered.
+
+    True when the car has sent no state since it was sent, False when it has,
+    and None while it is too recent to tell (or none was ever sent). A partial
+    state is an answer too: some installs only ever get those.
+
+    This is what stops the active cadence from becoming a wake request every
+    minute: ``is_charging`` and the parked verdict are read from the held
+    state, so a car that stops answering in the middle of a charge can never
+    correct them.
+    """
+    if not last_force_upload:
+        return None
+    if last_frame_at is not None and last_frame_at >= last_force_upload:
+        return False
+    if now - last_force_upload < FORCE_UPLOAD_ANSWER_SECONDS:
+        return None
+    return True
+
+
 def next_query_at(last_sent: float, now: float, interval: float) -> float:
     """When the periodic query next becomes *due*.
 

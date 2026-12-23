@@ -27,6 +27,9 @@ Segmentation rules
 ------------------
 A trip is a run of moving samples; two runs separated by less than
 ``TRIP_GAP_SECONDS`` are one trip because a red light is not the end of a drive.
+A sample also counts as moving when the odometer advanced since the previous one,
+so a drive seen only through REST polling (speed 0, gear P, the odometer in
+5-minute steps - issue #48) is still a trip.
 A charge is a run of charging samples, merged across the same kind of gap: a
 cloud hiccup or a brief power dip is not a second session.
 """
@@ -158,6 +161,27 @@ def _position(lat: Any, lon: Any) -> tuple[float | None, float | None]:
     return latitude, longitude
 
 
+def _on(value: Any) -> int | None:
+    """A switch reading as 1/0, or None when the frame did not say.
+
+    A missing field is not an "off": the parked-drain analysis counts exposure
+    only over the intervals a signal was actually reported, and a store that
+    treats silence as off would credit every earlier car with "X-Guard off".
+    """
+    number = _number(value)
+    if number is None:
+        return None
+    return 1 if number > 0 else 0
+
+
+def _any_on(*values: int | None) -> int | None:
+    """OR over readings, ignoring the ones that were not reported."""
+    known = [value for value in values if value is not None]
+    if not known:
+        return None
+    return 1 if any(value == 1 for value in known) else 0
+
+
 def cable_attached(charge: Mapping[str, Any]) -> bool:
     """Whether a connector is in the port, by the integration's own rule."""
     state = _number(charge.get("charging_state"))
@@ -172,13 +196,33 @@ def cable_attached(charge: Mapping[str, Any]) -> bool:
     return connector in (1, 2, 3, 4, 5, 6)
 
 
+#: Fields a sample only knows when its frame carried a drive block (issue #54).
+#: The speed, gear and position live in ``interval.drive`` / ``instant.drive``;
+#: a REST widget merge overlays the widget's sections on the *last* state, so
+#: they are whatever the car pushed before the fan-out went quiet. Recorded as
+#: fresh, a stale "D" and a stale speed kept a parked afternoon as one
+#: continuous drive (12:42-14:08 + 23:11-00:23 -> one 11h 45m trip, 2026-12-20).
+DRIVE_BLOCK_FIELDS: tuple[str, ...] = (
+    "speed_kmh", "shift", "lat", "lon", "heading",
+)
+
+
 def normalize_sample(
-    state: Any, *, vin: str, ts: int, source: str = "mqtt"
+    state: Any, *, vin: str, ts: int, source: str = "mqtt",
+    drive_fresh: bool = True, power_fresh: bool | None = None,
 ) -> dict[str, Any] | None:
     """One telemetry row from a coordinator state, or None when it has nothing.
 
     A frame that carries no usable reading is not a sample: storing it would
     invent a parked instant between two real ones and split the trip it sits in.
+
+    ``drive_fresh`` is false when the state is a REST fallback merge, or a
+    partial frame that carried no drive block of its own (``has_drive_data``).
+    Those rows must not pass on the drive block they inherited from an older
+    frame - see ``DRIVE_BLOCK_FIELDS``. The odometer, SoC and range still count:
+    the odometer is how a polled drive is seen. ``power_fresh`` says the same for
+    the charger power, and follows ``drive_fresh`` when not given: a held power
+    would keep a finished charge running.
     """
     if not isinstance(state, Mapping):
         return None
@@ -194,11 +238,17 @@ def normalize_sample(
     ext = _section(content, "instant", "ext")
     hvac = _section(content, "instant", "hvac")
     tpms = _section(content, "instant", "tpms")
+    charge_stats = _section(content, "instant", "chargeStatistics")
+    trunk = _section(content, "instant", "trunkPower")
+    seat = _section(content, "instant", "seat")
+    steer = _section(content, "instant", "steerWheel")
 
     soc = _valid_soc(charge.get("battery_soc"))
     odometer_km = _number(odometer.get("total_mileage"))
     speed = _valid_speed(interval_drive.get("speed"))
-    power = _number(interval_charge.get("power"))
+    if power_fresh is None:
+        power_fresh = drive_fresh
+    power = _number(interval_charge.get("power")) if power_fresh else None
     charging_state = _number(charge.get("charging_state"))
 
     charging = (
@@ -215,6 +265,26 @@ def normalize_sample(
         interval_drive.get("latitude"), interval_drive.get("longitude")
     )
 
+    # The parked-drain causes. Each is tri-state: on, off, or not reported. X-Guard
+    # and the 12 V socket are the two the owner can leave running without noticing;
+    # climate and battery preheating are the seasonal ones.
+    xguard = _on(ext.get("soldier_camera_status"))
+    trunk_power = _on(trunk.get("powerSwitch"))
+    quick_cool = _on(hvac.get("hvac_quick_cool_mode"))
+    quick_warm = _on(hvac.get("hvac_quick_warm_mode"))
+    hvac_flag = _any_on(
+        _on(hvac.get("hvac_on")),
+        quick_cool,
+        quick_warm,
+        _on(seat.get("driver_seat_heat")),
+        _on(seat.get("passenger_seat_heat")),
+        _on(seat.get("left_rear_seat_heat")),
+        _on(seat.get("right_rear_seat_heat")),
+        _on(steer.get("steering_wheel_heat")),
+    )
+    hvac_kind = "cool" if quick_cool == 1 else "heat" if quick_warm == 1 else None
+    keep_warm = _on(charge.get("battery_keep_warm_status"))
+
     row = {
         "vin": vin,
         "ts": int(ts),
@@ -229,14 +299,28 @@ def normalize_sample(
         "charging": 1 if charging else 0,
         "plugged": 1 if plugged else 0,
         "shift": shift,
+        "xguard": xguard,
+        "trunk_power": trunk_power,
+        "hvac": hvac_flag,
+        "hvac_kind": hvac_kind,
+        "keep_warm": keep_warm,
         "cabin_c": _number(hvac.get("hvac_inner_temp_float")),
         "outside_c": None,
         "tyre_fl": _number(tpms.get("tpms_pressure_fl")),
         "tyre_fr": _number(tpms.get("tpms_pressure_fr")),
         "tyre_rl": _number(tpms.get("tpms_pressure_rl")),
         "tyre_rr": _number(tpms.get("tpms_pressure_rr")),
+        # The car's summary of its last completed charge. It is the only
+        # charging figure available when the car is being polled over REST and
+        # reports rising SoC without a charge flag or charger power.
+        "charge_usage_kwh": _number(charge_stats.get("usageElectricity")),
+        "charge_added_range_km": _number(charge_stats.get("addedRange")),
+        "charge_time_ms": _number(charge_stats.get("chargeTime")),
         "source": source,
     }
+    if not drive_fresh:
+        for key in DRIVE_BLOCK_FIELDS:
+            row[key] = None
     # A frame with no reading beyond its timestamp is not worth a row.
     readings = (
         row["soc"], row["range_km"], row["odometer_km"], row["speed_kmh"],
@@ -257,6 +341,35 @@ def is_moving(sample: Mapping[str, Any]) -> bool:
     return sample.get("shift") in ("D", "R", "N")
 
 
+def odometer_advanced(
+    previous: Mapping[str, Any] | None, current: Mapping[str, Any]
+) -> bool:
+    """Whether the odometer moved forward between two samples.
+
+    A drive the push stream never described is still a drive: when the fan-out
+    is wedged the REST fallback delivers the odometer every few minutes, with no
+    speed and the gear left at P. ``is_moving`` cannot see that, and issue #48
+    (2026-12-15) is what it cost: 308 km on the odometer against 91 km of trips.
+    An advance of at least ``MOVING_ODOMETER_KM`` between two samples is the
+    same odometer evidence the integration already trusts for the watchdog
+    (``drive_evidence.rest_motion_evidence``).
+
+    Both sides must be known, the step must be forward, and a charging sample
+    is never a drive. A tiny step is not used: the odometer is whole kilometres.
+    """
+    if (
+        previous is None
+        or previous.get("charging")
+        or current.get("charging")
+    ):
+        return False
+    before = _number(previous.get("odometer_km"))
+    after = _number(current.get("odometer_km"))
+    if before is None or after is None:
+        return False
+    return after - before >= MOVING_ODOMETER_KM
+
+
 def activity(sample: Mapping[str, Any]) -> str:
     """``driving``, ``charging`` or ``parked``, for the sampling cadence."""
     if is_moving(sample):
@@ -270,6 +383,111 @@ def activity(sample: Mapping[str, Any]) -> str:
 #: 30 s matters (a trip's shape); a parked car changes so little that 15 min is
 #: already generous.
 SAMPLE_INTERVAL_SECONDS = {"driving": 30, "charging": 60, "parked": 900}
+
+# ── parked drain ────────────────────────────────────────────
+
+#: The cause signals a parked sample can carry. All are tri-state: 1 on, 0 off,
+#: NULL "the frame did not say".
+PARKED_FLAGS: tuple[str, ...] = ("xguard", "trunk_power", "hvac", "keep_warm")
+
+#: A stop shorter than this is a coffee break, not a park worth a row in the log.
+PARKED_MIN_SECONDS = 30 * 60
+
+#: Only a long park gives a rate that survives whole-percent charge reporting.
+#: At 15 min sampling a 1 % step over 30 min reads as 2 %/h; over 4 h it reads
+#: as 0.25 %/h, which is the order of the standby drain being measured.
+PARKED_ATTRIBUTION_SECONDS = 4 * 3600
+
+#: The coordinator's own plausibility cap: a parked G6 loses at most ~2 %/h even
+#: with X-Guard recording, so a faster drop over a long gap means a drive the
+#: push stream never described. Such an episode is shown but left out of rates.
+PARKED_MAX_RATE_PCT_PER_H = 3.0
+PARKED_MAX_STEP_PCT = 12.0
+
+#: A wake is a *full state* after this much quiet. A parked car answering a
+#: passive query with a stub never reaches the store at all - the MQTT client
+#: drops it before the coordinator - so all this gap has to separate is "the car
+#: was asleep" from "the car was still busy talking". Partials do not count as
+#: wakes: the car sends them while it is already awake, and counting them would
+#: turn one wake into a dozen.
+WAKE_GAP_SECONDS = 600
+
+#: A full state this soon after one of *this integration's* force-uploads is
+#: attributed to that request. A passive query does not qualify: it does not wake
+#: a sleeping car, it only asks.
+WAKE_ATTRIBUTION_SECONDS = 300
+
+#: How recent a stub has to be for it to stand in for the quiet gap. A stub is
+#: the sleeping car's "nothing new", so a full state a minute later is a wake
+#: even though the clock since the last frame is short - which is exactly the
+#: case a manual wake produces (query, stub, force-upload, full state).
+WAKE_STUB_SECONDS = 900
+
+#: One wake per window. A force-upload burst can produce several full states a
+#: few minutes apart; they are one wake, not three.
+WAKE_COOLDOWN_SECONDS = 900
+
+
+def wake_row(
+    previous_frame_ts: int | None,
+    frame_ts: int,
+    sample: Mapping[str, Any],
+    *,
+    kind: str | None,
+    frame_bytes: int | None = None,
+    mode: float | None = None,
+    query_kind: str | None = None,
+    query_at: int | None = None,
+    since_stub: float | None = None,
+    previous_wake_ts: int | None = None,
+) -> dict[str, Any] | None:
+    """One wake row for a frame, or None when the frame does not prove a wake.
+
+    The evidence is a full state after at least ``WAKE_GAP_SECONDS`` of silence,
+    where the silence is measured from the previous *full* state: a wake begins
+    with a short ack (a 283 B partial) about a second before the full state, and
+    that ack must not shrink the gap to nothing. A recent stub stands in for the
+    silence, because it is a sleeping car's answer. Everything else is a partial
+    (the car was already awake) or a moving/charging car, which is not parked.
+
+    ``source`` is the useful half: a full state that follows a force-upload this
+    integration sent is a wake we asked for, and one that does not is the car
+    waking on its own (the app, the key, a 12 V top-up, a scheduled task).
+    """
+    if kind != "full":
+        return None
+    if not is_parked_sample(sample):
+        return None
+    if previous_frame_ts is None:
+        return None
+    gap = int(frame_ts) - int(previous_frame_ts)
+    # A stub is a sleeping car answering "nothing new"; the full state after it
+    # is a wake even when the last frame was only a minute ago.
+    stub_recent = since_stub is not None and since_stub <= WAKE_STUB_SECONDS
+    if gap < WAKE_GAP_SECONDS and not stub_recent:
+        return None
+    if (
+        previous_wake_ts is not None
+        and int(frame_ts) - int(previous_wake_ts) < WAKE_COOLDOWN_SECONDS
+    ):
+        return None
+    integration = (
+        query_kind == "force_upload"
+        and query_at is not None
+        and 0 <= int(frame_ts) - int(query_at) <= WAKE_ATTRIBUTION_SECONDS
+    )
+    soc = _number(sample.get("soc"))
+    return {
+        "vin": sample.get("vin"),
+        "ts": int(frame_ts),
+        "kind": kind,
+        "bytes": None if frame_bytes is None else int(frame_bytes),
+        "soc": soc,
+        "mode": _number(mode),
+        "source": "integration" if integration else "car",
+        "query_kind": query_kind,
+        "gap_s": gap,
+    }
 
 
 def should_store(
@@ -298,8 +516,180 @@ def should_store(
     odo = _number(current.get("odometer_km"))
     if previous_odo is not None and odo is not None and abs(odo - previous_odo) >= 1:
         return True
+    # A newly completed charge rewrites these; store the frame so the session
+    # that just ended can pick up the car's own energy figure.
+    for key in ("charge_usage_kwh", "charge_added_range_km"):
+        before, after = _number(previous.get(key)), _number(current.get(key))
+        if before != after:
+            return True
     interval = SAMPLE_INTERVAL_SECONDS[activity(current)]
     return int(current["ts"]) - int(last_stored_ts) >= interval
+
+
+def is_parked_sample(sample: Mapping[str, Any]) -> bool:
+    """Whether one sample can start or continue a parked episode.
+
+    Deliberately conservative: charging, a cable in the port, or drive evidence
+    (speed or a non-P gear) all disqualify it. A REST widget sample carries no
+    gear or speed, so it counts as parked - it is the only reading a sleeping
+    car gives, and a drive the widget catches mid-way is rare enough that the
+    episode's own rate check catches the damage.
+    """
+    if sample.get("charging"):
+        return False
+    if sample.get("plugged"):
+        return False
+    speed = _number(sample.get("speed_kmh"))
+    if speed is not None and speed >= MOVING_SPEED_KMH:
+        return False
+    return sample.get("shift") not in ("D", "R", "N")
+
+
+def _flag_exposure(
+    rows: Sequence[Mapping[str, Any]], key: str
+) -> tuple[float, float]:
+    """Seconds a flag was on, and seconds it was reported, over consecutive rows.
+
+    The interval between two samples is attributed to the *later* sample: a
+    change is observed at the first reading that shows it, never before. A
+    sample that does not report the flag contributes to neither total.
+    """
+    on = 0.0
+    known = 0.0
+    for previous, current in zip(rows, rows[1:]):
+        dt = int(current.get("ts") or 0) - int(previous.get("ts") or 0)
+        if dt <= 0:
+            continue
+        value = _number(current.get(key))
+        if value is None:
+            continue
+        known += dt
+        if value > 0:
+            on += dt
+    return on, known
+
+
+def _cabin_stats(rows: Sequence[Mapping[str, Any]]) -> tuple[float | None, float | None]:
+    values = [value for value in (_number(row.get("cabin_c")) for row in rows)
+              if value is not None]
+    if not values:
+        return None, None
+    return max(values), round(sum(values) / len(values), 1)
+
+
+def _kind_time(rows: Sequence[Mapping[str, Any]]) -> str | None:
+    """The quick mode that ran longest during the episode, if any."""
+    totals: dict[str, float] = {}
+    for previous, current in zip(rows, rows[1:]):
+        kind = current.get("hvac_kind")
+        if kind not in ("cool", "heat"):
+            continue
+        dt = int(current.get("ts") or 0) - int(previous.get("ts") or 0)
+        if dt > 0:
+            totals[kind] = totals.get(kind, 0.0) + dt
+    if not totals:
+        return None
+    return max(totals, key=totals.get)
+
+
+def segment_parked(
+    samples: Sequence[Mapping[str, Any]],
+    *,
+    capacity_kwh: float | None = None,
+    wakes: Sequence[Mapping[str, Any]] = (),
+) -> list[dict[str, Any]]:
+    """Split ordered samples into parked episodes with their drain and causes.
+
+    An episode is a run of parked samples. Gaps inside the run are kept: a car
+    that stops reporting for six hours is asleep, not moving, and its charge
+    still falls. A drive or a charge in between ends the run. The drain is the
+    state-of-charge difference between the first and last sample that reported
+    one - an estimate, because XPENG reports charge in whole percent - and the
+    per-flag exposure is computed only over intervals where that flag was
+    actually reported, so an older frame's silence never counts as "off".
+
+    ``wakes`` are the full-state wake rows for the same window; each episode gets
+    the ones inside it, split by whether this integration asked for the wake.
+    """
+    episodes: list[dict[str, Any]] = []
+    run: list[Mapping[str, Any]] = []
+
+    def flush() -> None:
+        if not run:
+            return
+        rows = list(run)
+        run.clear()
+        known = [row for row in rows if _number(row.get("soc")) is not None]
+        if len(known) < 2:
+            return
+        started, ended = int(known[0]["ts"]), int(known[-1]["ts"])
+        seconds = ended - started
+        if seconds < PARKED_MIN_SECONDS:
+            return
+        window = [row for row in rows if started <= int(row["ts"]) <= ended]
+        soc_start = _number(known[0].get("soc"))
+        soc_end = _number(known[-1].get("soc"))
+        drop = max(0.0, (soc_start or 0.0) - (soc_end or 0.0))
+        hours = seconds / 3600
+        rate = drop / hours if hours > 0 else 0.0
+        drain_kwh = None
+        if capacity_kwh:
+            drain_kwh = round(drop / 100.0 * capacity_kwh, 3)
+        flags: dict[str, dict[str, Any]] = {}
+        for key in PARKED_FLAGS:
+            on, observed = _flag_exposure(window, key)
+            flags[key] = {
+                "seconds": int(on),
+                "observed_s": int(observed),
+                "on_share": round(on / observed, 3) if observed > 0 else None,
+            }
+        cabin_max, cabin_mean = _cabin_stats(window)
+        inside = [
+            wake for wake in wakes
+            if started <= int(wake.get("ts") or 0) <= ended
+        ]
+        episodes.append({
+            "id": f"park:{known[0].get('vin')}:{started}",
+            "vin": known[0].get("vin"),
+            "started_at": started,
+            "ended_at": ended,
+            "seconds": seconds,
+            "soc_start": soc_start,
+            "soc_end": soc_end,
+            "drain_pct": round(drop, 2),
+            "drain_kwh": drain_kwh,
+            "rate_pct_per_h": round(rate, 3),
+            "rate_kwh_per_h": (
+                round(rate / 100.0 * capacity_kwh, 3) if capacity_kwh else None
+            ),
+            "rate_pct_per_day": round(rate * 24, 2),
+            "rate_kwh_per_day": (
+                round(rate / 100.0 * capacity_kwh * 24, 2) if capacity_kwh else None
+            ),
+            "plausible": (
+                drop <= PARKED_MAX_STEP_PCT
+                and rate <= PARKED_MAX_RATE_PCT_PER_H
+            ),
+            "grade": "long" if seconds >= PARKED_ATTRIBUTION_SECONDS else "short",
+            "cabin_max_c": None if cabin_max is None else round(cabin_max, 1),
+            "cabin_mean_c": cabin_mean,
+            "hvac_kind": _kind_time(window),
+            "flags": flags,
+            "samples": len(window),
+            "wakes": len(inside),
+            "wakes_integration": sum(
+                1 for wake in inside if wake.get("source") == "integration"
+            ),
+            "wake_times": [int(wake["ts"]) for wake in inside],
+        })
+
+    for sample in samples:
+        if is_parked_sample(sample):
+            run.append(sample)
+        else:
+            flush()
+    flush()
+    return episodes
 
 
 # ── trips ───────────────────────────────────────────────────
@@ -376,8 +766,12 @@ def segment_trips(
         moving_s = 0
         for previous, current in zip(rows, rows[1:]):
             speed = _number(current.get("speed_kmh"))
-            if speed is not None and speed >= MOVING_SPEED_KMH:
-                moving_s += int(current["ts"]) - int(previous["ts"])
+            if (
+                (speed is not None and speed >= MOVING_SPEED_KMH)
+                or odometer_advanced(previous, current)
+            ):
+                if not current.get("charging"):
+                    moving_s += int(current["ts"]) - int(previous["ts"])
 
         soc_start = next((_number(r.get("soc")) for r in rows if _number(r.get("soc")) is not None), None)
         soc_end = next((_number(r.get("soc")) for r in reversed(rows) if _number(r.get("soc")) is not None), None)
@@ -421,19 +815,35 @@ def segment_trips(
             for row in _downsample(rows, "track")
         ]
 
+    previous: Mapping[str, Any] | None = None
     for sample in samples:
-        if is_moving(sample):
+        moving = is_moving(sample)
+        if not moving and odometer_advanced(previous, sample):
+            # Issue #48: a polled drive. Speed and gear say parked, but the
+            # odometer moved between the two samples - the car was driving and
+            # the push stream never said so. Treat it as a moving sample, and
+            # take the sample before it as the trip's start so the distance is
+            # counted from where the odometer was.
+            moving = True
+            if not run:
+                run.append(previous)
+        if moving:
             if run and int(sample["ts"]) - int(run[-1]["ts"]) > TRIP_GAP_SECONDS:
                 flush()
             run.append(sample)
         elif run:
-            # A parked sample may still sit inside the gap (a traffic light
-            # reports 0 km/h), so keep it as the trip's tail and let the gap
-            # rule decide when the drive really ended.
-            if int(sample["ts"]) - int(run[-1]["ts"]) <= TRIP_GAP_SECONDS:
-                run.append(sample)
-            else:
+            # A parked sample is never part of the trip: appending it let the
+            # run absorb whatever came next (a charge reports a sample a
+            # minute, so the gap never expired and an entire charging session
+            # became the trip's tail). The run stays open across a traffic
+            # light until the next moving sample's gap check, a charging
+            # sample, or the gap itself ends it.
+            if (
+                sample.get("charging")
+                or int(sample["ts"]) - int(run[-1]["ts"]) > TRIP_GAP_SECONDS
+            ):
                 flush()
+        previous = sample
     flush()
     return trips, tracks
 
@@ -458,15 +868,80 @@ def _integrate_power(rows: Sequence[Mapping[str, Any]]) -> float | None:
     return round(total, 3) if seen else None
 
 
+def _charge_rise(sample: Mapping[str, Any], previous: Mapping[str, Any] | None) -> bool:
+    """Charging evidence from a SoC or range rise while the car is stationary.
+
+    A car polled over REST during a charge reports the rising state of charge
+    but no charge flag and no charger power (the charge section in the widget
+    stub is incomplete). Without this, the bulk of such a charge was invisible
+    and only the last minute - when an MQTT frame arrived - became the session.
+    """
+    if previous is None or is_moving(sample):
+        return False
+    dt = int(sample["ts"]) - int(previous["ts"])
+    if dt <= 0 or dt > 3600:
+        return False
+    soc_before, soc_after = _number(previous.get("soc")), _number(sample.get("soc"))
+    if (
+        soc_before is not None
+        and soc_after is not None
+        and soc_after - soc_before >= 1
+    ):
+        return True
+    range_before, range_after = (
+        _number(previous.get("range_km")), _number(sample.get("range_km"))
+    )
+    return (
+        range_before is not None
+        and range_after is not None
+        and range_after - range_before >= 4
+    )
+
+
+def _car_charge_energy(
+    samples: Sequence[Mapping[str, Any]],
+    *,
+    started: int,
+    ended: int,
+    range_gain: float | None,
+) -> float | None:
+    """The car's own energy for this charge, from its last-charge statistics.
+
+    ``chargeStatistics`` describes the charge that just completed and stays in
+    the state until the next one. It is matched to the session by its
+    ``addedRange``: a block belonging to a different charge cannot be attached
+    to this one, so a mismatch leaves the SoC estimate in place.
+    """
+    if range_gain is None or range_gain <= 0:
+        return None
+    for row in samples:
+        ts = int(row["ts"])
+        if ts < ended - 60 or ts > ended + 12 * 3600:
+            continue
+        added = _number(row.get("charge_added_range_km"))
+        usage = _number(row.get("charge_usage_kwh"))
+        if added is None or usage is None or usage <= 0:
+            continue
+        if abs(added - range_gain) <= max(8.0, added * 0.15):
+            return usage
+    return None
+
+
 def segment_charges(
     samples: Sequence[Mapping[str, Any]],
     *,
     capacity_kwh: float | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
-    """Split ordered samples into charging sessions, with a taper curve each."""
+    """Split ordered samples into charging sessions, with a taper curve each.
+
+    A sample counts as charging if the car says so, or if it is parked and the
+    SoC/range rose since the previous sample. The higher-rate bulk of a charge
+    can arrive over REST, where only the state of charge is present.
+    """
     charges: list[dict[str, Any]] = []
     curves: dict[str, list[dict[str, Any]]] = {}
     run: list[Mapping[str, Any]] = []
+    all_samples = list(samples)
 
     def flush() -> None:
         if not run:
@@ -486,20 +961,29 @@ def segment_charges(
             soc_end, soc_start, capacity_kwh
         )
         power_kwh = _integrate_power(rows)
-        candidates = [value for value in (soc_kwh, power_kwh) if value is not None]
-        if not candidates:
-            return
-        energy = max(candidates)
+        ranges = [r for r in (_number(r.get("range_km")) for r in rows) if r is not None]
+        range_gain = (ranges[-1] - ranges[0]) if len(ranges) >= 2 else None
+        car_energy = _car_charge_energy(
+            all_samples, started=started, ended=ended, range_gain=range_gain
+        )
+        if car_energy is not None:
+            energy = car_energy
+            estimated = False
+        else:
+            candidates = [value for value in (soc_kwh, power_kwh) if value is not None]
+            if not candidates:
+                return
+            energy = max(candidates)
+            estimated = (
+                power_kwh is None
+                or soc_kwh is None
+                or abs(power_kwh - soc_kwh)
+                > CHARGE_ENERGY_TOLERANCE * max(energy, 0.1)
+            )
         if energy < MIN_CHARGE_KWH:
             return
-        estimated = (
-            power_kwh is None
-            or soc_kwh is None
-            or abs(power_kwh - soc_kwh) > CHARGE_ENERGY_TOLERANCE * max(energy, 0.1)
-        )
         powers = [p for p in (_number(r.get("power_kw")) for r in rows) if p is not None]
         peak = max(powers) if powers else None
-        ranges = [r for r in (_number(r.get("range_km")) for r in rows) if r is not None]
         odo = next((_number(r.get("odometer_km")) for r in rows if _number(r.get("odometer_km")) is not None), None)
         fix = next(((r.get("lat"), r.get("lon")) for r in rows if r.get("lat") is not None), (None, None))
         charge_id = f"charge:{rows[0].get('vin')}:{started}"
@@ -526,24 +1010,69 @@ def segment_charges(
             "start_lon": fix[1],
             "estimated": 1 if estimated else 0,
         })
-        curves[charge_id] = [
-            {
+        # Power for a REST sample is not reported; the energy per SoC point
+        # implied by the session's own energy gives the taper a shape instead of
+        # a zero that reads as "the charger stopped".
+        soc_gain = (soc_end - soc_start) if soc_start is not None and soc_end is not None else None
+        if soc_gain and soc_gain > 0:
+            kwh_per_point = energy / soc_gain
+        elif capacity_kwh:
+            kwh_per_point = capacity_kwh / 100.0
+        else:
+            kwh_per_point = None
+        curve: list[dict[str, Any]] = []
+        for index, row in enumerate(rows):
+            power = _number(row.get("power_kw"))
+            if power is None or power <= CHARGING_POWER_FLOOR_KW:
+                if row.get("charging") and power is not None:
+                    implied = power
+                elif index > 0 and kwh_per_point is not None:
+                    previous = rows[index - 1]
+                    before, after = _number(previous.get("soc")), _number(row.get("soc"))
+                    dt = int(row["ts"]) - int(previous["ts"])
+                    if before is not None and after is not None and after > before and 0 < dt <= 3600:
+                        implied = round(
+                            (after - before) * kwh_per_point / (dt / 3600.0), 1
+                        )
+                    else:
+                        implied = power
+                else:
+                    implied = power
+            else:
+                implied = power
+            curve.append({
                 "ts": row.get("ts"),
-                "power_kw": row.get("power_kw"),
+                "power_kw": implied,
                 "soc": row.get("soc"),
-            }
-            for row in _downsample(rows, "curve")
-        ]
+            })
+        curves[charge_id] = curve
 
-    for sample in samples:
-        if sample.get("charging"):
+    for index, sample in enumerate(all_samples):
+        previous = all_samples[index - 1] if index > 0 else None
+        flag = bool(sample.get("charging"))
+        rising = _charge_rise(sample, previous)
+        if flag or rising:
             if run and int(sample["ts"]) - int(run[-1]["ts"]) > CHARGE_GAP_SECONDS:
                 flush()
+            if (
+                not run
+                and rising
+                and previous is not None
+                and not is_moving(previous)
+                and int(sample["ts"]) - int(previous["ts"]) <= 3600
+            ):
+                # The last sample before the rise is the session's baseline; it
+                # carries the pre-charge SoC and range.
+                run.append(previous)
             run.append(sample)
         elif run:
-            if int(sample["ts"]) - int(run[-1]["ts"]) <= CHARGE_GAP_SECONDS:
-                run.append(sample)
-            else:
+            # A non-charging sample is never appended. A moving sample ends the
+            # charge at once; a parked dip leaves the run open, so charging
+            # that resumes inside the gap is still one session.
+            if (
+                is_moving(sample)
+                or int(sample["ts"]) - int(run[-1]["ts"]) > CHARGE_GAP_SECONDS
+            ):
                 flush()
     flush()
     return charges, curves

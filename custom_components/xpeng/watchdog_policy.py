@@ -210,14 +210,16 @@ def motion_refusal(
 
 #: Why a force-upload is sent. The parked class can wake a sleeping car, so it
 #: has a daily cap; motion arms and the upload after locking go to a car that
-#: is already awake and have caps of their own; ``active`` and ``user`` are
-#: only counted. A cloud stall belongs to the parked class unless the car is
+#: is already awake and have caps of their own; ``active``, ``car_on`` and
+#: ``user`` are only counted. A cloud stall belongs to the parked class unless the car is
 #: charging or hinted to be: an awake car has its own cloud-stall cap, so a
 #: charge can still recover after the parked wakes are spent.
 PARKED_WAKE_REASONS: tuple[str, ...] = ("cold_start", "stall", "cloud_stall")
 PARKED_WAKES_PER_DAY: int = 2
 MOTION_ARMS_PER_DAY: int = 24
 CLOUD_STALL_CHARGING_PER_DAY: int = 4
+#: ``charge_evidence``: the REST widget shows a parked, awake car gaining charge.
+CHARGE_EVIDENCE_PER_DAY: int = 24
 
 #: ``parked_lock``: one force-upload this long after the driver lock reads
 #: locked. What arms on lock (X-Guard) reaches Home Assistant only in a full
@@ -234,7 +236,9 @@ LOCK_SETTLE_ANSWER_MARGIN_SECONDS: float = 5 * 60
 LOCK_SETTLE_PER_DAY: int = 8
 
 #: The reasons with a cap; their counts are stored, the others are not.
-CAPPED_REASONS: tuple[str, ...] = (*PARKED_WAKE_REASONS, "motion", "parked_lock")
+CAPPED_REASONS: tuple[str, ...] = (
+    *PARKED_WAKE_REASONS, "motion", "parked_lock", "charge_evidence",
+)
 
 #: ``active`` force-uploads (every scan interval while charging or driving) need
 #: energy data this recent. A lost final P or unplug frame would otherwise leave
@@ -252,7 +256,8 @@ def daily_cap_allows(
 
     The parked class shares one allowance, so a cold start spends one of the two
     wakes a stall could use. Motion arms and ``parked_lock`` have their own and
-    never spend it. ``active`` and ``user`` are counted only. ``charging``
+    never spend it, like ``charge_evidence``. ``active``, ``car_on`` and ``user``
+    are counted only. ``charging``
     (charging or hinted) moves ``cloud_stall`` to its own cap; every cloud stall
     of the day counts against it and against the parked allowance.
     """
@@ -262,6 +267,8 @@ def daily_cap_allows(
         return sum(counts.get(r, 0) for r in PARKED_WAKE_REASONS) < PARKED_WAKES_PER_DAY
     if reason == "motion":
         return counts.get("motion", 0) < MOTION_ARMS_PER_DAY
+    if reason == "charge_evidence":
+        return counts.get("charge_evidence", 0) < CHARGE_EVIDENCE_PER_DAY
     if reason == "parked_lock":
         return counts.get("parked_lock", 0) < LOCK_SETTLE_PER_DAY
     return True

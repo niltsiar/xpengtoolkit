@@ -215,19 +215,138 @@ class ImportTest(unittest.TestCase):
         self.assertIsNotNone(marker)
         self.assertGreaterEqual(marker, START + 7200)
 
-    def test_nothing_after_the_first_live_sample_is_imported(self):
-        result = importer.import_zip(
-            self.zip_path, store_path=self.store_path, vin=VIN,
-            tz=timezone.utc, live_since=START + 9000,
-        )
-        self.assertEqual(result["trips"], 1, "the drive ends before live_since")
-        self.assertEqual(result["charges"], 1)
+    def test_trips_after_the_first_live_sample_are_skipped(self):
         result = importer.import_zip(
             self.zip_path, store_path=self.store_path, vin=VIN,
             tz=timezone.utc, live_since=START + 100,
         )
         self.assertEqual(result["trips"], 0)
-        self.assertEqual(result["charges"], 0)
+        # A measured charge is better than the app's state of charge, even if
+        # it overlaps live recording, so it is imported and supersedes.
+        self.assertEqual(result["charges"], 1)
+
+    def test_a_measured_export_charge_replaces_a_live_estimate(self):
+        importer.import_zip(
+            self.zip_path, store_path=self.store_path, vin=VIN,
+            tz=timezone.utc, live_since=START + 100,
+        )
+        _, exports = self._rows()
+        self.assertEqual(len(exports), 1)
+        export = exports[0]
+        with store.opened(self.store_path) as conn:
+            live = dict(export)
+            live.update(
+                id="charge:" + VIN + ":" + str(export["started_at"]),
+                started_at=export["started_at"] - 60,
+                ended_at=export["ended_at"] + 30,
+                energy_kwh=1.0,
+                origin="live",
+            )
+            store.replace_charges(conn, VIN, 0, 2**40, [live], {})
+            self.assertTrue(
+                store.charge_superseded_by_export(live, [export])
+            )
+            kept, replaced = store.settle_export_charges(
+                conn, VIN, [export], tolerance=120
+            )
+            self.assertEqual((len(kept), replaced), (1, 1))
+            store.upsert_export_charges(conn, kept)
+            self.assertIsNone(store.charge(conn, VIN, live["id"]))
+            self.assertIsNotNone(store.charge(conn, VIN, export["id"]))
+
+    def test_a_partial_export_does_not_supersede_a_longer_live_charge(self):
+        with store.opened(self.store_path) as conn:
+            live = {
+                "started_at": START, "ended_at": START + 10800,
+                "origin": "live",
+            }
+            export = {
+                "started_at": START, "ended_at": START + 5400,
+                "origin": "export",
+            }
+            self.assertFalse(store.charge_superseded_by_export(live, [export]))
+
+    # The export's charge runs from START to START + 5395 and holds 10.8 kWh.
+
+    def _live_charge(self, start, end, **fields):
+        row = {
+            key: None for key in (
+                "soc_start", "soc_end", "range_start_km", "range_end_km",
+                "peak_power_kw", "avg_power_kw", "odometer_km", "cost", "currency",
+                "start_lat", "start_lon",
+            )
+        }
+        row.update(
+            id=f"charge:{VIN}:{start}", vin=VIN, started_at=start, ended_at=end,
+            energy_kwh=9.0, duration_s=end - start, is_dc=0, estimated=0, **fields,
+        )
+        with store.opened(self.store_path) as conn:
+            store.replace_charges(conn, VIN, 0, 2**40, [row], {})
+
+    def _import(self, comment=b""):
+        """Import the ZIP; another comment makes it another file."""
+        with zipfile.ZipFile(self.zip_path, "a") as archive:
+            archive.comment = comment
+        return importer.import_zip(
+            self.zip_path, store_path=self.store_path, vin=VIN, tz=timezone.utc,
+            live_since=START - 86400,
+        )
+
+    def test_a_saved_cost_moves_to_the_measured_charge(self):
+        self._live_charge(START - 60, START + 5430, cost=25.0, currency="EUR")
+        self._import()
+        for comment in (b"first", b"the next rolling export"):
+            _, charges = self._rows()
+            self.assertEqual(
+                [(c["origin"], c["cost"], c["currency"]) for c in charges],
+                [("export", 25.0, "EUR")],
+            )
+            self.assertEqual(self._import(comment)["charges"], 1)
+
+    def test_a_polled_live_charge_that_starts_early_is_replaced(self):
+        """Its start is the last parked sample, up to 15 minutes before the cable."""
+        self._live_charge(START - 880, START + 5400)
+        self._import()
+        self.assertEqual([c["origin"] for c in self._rows()[1]], ["export"])
+
+    def test_a_live_charge_the_export_covers_in_part_stays_alone(self):
+        self._live_charge(START, START + 10800)
+        result = self._import()
+        self.assertEqual((result["charges"], result["skipped"]), (0, 2))
+        self.assertEqual([c["origin"] for c in self._rows()[1]], ["live"])
+
+    def test_two_measured_sessions_replace_the_live_one_that_joined_them(self):
+        self._import()
+        _, (first,) = self._rows()
+        with store.opened(self.store_path) as conn:
+            conn.execute("DELETE FROM charges")
+        self._live_charge(START, START + 8040, cost=30.0, currency="EUR")
+        rows = [
+            dict(first, id=f"export:{at}", started_at=at, ended_at=at + 3600,
+                 energy_kwh=energy, cost=None, currency=None)
+            for at, energy in ((START, 5.0), (START + 4440, 10.0))
+        ]
+        with store.opened(self.store_path) as conn:
+            kept, replaced = store.settle_export_charges(
+                conn, VIN, rows, tolerance=120
+            )
+        self.assertEqual(replaced, 1)
+        self.assertEqual([row["cost"] for row in kept], [10.0, 20.0])
+
+    def test_an_export_cut_inside_a_charge_does_not_add_a_second_one(self):
+        self._import()
+        _, (full,) = self._rows()
+        for start, end in ((START + 2700, START + 5395), (START, START + 2700)):
+            cut = dict(full, id=f"export:{start}", started_at=start, ended_at=end)
+            with self.subTest(start=start - START), store.opened(self.store_path) as conn:
+                kept, _ = store.settle_export_charges(conn, VIN, [cut], tolerance=120)
+                self.assertEqual(kept, [])
+                # The other order: the cut one is stored, the whole one arrives.
+                conn.execute("DELETE FROM charges")
+                store.upsert_export_charges(conn, [cut])
+                kept, _ = store.settle_export_charges(conn, VIN, [full], tolerance=120)
+                store.upsert_export_charges(conn, kept)
+            self.assertEqual([c["id"] for c in self._rows()[1]], [full["id"]])
 
     def test_a_live_rebuild_does_not_delete_backfilled_rows(self):
         importer.import_zip(
@@ -318,6 +437,9 @@ class WatcherTest(unittest.TestCase):
                 with store.opened(store_path) as conn:
                     trips = store.trips_between(conn, VIN, 0, 2**40)
                 self.assertEqual(len(trips), 1)
+                stats = runner.stats
+                self.assertEqual(stats["imports"], 1)
+                self.assertEqual(len(stats["history"]), 1)
             finally:
                 runner.stop()
 
@@ -506,7 +628,7 @@ class MigrationTest(unittest.TestCase):
         self.assertIn("origin", columns)
         self.assertIn("pack_volt_min", columns)
         self.assertIn("track_source", trip_columns)
-        self.assertEqual(version, "4")
+        self.assertEqual(version, str(store.SCHEMA_VERSION))
 
 
 if __name__ == "__main__":

@@ -269,12 +269,24 @@ class SkipTest(PullTest):
         self.assertEqual(self.server.downloads, ["a"])
 
     def test_an_export_from_after_live_recording_began_is_skipped(self):
-        # Live rows win, so the import would cut every row of this window.
+        # Live drives win, so the import would cut every row of this window.
         self.live_sample(epoch("2026-11-01T00:00:00+00:00"))
         self.server.rows = [row("a", data_to="2026-12-09T23:59:59Z")]
         self.runner().pull_evconduit()
         self.assertEqual(self.server.downloads, [])
         self.assertEqual(self.seen(), ["a"])
+
+    def test_an_export_is_fetched_while_a_live_charge_waits_for_its_measurement(self):
+        self.live_sample(epoch("2026-11-01T00:00:00+00:00"))
+        started = epoch("2026-12-08T01:00:00+00:00")
+        with store.opened(self.store_path) as conn:
+            conn.execute(
+                "INSERT INTO charges(id, vin, started_at, ended_at) VALUES('c', ?, ?, ?)",
+                (VIN, started, started + 7200),
+            )
+        self.server.rows = [row("a", data_to="2026-12-09T23:59:59Z")]
+        self.runner().pull_evconduit()
+        self.assertEqual(self.server.downloads, ["a"])
 
     def test_an_export_across_live_start_is_skipped_when_the_archive_reaches_it(self):
         self.live_sample(epoch("2026-12-05T12:00:00+00:00"))

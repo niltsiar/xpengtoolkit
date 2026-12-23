@@ -83,7 +83,10 @@ class ThePollUsesTheFallbacksOwnRules(unittest.TestCase):
 
     def test_it_runs_at_the_rest_interval_not_the_parked_one(self):
         body = _poll_body()
-        self.assertIn("rest_scan_interval, _poll_widget_fallback", body)
+        self.assertIn("widget_fallback_interval, _poll_widget_fallback", body)
+        self.assertIn(
+            "widget_fallback_interval = min(int(rest_scan_interval), 120)", body
+        )
         self.assertNotIn("parked_scan_interval, _poll_widget_fallback", body)
 
     def test_it_skips_until_the_vehicle_type_code_is_known(self):
@@ -155,7 +158,7 @@ class _PollHarness(unittest.IsolatedAsyncioTestCase):
         ns = functions("_poll_widget_fallback")
         ns.update(
             coordinator=self.coord, hass=SimpleNamespace(async_add_executor_job=executor),
-            entry=object(), vin="TESTVIN", widget_raw_sink=None, rest_scan_interval=300,
+            entry=object(), vin="TESTVIN", widget_raw_sink=None, widget_fallback_interval=120,
             widget_timer_state=self.timer, WIDGET_FAST_POLL_SECONDS=60,
             MOTION_ESCALATE_AFTER_SECONDS=120, MOTION_EVIDENCE_MAX_AGE_SECONDS=600,
             async_call_later=lambda hass, delay, action: self.delays.append(delay),
@@ -169,10 +172,10 @@ class _PollHarness(unittest.IsolatedAsyncioTestCase):
     async def test_motion_suspected_polls_every_60s(self):
         self.answers = [{"odometer": {"total_mileage": 1}}] * 2
         await self.poll()
-        self.assertEqual(self.delays, [300], "an idle car keeps the all-day cadence")
+        self.assertEqual(self.delays, [120], "an idle car keeps the all-day cadence")
         self.coord.last_motion_at = self.NOW - 30
         await self.poll()
-        self.assertEqual(self.delays, [300, 60])
+        self.assertEqual(self.delays, [120, 60])
 
     async def test_the_window_stays_open_after_an_arm_and_a_stop(self):
         """The stop's P frame clears the evidence; the arm keeps the window."""
@@ -182,7 +185,7 @@ class _PollHarness(unittest.IsolatedAsyncioTestCase):
         await self.poll()
         self.coord.last_motion_arm_at = self.NOW - 610
         await self.poll()
-        self.assertEqual(self.delays, [60, 300])
+        self.assertEqual(self.delays, [60, 120])
 
     async def test_an_expired_answer_never_starts_the_rest_poll(self):
         body = _poll_body()
@@ -192,18 +195,18 @@ class _PollHarness(unittest.IsolatedAsyncioTestCase):
         await self.poll()
         self.assertEqual(self.merged, [], "an error body is not a widget")
         self.assertFalse(self.coord.widget_token_expired, "no episode, no fast window")
-        self.assertEqual(self.delays, [300])
+        self.assertEqual(self.delays, [120])
         self.coord.last_motion_arm_at = self.NOW - 60
         await self.poll()
         self.assertTrue(self.coord.widget_token_expired)
-        self.assertEqual(self.delays, [300, 60], "the window waits for the new tokens")
+        self.assertEqual(self.delays, [120, 60], "the window waits for the new tokens")
 
     async def test_a_good_read_closes_the_expired_window(self):
         self.coord.widget_token_expired = True
         self.answers = [{"odometer": {"total_mileage": 1}}]
         await self.poll()
         self.assertFalse(self.coord.widget_token_expired)
-        self.assertEqual(self.delays, [300])
+        self.assertEqual(self.delays, [120])
 
     async def test_new_evidence_arms_through_the_shared_closure(self):
         def merge(data):

@@ -92,7 +92,10 @@ def state_is_charging(state: Any) -> bool:
 
     The same two signals the coordinator's ``is_charging`` uses: the car's own
     ``charging_state`` 2, and non-zero ``interval.charge.power``, which catches
-    a charger the car has not admitted to yet (EVCC and friends).
+    a charger the car has not admitted to yet (EVCC and friends) - unless the
+    car's connector fields say there is no cable (``cable_ruled_out``) and the
+    frame shows no charging voltage either: the connector fields can be older
+    than the first power reading of a session.
     """
     if not isinstance(state, dict):
         return False
@@ -103,11 +106,38 @@ def state_is_charging(state: Any) -> bool:
     if isinstance(instant, dict) and _dig(instant, "charge", "charging_state") == 2:
         return True
     interval = content.get("interval")
+    voltage = _as_float(_dig(interval, "charge", "voltage"))
+    if (
+        isinstance(instant, dict)
+        and cable_ruled_out(_dig(instant, "charge"))
+        and not (voltage is not None and voltage > 0)
+    ):
+        return False
     if isinstance(interval, dict):
         power = _as_float(_dig(interval, "charge", "power"))
         if power is not None and power > 0:
             return True
     return False
+
+
+def cable_ruled_out(charge: Any) -> bool:
+    """Whether the car's own connector fields say no cable is in.
+
+    Interval charge power alone is not proof of a charge: a parked, unplugged
+    car can report a non-zero ``interval.charge.power`` (with voltage 0, gun
+    0, connector 7, state 15) while it is powered but not driven, and that
+    would otherwise read as charging for as long as it lasts. Mirrors ``charge_port.charge_cable_attached`` (this module is loaded by path
+    in the tests, so it cannot import it): only a car that reports a gun field
+    can rule a cable out, and a charging, connected or complete state always
+    means one is in.
+    """
+    if not isinstance(charge, dict) or charge.get("charge_gun_status") is None:
+        return False
+    if charge.get("charging_state") in (1, 2, 3):
+        return False
+    if charge.get("charge_gun_status") != 0:
+        return False
+    return charge.get("charge_connector_status") not in (1, 2, 3, 4, 5, 6)
 
 
 def charge_section(state: Any) -> dict:

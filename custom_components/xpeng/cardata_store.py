@@ -32,11 +32,12 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import time
 from contextlib import contextmanager
 from typing import Any, Iterable, Iterator, Sequence
 
 #: Bumped when a change needs new DDL. Existing files are migrated forward.
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 7
 
 #: Seconds a reader waits on a writer before giving up. A batch insert is small
 #: and frequent, so anything beyond this means a real problem worth raising.
@@ -70,13 +71,39 @@ CREATE TABLE IF NOT EXISTS samples (
     charging    INTEGER,
     plugged     INTEGER,
     shift       TEXT,
+    -- Parked-drain causes. NULL means the frame did not say, which is not the
+    -- same as "off"; the park analysis counts only what was reported.
+    xguard      INTEGER,
+    trunk_power INTEGER,
+    hvac        INTEGER,
+    hvac_kind   TEXT,
+    keep_warm   INTEGER,
     cabin_c     REAL,
     outside_c   REAL,
     tyre_fl     REAL,
     tyre_fr     REAL,
     tyre_rl     REAL,
     tyre_rr     REAL,
+    charge_usage_kwh REAL,
+    charge_added_range_km REAL,
+    charge_time_ms REAL,
     source      TEXT,
+    PRIMARY KEY (vin, ts)
+) WITHOUT ROWID;
+
+-- A wake is a full-state frame after a quiet gap: the car booted its telemetry
+-- after being asleep. ``source`` says whether this integration asked for it
+-- (the watchdog, a button, the active cadence) or the car woke on its own.
+CREATE TABLE IF NOT EXISTS wakes (
+    vin        TEXT NOT NULL,
+    ts         INTEGER NOT NULL,
+    kind       TEXT,
+    bytes      INTEGER,
+    soc        REAL,
+    mode       INTEGER,
+    source     TEXT,
+    query_kind TEXT,
+    gap_s      INTEGER,
     PRIMARY KEY (vin, ts)
 ) WITHOUT ROWID;
 
@@ -201,8 +228,10 @@ CREATE TABLE IF NOT EXISTS imports (
 
 SAMPLE_COLUMNS: tuple[str, ...] = (
     "vin", "ts", "soc", "range_km", "odometer_km", "speed_kmh", "power_kw",
-    "lat", "lon", "heading", "charging", "plugged", "shift", "cabin_c",
-    "outside_c", "tyre_fl", "tyre_fr", "tyre_rl", "tyre_rr", "source",
+    "lat", "lon", "heading", "charging", "plugged", "shift", "xguard",
+    "trunk_power", "hvac", "hvac_kind", "keep_warm", "cabin_c", "outside_c",
+    "tyre_fl", "tyre_fr", "tyre_rl", "tyre_rr",
+    "charge_usage_kwh", "charge_added_range_km", "charge_time_ms", "source",
 )
 
 
@@ -236,7 +265,21 @@ def init_db(conn: sqlite3.Connection) -> None:
     if version is not None and current < SCHEMA_VERSION:
         _upgrade(conn, current)
     _set_meta(conn, "schema_version", str(SCHEMA_VERSION))
+    # When wake recording began. Wakes are derived from the frame stream, not
+    # from the samples, so there is no row that dates the start; without this a
+    # store with no wakes in it looks like a store that cannot record them.
+    if _get_meta(conn, "wakes_since") is None:
+        _set_meta(conn, "wakes_since", str(int(time.time())))
     conn.commit()
+
+
+def _add_column(conn: sqlite3.Connection, statement: str) -> None:
+    try:
+        conn.execute(statement)
+    except sqlite3.OperationalError as err:
+        # A locked database must fail the upgrade, not end it one column short.
+        if "duplicate column" not in str(err):
+            raise
 
 
 def _upgrade(conn: sqlite3.Connection, from_version: int) -> None:
@@ -253,10 +296,7 @@ def _upgrade(conn: sqlite3.Connection, from_version: int) -> None:
             "ALTER TABLE trips ADD COLUMN origin TEXT NOT NULL DEFAULT 'live'",
             "ALTER TABLE charges ADD COLUMN origin TEXT NOT NULL DEFAULT 'live'",
         ):
-            try:
-                conn.execute(statement)
-            except sqlite3.OperationalError:
-                pass
+            _add_column(conn, statement)
     if from_version < 3:
         for statement in (
             "ALTER TABLE trips ADD COLUMN pack_temp_min REAL",
@@ -279,15 +319,30 @@ def _upgrade(conn: sqlite3.Connection, from_version: int) -> None:
             "ALTER TABLE charges ADD COLUMN implied_pack_kwh REAL",
             "ALTER TABLE imports ADD COLUMN archive INTEGER NOT NULL DEFAULT 0",
         ):
-            try:
-                conn.execute(statement)
-            except sqlite3.OperationalError:
-                pass
+            _add_column(conn, statement)
     if from_version < 4:
-        try:
-            conn.execute("ALTER TABLE trips ADD COLUMN track_source TEXT")
-        except sqlite3.OperationalError:
-            pass
+        _add_column(conn, "ALTER TABLE trips ADD COLUMN track_source TEXT")
+    if from_version < 5:
+        # Parked-drain causes. A store written before schema 5 keeps every row
+        # it had; the new columns stay NULL, which the analysis reads as "not
+        # reported" rather than "off".
+        for statement in (
+            "ALTER TABLE samples ADD COLUMN xguard INTEGER",
+            "ALTER TABLE samples ADD COLUMN trunk_power INTEGER",
+            "ALTER TABLE samples ADD COLUMN hvac INTEGER",
+            "ALTER TABLE samples ADD COLUMN hvac_kind TEXT",
+            "ALTER TABLE samples ADD COLUMN keep_warm INTEGER",
+        ):
+            _add_column(conn, statement)
+    if from_version < 7:
+        # The car's last-charge statistics. Schema 6 predates them; a database
+        # that reached 6 without this deploy still needs the columns.
+        for statement in (
+            "ALTER TABLE samples ADD COLUMN charge_usage_kwh REAL",
+            "ALTER TABLE samples ADD COLUMN charge_added_range_km REAL",
+            "ALTER TABLE samples ADD COLUMN charge_time_ms REAL",
+        ):
+            _add_column(conn, statement)
 
 
 @contextmanager
@@ -413,31 +468,152 @@ def newest_sample(conn: sqlite3.Connection, vin: str) -> int | None:
     return None if row is None or row["ts"] is None else int(row["ts"])
 
 
+def signals_since(conn: sqlite3.Connection, vin: str) -> int | None:
+    """First sample that carries a parked-drain cause signal.
+
+    The columns arrived in schema 5, so a store can hold months of drain data
+    with no cause data at all. The page says so instead of implying the causes
+    were off for all of it.
+    """
+    row = conn.execute(
+        "SELECT MIN(ts) AS ts FROM samples WHERE vin = ? AND ("
+        "xguard IS NOT NULL OR trunk_power IS NOT NULL OR hvac IS NOT NULL "
+        "OR keep_warm IS NOT NULL)",
+        (vin,),
+    ).fetchone()
+    return None if row is None or row["ts"] is None else int(row["ts"])
+
+
 def delete_samples_before(conn: sqlite3.Connection, vin: str, cutoff: int) -> int:
     before = conn.total_changes
     conn.execute("DELETE FROM samples WHERE vin = ? AND ts < ?", (vin, cutoff))
     return conn.total_changes - before
 
 
-def live_session_start(conn: sqlite3.Connection, vin: str, ts: int) -> int:
-    """*ts*, moved back to the start of any live trip or charge running across it.
+#: Wake rows, in insert order. Kept beside SAMPLE_COLUMNS so the two readers
+#: of a frame stay consistent.
+WAKE_COLUMNS: tuple[str, ...] = (
+    "vin", "ts", "kind", "bytes", "soc", "mode", "source", "query_kind", "gap_s",
+)
 
-    A rebuild that starts inside a session would derive a partial copy of it
-    under a new id, while the full row, starting before the window, survives.
+
+def insert_wakes(conn: sqlite3.Connection, rows: Iterable[dict[str, Any]]) -> int:
+    """Insert wake rows, ignoring a timestamp already held."""
+    values = [tuple(row.get(column) for column in WAKE_COLUMNS) for row in rows]
+    if not values:
+        return 0
+    before = conn.total_changes
+    conn.executemany(
+        f"INSERT OR IGNORE INTO wakes({', '.join(WAKE_COLUMNS)}) "
+        f"VALUES({', '.join('?' for _ in WAKE_COLUMNS)})",
+        values,
+    )
+    return conn.total_changes - before
+
+
+def wakes_between(
+    conn: sqlite3.Connection, vin: str, start: int, end: int
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM wakes WHERE vin = ? AND ts >= ? AND ts < ? ORDER BY ts",
+        (vin, start, end),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def wake_count(conn: sqlite3.Connection, vin: str) -> int:
+    row = conn.execute(
+        "SELECT COUNT(*) AS n FROM wakes WHERE vin = ?", (vin,)
+    ).fetchone()
+    return int(row["n"]) if row else 0
+
+
+def wake_tracking_since(conn: sqlite3.Connection, vin: str) -> int | None:
+    """When wake recording started for this store.
+
+    The install time, not the first wake: the first wake can arrive days later,
+    and using it would claim the hours before it were watched and found quiet.
     """
+    raw = get_meta(conn, "wakes_since")
+    try:
+        if raw:
+            return int(raw)
+    except ValueError:
+        pass
+    return oldest_wake(conn, vin)
+
+
+def last_wake(conn: sqlite3.Connection, vin: str) -> int | None:
+    row = conn.execute(
+        "SELECT MAX(ts) AS ts FROM wakes WHERE vin = ?", (vin,)
+    ).fetchone()
+    return None if row is None or row["ts"] is None else int(row["ts"])
+
+
+def oldest_wake(conn: sqlite3.Connection, vin: str) -> int | None:
+    row = conn.execute(
+        "SELECT MIN(ts) AS ts FROM wakes WHERE vin = ?", (vin,)
+    ).fetchone()
+    return None if row is None or row["ts"] is None else int(row["ts"])
+
+
+def delete_wakes_before(conn: sqlite3.Connection, vin: str, cutoff: int) -> int:
+    before = conn.total_changes
+    conn.execute("DELETE FROM wakes WHERE vin = ? AND ts < ?", (vin, cutoff))
+    return conn.total_changes - before
+
+
+def rebuild_start(
+    conn: sqlite3.Connection, vin: str, start: int, end: int
+) -> int:
+    """The earliest start a live rebuild must cover (issue #54).
+
+    ``replace_trips`` and ``replace_charges`` delete only rows whose *start* is
+    inside their window. A rebuild that starts inside a session would add a
+    partial copy under a new id while the full row stays, so the start moves back
+    to the earliest live row that runs across it, repeated until none does: a
+    charge can run across the start of the trip found first.
+
+    A measured export charge that ends at the start counts as well: the live
+    samples of that session go on a little longer, and would come back as a small
+    charge of their own.
+
+    A store already damaged this way holds overlapping live rows that no longer
+    touch the window; the earliest such pair is pulled into the rebuild too, when
+    the samples to rebuild it still exist.
+    """
+    earliest = int(start)
+    oldest = oldest_sample(conn, vin) or 0
+    for table in ("trips", "charges"):
+        before: list[tuple[int, int]] = []
+        reach = 0
+        for row in conn.execute(
+            f"SELECT started_at, ended_at FROM {table} WHERE vin = ? "
+            "AND origin = 'live' AND started_at >= ? AND started_at < ? "
+            "ORDER BY started_at",
+            (vin, oldest, end),
+        ):
+            started, ended = int(row["started_at"]), int(row["ended_at"])
+            if started < reach:
+                first = next(begin for begin, last in before if last > started)
+                earliest = min(earliest, first)
+                break
+            before.append((started, ended))
+            reach = max(reach, ended)
     while True:
         row = conn.execute(
-            "SELECT MIN(started_at) AS ts FROM ("
+            "SELECT MIN(started_at) AS started FROM ("
             " SELECT started_at FROM trips WHERE vin = ? AND origin = 'live'"
             " AND started_at < ? AND ended_at >= ?"
             " UNION ALL"
-            " SELECT started_at FROM charges WHERE vin = ? AND origin = 'live'"
-            " AND started_at < ? AND ended_at >= ?)",
-            (vin, ts, ts, vin, ts, ts),
+            " SELECT started_at FROM charges WHERE vin = ? AND started_at < ?"
+            " AND ended_at >= CASE origin WHEN 'live' THEN ? ELSE ? END)",
+            (vin, earliest, earliest, vin, earliest, earliest,
+             earliest - EXPORT_EDGE_SECONDS),
         ).fetchone()
-        if row["ts"] is None:
-            return ts
-        ts = int(row["ts"])
+        if row["started"] is None:
+            return earliest
+        earliest = int(row["started"])
 
 
 def replace_trips(
@@ -505,6 +681,21 @@ def replace_charges(
 ) -> int:
     points = points or {}
     ids = [charge["id"] for charge in charges]
+    # Issue #58: the owner's total for a charge lives in its ``cost`` column and
+    # must survive the live re-derivation, which deletes and re-inserts the rows.
+    # Carry it across by charge id before the old rows go (a saved 0 is a real
+    # value and is kept; None means "price it with the rate").
+    saved = {
+        row["id"]: (row["cost"], row["currency"])
+        for row in conn.execute(
+            "SELECT id, cost, currency FROM charges WHERE vin = ? AND origin = 'live' "
+            "AND cost IS NOT NULL AND started_at >= ? AND started_at < ?",
+            (vin, start, end),
+        ).fetchall()
+    }
+    for charge in charges:
+        if charge.get("cost") is None and charge["id"] in saved:
+            charge["cost"], charge["currency"] = saved[charge["id"]]
     conn.execute(
         "DELETE FROM charges WHERE vin = ? AND started_at >= ? AND started_at < ? "
         "AND origin = 'live'",
@@ -570,6 +761,153 @@ def upsert_export_trips(conn: sqlite3.Connection, rows: Sequence[dict[str, Any]]
         rows,
     )
     return len(rows)
+
+
+#: How much of a live charge its measured export may leave uncovered. The live
+#: row starts at the last parked sample before the charge, up to a quarter of an
+#: hour early, and joins sessions with a pause of that length.
+EXPORT_EDGE_SECONDS = 900
+
+
+def _overlap(a: Mapping[str, Any], b: Mapping[str, Any]) -> int:
+    return min(int(a["ended_at"]), int(b["ended_at"])) - max(
+        int(a["started_at"]), int(b["started_at"])
+    )
+
+
+def charge_superseded_by_export(
+    live: Mapping[str, Any], exports: Iterable[Mapping[str, Any]]
+) -> bool:
+    """True when measured export charges together cover a live charge's session.
+
+    The live recorder derives a charge from the app's state of charge, which can
+    lag or be recalibrated mid-session (a Tesla receipt can disagree with it by
+    a large factor). An XPENG export has the 1 Hz pack energy and charger input,
+    so for the same session it is the better row. A partial export - a charge
+    that straddles the export's cutoff - does not cover the live session.
+    """
+    live_start, live_end = int(live["started_at"]), int(live["ended_at"])
+    duration = live_end - live_start
+    if duration <= 0:
+        return False
+    covered, reach = 0, live_start
+    for export in sorted(exports, key=lambda row: int(row["started_at"])):
+        start = max(reach, int(export["started_at"]))
+        end = min(live_end, int(export["ended_at"]))
+        if end > start:
+            covered += end - start
+            reach = end
+    return (
+        covered >= duration / 2
+        and duration - covered <= max(0.1 * duration, EXPORT_EDGE_SECONDS)
+    )
+
+
+def export_charges_overlapping(
+    conn: sqlite3.Connection, vin: str, start: int, end: int
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM charges WHERE vin = ? AND origin = 'export' "
+        "AND started_at < ? AND ended_at > ?",
+        (vin, end, start),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def live_charge_between(
+    conn: sqlite3.Connection, vin: str, start: int, end: int
+) -> bool:
+    """Whether a live charge lies wholly inside the window."""
+    return conn.execute(
+        "SELECT 1 FROM charges WHERE vin = ? AND origin = 'live' "
+        "AND started_at >= ? AND ended_at <= ? LIMIT 1",
+        (vin, int(start), int(end)),
+    ).fetchone() is not None
+
+
+def settle_export_charges(
+    conn: sqlite3.Connection,
+    vin: str,
+    rows: Sequence[dict[str, Any]],
+    *,
+    tolerance: int,
+) -> tuple[list[dict[str, Any]], int]:
+    """The measured charges to store, after the rows they replace are deleted.
+
+    One charging session keeps one description. A rolling export can begin or end
+    in the middle of a session, so a stored measured charge stays when it is more
+    than *tolerance* longer than the new one. A live charge goes only when the
+    measured ones cover it; when they do not, it stays and they are left out. A
+    cost the owner saved moves to the row that replaces its charge.
+
+    Returns the rows to store and the number of live charges they replaced.
+    """
+    if not rows:
+        return [], 0
+    start = min(int(row["started_at"]) for row in rows) - tolerance
+    end = max(int(row["ended_at"]) for row in rows) + tolerance
+    stored = export_charges_overlapping(conn, vin, start, end)
+    live = [
+        dict(row)
+        for row in conn.execute(
+            "SELECT * FROM charges WHERE vin = ? AND origin = 'live' "
+            "AND started_at < ? AND ended_at > ?",
+            (vin, end, start),
+        )
+    ]
+
+    def same(old: Mapping[str, Any], new: Mapping[str, Any]) -> bool:
+        return (
+            _overlap(old, new) > 0
+            or abs(int(old["started_at"]) - int(new["started_at"])) <= tolerance
+        )
+
+    def seconds(row: Mapping[str, Any]) -> int:
+        return int(row["ended_at"]) - int(row["started_at"])
+
+    kept = [
+        row for row in rows
+        if not any(
+            same(old, row) and seconds(old) > seconds(row) + tolerance
+            for old in stored
+        )
+    ]
+    while True:
+        measured = kept + [
+            old for old in stored if not any(same(old, row) for row in kept)
+        ]
+        uncovered = [
+            charge for charge in live
+            if not charge_superseded_by_export(charge, measured)
+        ]
+        settled = [
+            row for row in kept
+            if not any(_overlap(charge, row) > 0 for charge in uncovered)
+        ]
+        if len(settled) == len(kept):
+            break
+        kept = settled
+
+    replaced_live = [
+        charge for charge in live
+        if charge not in uncovered and any(_overlap(charge, row) > 0 for row in kept)
+    ]
+    replaced = replaced_live + [
+        old for old in stored if any(same(old, row) for row in kept)
+    ]
+    for old in replaced:
+        if old["cost"] is None:
+            continue
+        heirs = [row for row in kept if same(old, row) and row["cost"] is None]
+        total = sum(float(row["energy_kwh"] or 0.0) for row in heirs)
+        for row in heirs:
+            share = float(row["energy_kwh"] or 0.0) / total if total else 1 / len(heirs)
+            row["cost"] = round(float(old["cost"]) * share, 2)
+            row["currency"] = old["currency"]
+    ids = [(old["id"],) for old in replaced]
+    conn.executemany("DELETE FROM charges WHERE id = ?", ids)
+    conn.executemany("DELETE FROM charge_points WHERE charge_id = ?", ids)
+    return kept, len(replaced_live)
 
 
 def upsert_export_charges(
@@ -640,6 +978,12 @@ def imports_recent(conn: sqlite3.Connection, limit: int = 20) -> list[dict[str, 
         "SELECT * FROM imports ORDER BY imported_at DESC LIMIT ?", (int(limit),)
     ).fetchall()
     return [dict(row) for row in rows]
+
+
+def imports_total(conn: sqlite3.Connection) -> int:
+    """Every import run ever recorded, so a capped list can say what it left out."""
+    row = conn.execute("SELECT COUNT(*) AS n FROM imports").fetchone()
+    return int(row["n"]) if row else 0
 
 
 def imported_trip_count(conn: sqlite3.Connection, vin: str) -> int:
@@ -845,6 +1189,32 @@ def charge(conn: sqlite3.Connection, vin: str, charge_id: str) -> dict[str, Any]
         "SELECT * FROM charges WHERE vin = ? AND id = ?", (vin, charge_id)
     ).fetchone()
     return None if row is None else dict(row)
+
+
+def set_charge_cost(
+    conn: sqlite3.Connection,
+    vin: str,
+    charge_id: str,
+    cost: float | None,
+    currency: str | None = None,
+) -> bool:
+    """Set (or clear) what one charge actually cost; True when the row exists.
+
+    Issue #58: public and free chargers do not match the flat household rate.
+    ``None`` clears the saved total, back to energy x the configured rate. The
+    live rebuild preserves the value by charge id (``replace_charges``).
+    """
+    if cost is None:
+        cursor = conn.execute(
+            "UPDATE charges SET cost = NULL, currency = NULL WHERE vin = ? AND id = ?",
+            (vin, charge_id),
+        )
+    else:
+        cursor = conn.execute(
+            "UPDATE charges SET cost = ?, currency = ? WHERE vin = ? AND id = ?",
+            (float(cost), currency, vin, charge_id),
+        )
+    return cursor.rowcount > 0
 
 
 def charge_points(conn: sqlite3.Connection, charge_id: str) -> list[dict[str, Any]]:

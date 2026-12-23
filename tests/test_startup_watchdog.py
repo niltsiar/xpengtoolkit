@@ -126,7 +126,7 @@ class IdentityIOTests(unittest.IsolatedAsyncioTestCase):
 
 ARM_FUNCTIONS = ("_motion_arm", "_force_upload", "_counts_today",
                  "_publish_force_upload_counts", "_save_watchdog_state", "_log_refusal",
-                 "_reconnect_and_query")
+                 "_rebuild_session", "_reconnect_and_query")
 POLICY_NAMES = (
     "ESCALATE_AFTER_SECONDS", "ESCALATE_BACKOFF_SECONDS", "MOTION_ESCALATE_AFTER_SECONDS",
     "MOTION_ESCALATE_BACKOFF_SECONDS", "MOTION_EVIDENCE_MAX_AGE_SECONDS",
@@ -185,7 +185,7 @@ def polling_sensors():
         module("custom_components")
         module(pkg, __path__=[str(_component.component_dir())])
         module(f"{pkg}.const", DOMAIN="xpeng", SENSOR_DESCRIPTIONS=(),
-               G6_REVERSE_SHIFT_CODE=3, XPengSensorEntityDescription=object)
+               G6_REVERSE_SHIFT_CODE=3, VEHICLE_MODES={}, XPengSensorEntityDescription=object)
         module(f"{pkg}.coordinator", XPengDataCoordinator=object)
         module(f"{pkg}.entity", XPengEntity=Entity)
         load(f"{pkg}.poll_status", "poll_status.py")
@@ -457,6 +457,15 @@ class TheForceUploadsAreCountedAndCapped(WatchdogHarness):
         self.assertEqual(len(saves), 2, "only the capped reasons are written to the store")
         self.assertEqual(sorted(saves[-1]), ["counts", "day", "last_escalation"])
 
+    async def test_every_reason_with_a_daily_cap_is_saved(self):
+        for reason in ("stall", "motion", "parked_lock", "charge_evidence"):
+            with self.subTest(reason=reason):
+                ns, calls, _clock = self.build()
+                await ns["_force_upload"](reason)
+                saved = [data for kind, data in
+                         (call for call in calls if call[0] == "save")]
+                self.assertEqual([data["counts"] for data in saved], [{reason: 1}])
+
     async def test_a_publish_that_did_not_go_out_is_not_counted(self):
         ns, calls, _ = self.build()
         ns["mqtt_client"].send_command = lambda *args: False
@@ -627,7 +636,7 @@ class TheForceUploadsAreCountedAndCapped(WatchdogHarness):
 
                 coordinator = SimpleNamespace(
                     is_charging=True, vehicle_parked=False, external_charging_hint=False,
-                    last_motion_at=0.0, last_odometer_advance_at=0.0,
+                    last_motion_at=0.0, last_odometer_advance_at=0.0, last_frame_at=None,
                     energy_data_age_seconds=lambda: energy_age, set_poll_status=lambda **kw: None)
                 coordinator.motion_evidence_recent = lambda seconds=900: bool(
                     newest := max(coordinator.last_motion_at, coordinator.last_odometer_advance_at)
@@ -637,6 +646,7 @@ class TheForceUploadsAreCountedAndCapped(WatchdogHarness):
                     coordinator=coordinator,
                     poll_status=SimpleNamespace(
                         query_interval_seconds=lambda *a: 60.0,
+                        force_upload_missed=lambda *a: None, FORCE_UPLOAD_MAX_MISSES=3,
                         is_active=lambda parked, charging, motion=False:
                             bool(charging) or parked is False or bool(motion)),
                     scan_interval=60, parked_scan_interval=3600,
@@ -716,7 +726,7 @@ class TheTripOf20261121(unittest.IsolatedAsyncioTestCase):
             _refresh_creds_sync=lambda *args: None,
             poll_status=SimpleNamespace(is_escalated=lambda *a, **k: False),
             widget_timer_state={"cancel": None, "stopped": False, "busy": False},
-            rest_scan_interval=300, widget_raw_sink=None,
+            widget_fallback_interval=120, widget_raw_sink=None,
             async_call_later=lambda hass, delay, action: delays.append(delay),
             _fetch_widget_state_sync=lambda *args: widgets.pop(0),
             is_token_expired_response=lambda data: False,
@@ -895,6 +905,14 @@ class ThePushedOdometerGoesThroughTheWatchdog(unittest.IsolatedAsyncioTestCase):
         self.clock["now"] += 60
         self.ns["watchdog_state"]["last_reconnect"] = self.clock["now"] - 700
 
+    async def test_the_recorder_learns_which_blocks_the_frame_carried(self):
+        data = self.eg._state(60, odo=29159)
+        data.update(has_drive_data=False, has_interval_charge_data=False)
+        self.assertTrue(self.coord.set_vehicle_data(data))
+        self.assertFalse(self.coord.last_frame_has_drive_data)
+        self.assertFalse(self.coord.last_frame_has_charge_power)
+        self.assertNotIn("has_interval_charge_data", self.coord.last_full_data)
+
     async def test_odometer_evidence_alone_reconnects_on_the_active_backoff(self):
         self.disconnect_after_a_p_frame(1)
         with self.assertLogs("xpeng.test", level="WARNING"):
@@ -935,6 +953,7 @@ class ThePushedOdometerGoesThroughTheWatchdog(unittest.IsolatedAsyncioTestCase):
 
         async def force(reason):
             self.uploads.append((self.minute(), reason))
+            self.coord.last_frame_at = self.clock["now"]
             return True
 
         self.ns["_force_upload"] = force

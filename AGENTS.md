@@ -34,6 +34,17 @@ in [`.cursor/rules/publish-identity.mdc`](.cursor/rules/publish-identity.mdc).
   companion app is versioned separately in `xpeng_renew/config.yaml`; a push touching
   `xpeng_renew/**` rebuilds its GHCR image automatically (`Renewal image` workflow).
 
+  **Attach the release ZIP to every release.** `hacs.json` sets `zip_release: true`
+  and `filename: xpeng.zip`, so the Marketplace and HACS install the integration from
+  that asset - and the Marketplace's download count is GitHub's `download_count` of
+  it. Build it with `python3 tools/build_release_zip.py --version 0.6.x` (writes
+  `dist/xpeng.zip`; fails if the manifest disagrees with the tag), then
+  `gh release create 0.6.x --title ... --notes-file <file> dist/xpeng.zip`. A release
+  without the asset cannot be installed once its tag's `hacs.json` says
+  `zip_release: true`. The zip must keep the integration files at its root
+  (the Marketplace extracts it into `custom_components/xpeng/`) and never contains
+  `__pycache__`, `*.pyc`, or certificate/token files.
+
   On this exFAT workspace `git add -A` occasionally misses the file you just wrote
   (git's stat cache cannot see the coarse mtime change). Re-run
   `git add custom_components/xpeng/manifest.json` explicitly and check
@@ -42,7 +53,7 @@ in [`.cursor/rules/publish-identity.mdc`](.cursor/rules/publish-identity.mdc).
   offer the update forever.
 - Translations: `translations/en.json` is the runtime source of truth and
   `strings.json` the reviewed copy; a test keeps them identical. Every other
-  `translations/<lang>.json` must carry the same 348 keys - run
+  `translations/<lang>.json` must carry the same keys - run
   `python3 tools/check_translations.py` after touching any of them, and
   `python3 tests/test_translations.py` (also part of the normal suite). Rules and
   the language list: `docs/TRANSLATIONS.md`.

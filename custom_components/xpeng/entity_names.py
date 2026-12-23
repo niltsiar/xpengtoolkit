@@ -90,6 +90,7 @@ ENGLISH_ENTITY_NAMES: dict[str, dict[str, str]] = {
         "iccid": "TBox ICCID",
         "weather": "Weather at vehicle",
         "polling_status": "Polling status",
+        "vehicle_activity": "Vehicle activity",
         "next_poll": "Next poll",
         "account": "Account",
         "driver_seat_ventilation": "Driver seat ventilation",

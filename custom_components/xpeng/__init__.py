@@ -1,6 +1,7 @@
 """The XPENG integration."""
 from __future__ import annotations
 
+import asyncio
 import functools
 import logging
 import os
@@ -10,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import CALLBACK_TYPE, HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.dispatcher import (
     async_dispatcher_connect,
     async_dispatcher_send,
@@ -1101,6 +1102,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             hass.async_add_executor_job(mqtt_client.send_query, vin)
 
     mqtt_client.set_state_callback(_on_vehicle_state)
+    # The park analysis counts a wake from a stub-answer as readily as from a
+    # long silence: a stub is the sleeping car's "nothing new", so a full state
+    # right after it is a wake even if the last frame was only minutes ago.
+    mqtt_client.set_stub_callback(coordinator.note_stub_answer)
+    # The activity state (issue #51) reads only the cloud's own empty answer
+    # (no instant, no interval) as "the car did not respond": the "nothing new
+    # to merge" stub above also comes from a car that is awake and answering.
+    mqtt_client.set_no_car_answer_callback(
+        lambda: hass.loop.call_soon_threadsafe(coordinator.note_activity_stub)
+    )
+    # The activity state (issue #51) counts force-uploads that go unanswered;
+    # requests are published from executor threads, so hop to the loop.
+    mqtt_client.set_request_callback(
+        lambda force: hass.loop.call_soon_threadsafe(
+            coordinator.note_activity_request, force
+        )
+    )
     # The REST fallback merge happens in the coordinator, so the client's own
     # partial-merge baseline has to be told about it - otherwise the next
     # charge-less partial re-broadcasts the pre-merge snapshot over it.
@@ -1358,6 +1376,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # Cleared as soon as data flows again, so each stall gets one cheap
         # reconnect before it is allowed to wake the car. See the tick below.
         "cloud_stall_reconnect_at": 0.0,
+        # Car-on poll state (see _awake_car_poll below).
+        "awake_poll_started": 0.0,
+        "awake_poll_last_send": 0.0,
+        "awake_poll_misses": 0,
+        "awake_poll_stopped_at": 0.0,
+        "awake_poll_stopped_by_cap": False,
+        "awake_poll_reason": None,
+        "awake_poll_ready": None,
     }
     watchdog_state["counts"] = counts_for_day(
         saved_watchdog.get("day"), saved_watchdog.get("counts"), watchdog_state["day"]
@@ -1378,6 +1404,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             parked_wakes_today=sum(counts.get(r, 0) for r in PARKED_WAKE_REASONS),
             motion_arms_today=counts.get("motion", 0),
             parked_lock_uploads_today=counts.get("parked_lock", 0),
+            car_on_uploads_today=counts.get("car_on", 0),
+            charge_evidence_uploads_today=counts.get("charge_evidence", 0),
             cloud_stall_uploads_today=counts.get("cloud_stall", 0),
         )
 
@@ -1422,8 +1450,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         Every force-upload goes through here, so the counts and the daily caps
         see all of them. The caller decides whether it is allowed; ``reason`` is
         one of ``cold_start``, ``stall``, ``cloud_stall``, ``motion``,
-        ``parked_lock``, ``active`` or ``user``. A publish that did not go out is
-        logged but not counted.
+        ``parked_lock``, ``charge_evidence``, ``car_on``, ``active`` or ``user``.
+        A publish that did not go out is logged but not counted.
         """
         sent = bool(
             await hass.async_add_executor_job(
@@ -1441,8 +1469,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             "Force upload: reason=%s sent=%s today=%s",
             reason, sent, sum(counts.values()),
         )
-        # `active` fires every minute of a drive and only counts: it is not
-        # worth a disk write.
+        # `active` and `car_on` fire every minute or faster and only count: they
+        # are not worth a disk write.
         if sent and reason in CAPPED_REASONS:
             await _save_watchdog_state()
         return sent
@@ -1650,6 +1678,39 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if now - query_timer_state["last_sent"] < min_gap:
             return
         query_timer_state["last_sent"] = now
+        if force:
+            missed = poll_status.force_upload_missed(
+                query_timer_state.get("last_force_upload"),
+                coordinator.last_frame_at,
+                now,
+            )
+            if missed is False:
+                query_timer_state["force_misses"] = 0
+            elif missed:
+                query_timer_state["force_misses"] = (
+                    query_timer_state.get("force_misses", 0) + 1
+                )
+            misses = query_timer_state.get("force_misses", 0)
+            if (
+                misses >= poll_status.FORCE_UPLOAD_MAX_MISSES
+                and now - query_timer_state["last_force_upload"]
+                < poll_status.FORCE_UPLOAD_RETRY_SECONDS
+            ):
+                # The verdict that made this tick active comes from a state
+                # the car has not refreshed through several wake requests, so
+                # stop waking it. A car that is awake answers few passive
+                # queries, so one force-upload per FORCE_UPLOAD_RETRY_SECONDS
+                # stays: a link that was down for minutes must not end the
+                # polling of a running charge.
+                if misses == poll_status.FORCE_UPLOAD_MAX_MISSES:
+                    _LOGGER.info(
+                        "Periodic query: %d force-uploads in a row went "
+                        "unanswered — asking passively until the car answers",
+                        misses,
+                    )
+                force = False
+            else:
+                query_timer_state["last_force_upload"] = now
         _LOGGER.debug(
             "Periodic query: kind=%s interval=%.0fs parked=%s charging=%s "
             "charging_hint=%s energy_age=%.0fs",
@@ -1675,6 +1736,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     cancel_timer = async_track_time_interval(
         hass, _send_periodic_query, timedelta(seconds=scan_interval)
     )
+    # Time alone moves the activity state too (a stub that nothing followed,
+    # motion evidence running out, a car gone quiet): re-derive it on a tick.
+    @callback
+    def _activity_tick(_now: Any) -> None:
+        coordinator.update_activity()
+
+    entry.async_on_unload(
+        async_track_time_interval(hass, _activity_tick, timedelta(seconds=30))
+    )
 
     # Seed the polling-status sensors with the two cadences and the timer's own
     # granularity. Static for the life of the entry, but published here rather
@@ -1686,10 +1756,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # Issue #34: `sensor.py` has always read this and nothing ever wrote it,
         # so the diagnostic said 0 however the entry was configured - a reporter
         # with "REST API polling is configured to 300 seconds" against a
-        # snapshot reading 0 could not tell a misconfiguration from a bug. It is
-        # also the interval the widget-only fallback poll runs at, which is the
-        # cadence being asked about when the fallback looks asleep. 0 when the
-        # REST tier is unavailable, because then nothing is polling.
+        # snapshot reading 0 could not tell a misconfiguration from a bug. The
+        # widget-only fallback poll runs at this interval or at 120 s, whichever
+        # is shorter. 0 when the REST tier is unavailable, because then nothing
+        # is polling.
         rest_interval_seconds=(int(rest_scan_interval) if api_available else 0),
         # The periodic timer sets its own `last_sent` to now at setup, so the
         # first query is a whole interval away - an hour, on a parked car.
@@ -2022,14 +2092,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     fast = coordinator.motion_suspected(MOTION_EVIDENCE_MAX_AGE_SECONDS)
                     widget_timer_state["cancel"] = async_call_later(
                         hass,
-                        min(rest_scan_interval, WIDGET_FAST_POLL_SECONDS)
+                        min(widget_fallback_interval, WIDGET_FAST_POLL_SECONDS)
                         if fast
-                        else rest_scan_interval,
+                        else widget_fallback_interval,
                         _poll_widget_fallback,
                     )
 
+        # The widget is the earliest sign of a drive the car does not push. It
+        # is a cloud read that cannot wake the car, made only while the push
+        # stream is stale, so poll it at most every 2 min.
+        widget_fallback_interval = min(int(rest_scan_interval), 120)
         widget_timer_state["cancel"] = async_call_later(
-            hass, rest_scan_interval, _poll_widget_fallback
+            hass, widget_fallback_interval, _poll_widget_fallback
         )
 
         async def _on_tokens_updated() -> None:
@@ -2070,6 +2144,198 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # never wake the car — so it is NOT gated on parked/charging state.
     # "Don't wake the car" is enforced by the no-scheduled-cmd_type:2 rule and
     # the adaptive query cadence above, not here.
+    # While the car is awake - switched on, running its climate, or just
+    # unlocked - but the push stream is quiet (it stops shortly after shifting
+    # to P, and a parked car often pushes nothing at all), ask for a full state
+    # about every minute, or every 20 s once it is on in P. The car is awake, so this wakes nothing, and the first reply
+    # after someone gets in shows the car switched on: that is the earliest a
+    # drive can be seen. The poll ends when the car is off, locked and its
+    # climate is off (the car does not reliably push that itself), after
+    # AWAKE_POLL_MAX_MISSES unanswered requests, after AWAKE_POLL_MAX_SECONDS, or
+    # when the car has sent nothing for ACTIVE_ENERGY_MAX_AGE_SECONDS.
+    AWAKE_POLL_MAX_SECONDS = 3600
+    AWAKE_POLL_MAX_MISSES = 2
+    # The poll is checked every AWAKE_POLL_TICK_SECONDS. Waiting for the car to
+    # be switched on, it asks about once a minute: AWAKE_POLL_INTERVAL_SECONDS
+    # after the last request, and only if nothing new has come for
+    # AWAKE_POLL_QUIET_SECONDS. Once the car is on and in P, the next thing to
+    # see is the shift into gear, which the car often does not push: it asks
+    # every ~20 s then, measured against the last frame that carried the gear.
+    AWAKE_POLL_TICK_SECONDS = 10
+    AWAKE_POLL_INTERVAL_SECONDS = 55
+    AWAKE_POLL_QUIET_SECONDS = 45
+    AWAKE_POLL_READY_INTERVAL_SECONDS = 15
+    AWAKE_POLL_READY_QUIET_SECONDS = 10
+    # Unlocking is a moment, not a state: a car left unlocked at home must not
+    # be kept awake by this poll, so only a recent locked -> unlocked counts.
+    AWAKE_UNLOCK_WINDOW_SECONDS = 600
+    # A session this old, that has delivered nothing for as long, is rebuilt
+    # before the first request of an episode, so the answer is not lost in a
+    # wedged fan-out.
+    AWAKE_POLL_RECONNECT_AFTER_SECONDS = 600
+    presence_state: dict[str, Any] = {"lock": None, "unlocked_at": 0.0, "reason": None}
+
+    def _car_reported_recently(now: float) -> bool:
+        return (
+            now - max(mqtt_client.car_report_ts, coordinator.widget_awake_at)
+            <= ACTIVE_ENERGY_MAX_AGE_SECONDS
+        )
+
+    def _awake_reason(now: float) -> str | None:
+        # The held state can say "on", "climate on" or "unlocked" for hours after
+        # the car went to sleep, and a force-upload would then wake it.
+        if not _car_reported_recently(now):
+            return None
+        if mqtt_client.car_power_on:
+            return "the car is switched on"
+        data = coordinator.data if isinstance(coordinator.data, dict) else {}
+        instant = (data.get("msg_content") or {}).get("instant") or {}
+        hvac = instant.get("hvac") if isinstance(instant.get("hvac"), dict) else {}
+        if hvac.get("hvac_on") == 1:
+            return "the climate is on"
+        door = instant.get("door") if isinstance(instant.get("door"), dict) else {}
+        if (
+            door.get("driver_door_lock_st") == 0
+            and now - presence_state["unlocked_at"] < AWAKE_UNLOCK_WINDOW_SECONDS
+        ):
+            return "the car was just unlocked"
+        return None
+
+    async def _reconnect_for_awake_poll(reason: str) -> None:
+        if await _rebuild_session(f"car-on poll: {reason}"):
+            # Let the rebuilt session finish subscribing before the request.
+            await asyncio.sleep(3)
+
+    async def _awake_car_poll() -> None:
+        now = time.time()
+        st = watchdog_state
+        reason = _awake_reason(now)
+        report_ts = mqtt_client.car_power_report_ts
+        if mqtt_client.car_power_on:
+            # Switched on: the gear is what tells a drive, and the door, seat
+            # and window partials a car in P streams say nothing about it.
+            stale = now - mqtt_client.drive_report_ts
+        else:
+            # Waiting for the car to be switched on: only a frame carrying the
+            # power block can show that. A pre-heating car streams climate-only
+            # partials every few seconds, which must not hold the poll off.
+            stale = now - report_ts
+        ready = bool(mqtt_client.car_power_on) and coordinator.vehicle_parked is not False
+        if ready:
+            interval = AWAKE_POLL_READY_INTERVAL_SECONDS
+            quiet = AWAKE_POLL_READY_QUIET_SECONDS
+        else:
+            interval = AWAKE_POLL_INTERVAL_SECONDS
+            quiet = AWAKE_POLL_QUIET_SECONDS
+        if reason and st["awake_poll_last_send"]:
+            if now - st["awake_poll_last_send"] < interval:
+                return
+            if report_ts >= st["awake_poll_last_send"]:
+                st["awake_poll_misses"] = 0
+            else:
+                st["awake_poll_misses"] += 1
+        if (
+            reason
+            and now - query_timer_state.get("last_force_upload", 0.0) < interval
+        ):
+            # The periodic query asked for a full state within this poll's own
+            # interval: it force-uploads every minute while driving or
+            # charging, so asking again on top only doubles the answers.
+            return
+        if not reason:
+            if st["awake_poll_started"]:
+                _LOGGER.info(
+                    "Car-on poll: nothing says the car is awake any more "
+                    "— stopping after %.0fmin",
+                    (now - st["awake_poll_started"]) / 60,
+                )
+            st["awake_poll_started"] = 0.0
+            st["awake_poll_last_send"] = 0.0
+            st["awake_poll_misses"] = 0
+            if _car_reported_recently(now):
+                # Only the car's own "off" ends a stop. Silence does not: the
+                # next hourly answer would start another hour of requests.
+                st["awake_poll_stopped_at"] = 0.0
+            st["awake_poll_reason"] = None
+            st["awake_poll_ready"] = None
+            return
+        if st["awake_poll_stopped_at"]:
+            # Stopped for this episode. After unanswered requests, a newer
+            # report from the car starts a new one: it is awake again. After
+            # the cap, the car is still in the state the hour was spent on,
+            # and every routine answer (the periodic query's, while charging)
+            # is a newer report: only a change in power, climate, gear or mode
+            # starts a new episode, or the cap would last a minute.
+            since = (
+                mqtt_client.power_changed_ts
+                if st["awake_poll_stopped_by_cap"] else report_ts
+            )
+            if since <= st["awake_poll_stopped_at"]:
+                return
+            st["awake_poll_stopped_at"] = 0.0
+            st["awake_poll_started"] = 0.0
+            st["awake_poll_misses"] = 0
+        if stale < quiet:
+            # Data is flowing (driving, or the last request was answered
+            # recently enough); nothing to ask for this tick. The car pushing
+            # by itself also ends the current poll episode, so the 60 min cap
+            # counts quiet time, not a drive in between.
+            if st["awake_poll_started"] and not st["awake_poll_last_send"]:
+                st["awake_poll_started"] = 0.0
+            st["awake_poll_last_send"] = 0.0
+            return
+        stop = None
+        capped = False
+        if st["awake_poll_misses"] >= AWAKE_POLL_MAX_MISSES:
+            stop = f"{AWAKE_POLL_MAX_MISSES} requests in a row went unanswered"
+        elif (
+            st["awake_poll_started"]
+            and now - st["awake_poll_started"] >= AWAKE_POLL_MAX_SECONDS
+        ):
+            stop = f"the {AWAKE_POLL_MAX_SECONDS / 60:.0f}min cap was reached"
+            capped = True
+        if stop:
+            _LOGGER.info(
+                "Car-on poll: stopping — %s (last seen: %s)", stop, reason,
+            )
+            st["awake_poll_stopped_at"] = now
+            st["awake_poll_stopped_by_cap"] = capped
+            st["awake_poll_last_send"] = 0.0
+            return
+        if not mqtt_client.connected or not coordinator.command_policy.can_wake():
+            return
+        if not st["awake_poll_started"]:
+            st["awake_poll_started"] = now
+            st["awake_poll_reason"] = reason
+            st["awake_poll_ready"] = ready
+            _LOGGER.info(
+                "Car-on poll: %s but the stream is quiet (%.0fs) — requesting "
+                "a full state every %s", reason, stale,
+                "20s until it is in gear" if ready else "minute",
+            )
+            if (
+                now - st["last_reconnect"] >= AWAKE_POLL_RECONNECT_AFTER_SECONDS
+                and now - mqtt_client.last_msg_ts
+                >= AWAKE_POLL_RECONNECT_AFTER_SECONDS
+            ):
+                await _reconnect_for_awake_poll(reason)
+        else:
+            if reason != st.get("awake_poll_reason"):
+                _LOGGER.info("Car-on poll: now %s", reason)
+                st["awake_poll_reason"] = reason
+            if ready != st.get("awake_poll_ready"):
+                _LOGGER.info(
+                    "Car-on poll: %s", "the car is on in P — asking every 20s"
+                    if ready else "back to once a minute",
+                )
+                st["awake_poll_ready"] = ready
+            _LOGGER.debug(
+                "Car-on poll: requesting a full state (%.0fs quiet, %.0fmin "
+                "into the poll)", stale, (now - st["awake_poll_started"]) / 60,
+            )
+        st["awake_poll_last_send"] = time.time()
+        await _force_upload("car_on")
+
     SILENCE_THRESHOLD = 300  # silence this long with socket up → suspect stuck
     # Charging, driving, or recent motion evidence: the car is awake, so
     # reconnects are cheap.
@@ -2082,8 +2348,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # is why 30 minutes here costs the car nothing at all.
     PARKED_RECONNECT_BACKOFF = 1800
 
-    async def _reconnect_and_query(reason: str) -> None:
-        """Rebuild the MQTT session and send a passive query (cloud-side only)."""
+    async def _rebuild_session(reason: str) -> bool:
+        """Mint a credential and rebuild the MQTT session (cloud-side only)."""
         watchdog_state["last_reconnect"] = time.time()
         # Mint before tearing down. The resubscribe is what unsticks the
         # cloud fan-out, so the reconnect has to happen — but the rebuilt
@@ -2116,11 +2382,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             _record_credential_failure(
                 refresh_state, f"pre-reconnect credential mint failed: {err}"
             )
+        return bool(await hass.async_add_executor_job(mqtt_client.reconnect, reason))
+
+    async def _reconnect_and_query(reason: str) -> None:
+        """Rebuild the MQTT session and send a passive query (cloud-side only)."""
         try:
-            did = await hass.async_add_executor_job(
-                mqtt_client.reconnect, reason
-            )
-            if did:
+            if await _rebuild_session(reason):
                 # Kick a query so we know whether the fresh session is receiving
                 await hass.async_add_executor_job(mqtt_client.send_query, vin)
         except Exception:
@@ -2484,9 +2751,111 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # data arrives; staleness only clears when a message carries something.
         await _motion_arm("watchdog", reconnected=reconnected)
 
-    cancel_watchdog = async_track_time_interval(
-        hass, _silence_watchdog, timedelta(seconds=60),
+    # One watchdog, car-on or charge-evidence run at a time: each can rebuild the
+    # session. The motion arm of the widget poll never does, so it needs no lock.
+    watchdog_lock = asyncio.Lock()
+
+    async def _silence_watchdog_locked(_now: Any) -> None:
+        if watchdog_lock.locked():
+            return
+        async with watchdog_lock:
+            await _silence_watchdog(_now)
+
+    # A battery gaining charge while the car says nothing: one full state, so
+    # is_charging can take over the cadence. At most once per
+    # CHARGE_EVIDENCE_MIN_GAP_SECONDS: a wallbox that pauses and resumes on the
+    # hour must be caught again within one widget step, and a SOC that
+    # flickers by a percent costs at most one request per gap.
+    CHARGE_EVIDENCE_MIN_GAP_SECONDS = 600
+    charge_evidence_state = {"last_sent": 0.0}
+
+    async def _charge_evidence_query() -> None:
+        now = time.time()
+        if now - charge_evidence_state["last_sent"] < CHARGE_EVIDENCE_MIN_GAP_SECONDS:
+            return
+        if coordinator.is_charging:
+            return
+        if not mqtt_client.connected or not coordinator.command_policy.can_wake():
+            return
+        counts = _counts_today()
+        if not daily_cap_allows("charge_evidence", counts):
+            _log_refusal(
+                "charge_evidence", "cap",
+                f"{counts.get('charge_evidence', 0)} charge-evidence uploads today",
+            )
+            return
+        charge_evidence_state["last_sent"] = now
+        if (
+            now - watchdog_state["last_reconnect"] >= AWAKE_POLL_RECONNECT_AFTER_SECONDS
+            and now - mqtt_client.last_msg_ts >= AWAKE_POLL_RECONNECT_AFTER_SECONDS
+        ):
+            await _reconnect_for_awake_poll("the battery is gaining charge")
+        await _force_upload("charge_evidence")
+
+    async def _charge_evidence_query_locked() -> None:
+        async with watchdog_lock:
+            try:
+                await _charge_evidence_query()
+            except Exception:
+                _LOGGER.exception("Charge-evidence query failed")
+
+    def _on_charge_evidence() -> None:
+        hass.loop.call_soon_threadsafe(
+            lambda: hass.async_create_task(_charge_evidence_query_locked())
+        )
+
+    coordinator.on_charge_evidence = _on_charge_evidence
+
+    async def _awake_car_poll_locked() -> None:
+        # Not while the auth-failure handler is rebuilding the client.
+        if watchdog_lock.locked() or refresh_state.get("refreshing"):
+            return
+        async with watchdog_lock:
+            try:
+                await _awake_car_poll()
+            except Exception:
+                _LOGGER.exception("Car-on poll failed")
+
+    def _on_vehicle_update() -> None:
+        # Any update - MQTT, a command reply, the REST widget - may be the first
+        # sign that someone is at the car. Act on it now, not at the next tick.
+        try:
+            now = time.time()
+            data = coordinator.data if isinstance(coordinator.data, dict) else {}
+            door = ((data.get("msg_content") or {}).get("instant") or {}).get("door")
+            lock = door.get("driver_door_lock_st") if isinstance(door, dict) else None
+            if coordinator.state_is_restored:
+                # A cached lock can be hours old: no baseline for an unlock.
+                lock = None
+            if presence_state["lock"] == 1 and lock == 0:
+                presence_state["unlocked_at"] = now
+            if lock in (0, 1):
+                presence_state["lock"] = lock
+            reason = _awake_reason(now)
+            if reason and reason != presence_state["reason"]:
+                _LOGGER.debug("Car-on poll: %s — checking now", reason)
+                hass.async_create_task(_awake_car_poll_locked())
+            presence_state["reason"] = reason
+        except Exception:  # noqa: BLE001 - a listener must never raise
+            _LOGGER.debug("Vehicle-update hook failed", exc_info=True)
+
+    unsub_vehicle_update = coordinator.async_add_listener(_on_vehicle_update)
+
+    cancel_watchdog_timer = async_track_time_interval(
+        hass, _silence_watchdog_locked, timedelta(seconds=60),
     )
+
+    async def _awake_poll_tick(_now: Any) -> None:
+        await _awake_car_poll_locked()
+
+    cancel_awake_poll_timer = async_track_time_interval(
+        hass, _awake_poll_tick, timedelta(seconds=AWAKE_POLL_TICK_SECONDS),
+    )
+
+    def cancel_watchdog() -> None:
+        cancel_watchdog_timer()
+        cancel_awake_poll_timer()
+        unsub_vehicle_update()
 
     # 7. Store for unload
     #

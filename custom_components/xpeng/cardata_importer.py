@@ -7,10 +7,11 @@ same rows the recorder writes.
 
 Two rules shape everything:
 
-* **Live data wins.** A ZIP that overlaps the locally recorded period is not
-  imported over it. Every export row whose end is after the oldest local sample
-  is skipped, so a backfill only fills the gap before recording began and can
-  never duplicate or overwrite a drive the car actually reported to us.
+* **Live drives win.** Every export trip and archive row whose end is after the
+  oldest local sample is skipped, so a backfill only fills the gap before
+  recording began and can never duplicate or overwrite a drive the car actually
+  reported to us. Charges are the other way round: a measured charge replaces
+  the live estimate it covers.
 * **The file is read twice, not held twice.** The parser streams one zip member
   at a time; the 23 MB archive is opened for trips and again for charges rather
   than loaded into memory beside the integration.
@@ -232,12 +233,12 @@ def _before_live(row: dict[str, Any], live_since: int | None) -> bool:
 
 
 def _remove_near(
-    conn, table: str, vin: str, started_at: int, tolerance: int = DUPLICATE_WINDOW_SECONDS
+    conn, vin: str, started_at: int, tolerance: int = DUPLICATE_WINDOW_SECONDS
 ) -> None:
-    """Drop an export row that describes the same event within *tolerance*."""
+    """Drop an export trip that describes the same drive within *tolerance*."""
     conn.execute(
-        f"DELETE FROM {table} WHERE vin = ? AND origin = 'export' "
-        f"AND ABS(started_at - ?) <= ?",
+        "DELETE FROM trips WHERE vin = ? AND origin = 'export' "
+        "AND ABS(started_at - ?) <= ?",
         (vin, int(started_at), int(tolerance)),
     )
 
@@ -302,7 +303,7 @@ def import_zip(
             elif not _before_live(row, live_since):
                 skipped += 1
             else:
-                _remove_near(conn, "trips", vin, row["started_at"])
+                _remove_near(conn, vin, row["started_at"])
                 trip_rows.append(row)
 
         charge_rows: list[dict[str, Any]] = []
@@ -311,17 +312,28 @@ def import_zip(
             row = charge_row(charge, vin)
             if row is None:
                 skipped += 1
-            elif not _before_live(row, live_since):
-                skipped += 1
             elif float(row["energy_kwh"] or 0.0) < MIN_IMPORT_CHARGE_KWH:
                 skipped += 1
             else:
-                _remove_near(conn, "charges", vin, row["started_at"])
+                # A measured charge imported after a live session is better
+                # than the app's lagging state of charge, so it supersedes the
+                # live row instead of being skipped at the live boundary.
                 charge_rows.append(row)
                 curves[row["id"]] = charge_curve(charge, row)
 
+        parsed = len(charge_rows)
+        charge_rows, superseded = cardata_store.settle_export_charges(
+            conn, vin, charge_rows, tolerance=DUPLICATE_WINDOW_SECONDS
+        )
+        skipped += parsed - len(charge_rows)
+        curves = {row["id"]: curves[row["id"]] for row in charge_rows}
         cardata_store.upsert_export_trips(conn, trip_rows)
         cardata_store.upsert_export_charges(conn, charge_rows, curves)
+        if superseded:
+            _LOGGER.info(
+                "XPENG cardata: %s measured export charge(s) replaced live estimates",
+                superseded,
+            )
         # Release the write transaction before the archive pass: that pass
         # streams a 500 MB CSV and must not hold the recorder's writer out.
         conn.commit()
@@ -681,13 +693,19 @@ class CardataImporter:
         pending = 0
         try:
             with cardata_store.opened(self.store_path) as conn:
-                history = cardata_store.imports_recent(conn, 10)
+                # The history is a list of import runs, newest run first. It used
+                # to be capped at 10, which showed only the last batch - in one
+                # real folder that was nine September files and hid October to
+                # December behind them.
+                history = cardata_store.imports_recent(conn, 50)
+                imports_total = cardata_store.imports_total(conn)
                 imported_trips = cardata_store.imported_trip_count(conn, self.vin)
                 imported_charges = cardata_store.imported_charge_count(conn, self.vin)
                 archive_samples = cardata_store.export_sample_count(conn, self.vin)
                 gps_tracks = cardata_store.gps_track_count(conn, self.vin)
         except Exception:  # noqa: BLE001 - status must not raise
-            history, imported_trips, imported_charges, archive_samples = [], 0, 0, 0
+            history, imports_total = [], 0
+            imported_trips, imported_charges, archive_samples = 0, 0, 0
             gps_tracks = 0
         try:
             pending = len(self._pending_files())
@@ -718,6 +736,7 @@ class CardataImporter:
             "last_error": self._last_error,
             "directory": self.directory,
             "history": history,
+            "imports": imports_total,
         }
 
     # internals
@@ -815,13 +834,15 @@ class CardataImporter:
     def _pull_adds_nothing(self, conn, end: int) -> bool:
         """Whether an export whose window ends at *end* adds no row.
 
-        The import cuts every row from the oldest live sample on, so a window
-        that starts after it adds nothing. Otherwise the part before live start
-        must be mostly archived, its own last day included: a new daily export
-        exists to add exactly that day.
+        From the oldest live sample on, an import can only replace a live charge
+        with its measured one, so a window adds something there when it holds
+        such a charge. The part before live start must be mostly archived, its
+        own last day included: a new daily export exists to add exactly that day.
         """
         window = self.COVERAGE_DAYS * 86400
         live = cardata_store.oldest_sample(conn, self.vin)
+        if cardata_store.live_charge_between(conn, self.vin, end - window, end):
+            return False
         if live is not None and end - window >= live:
             return True
         limit = end if live is None else min(end, live)
