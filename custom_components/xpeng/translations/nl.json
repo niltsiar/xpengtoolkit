@@ -754,7 +754,11 @@
         },
         "error": {
           "pair_refused": "XPENG weigert dit tokenpaar omdat de aanmelding is verlopen. Er is niets gewijzigd. Voer de onboardingtool opnieuw uit en importeer de twee nieuwe bestanden.",
-          "vin_mismatch": "Het tokenpaar hoort bij een ander voertuig dan deze vermelding. Importeer het in de vermelding van de VIN van het paar."
+          "vin_mismatch": "Het tokenpaar hoort bij een ander voertuig dan deze vermelding. Importeer het in de vermelding van de VIN van het paar.",
+          "invalid_tokens": "Er ontbreekt iets verplichts in de tokengegevens: ze moeten accessToken bevatten, en ofwel een mqttAccount-clientId ofwel een uid. Voer de onboardingtool opnieuw uit en gebruik de bestanden uit diezelfde run.",
+          "invalid_tokens_path": "Kon dat pad naar xpeng_tokens.json niet lezen op de Home Assistant-host. Controleer het pad, of plak in plaats daarvan de bestandsinhoud.",
+          "invalid_tenant": "Er ontbreekt iets verplichts in de tenantgegevens: ze moeten deviceId en een niet-lege keys-pool bevatten, en elke sleutel moet base64 zijn in de indeling die de onboardingtool schrijft. Voer de onboardingtool opnieuw uit en gebruik het tenantbestand uit diezelfde run - de tokens en de tenant vormen een gekoppeld paar.",
+          "invalid_tenant_path": "Kon dat pad naar xpeng_tenant.json niet lezen op de Home Assistant-host. Controleer het pad, of plak in plaats daarvan de bestandsinhoud."
         }
       }
     },
@@ -782,7 +786,11 @@
         },
         "error": {
           "pair_refused": "XPENG weigert dit tokenpaar omdat de aanmelding is verlopen. Er is niets gewijzigd. Voer de onboardingtool opnieuw uit en importeer de twee nieuwe bestanden.",
-          "vin_mismatch": "Het tokenpaar hoort bij een ander voertuig dan deze vermelding. Importeer het in de vermelding van de VIN van het paar."
+          "vin_mismatch": "Het tokenpaar hoort bij een ander voertuig dan deze vermelding. Importeer het in de vermelding van de VIN van het paar.",
+          "invalid_tokens": "Er ontbreekt iets verplichts in de tokengegevens: ze moeten accessToken bevatten, en ofwel een mqttAccount-clientId ofwel een uid. Voer de onboardingtool opnieuw uit en gebruik de bestanden uit diezelfde run.",
+          "invalid_tokens_path": "Kon dat pad naar xpeng_tokens.json niet lezen op de Home Assistant-host. Controleer het pad, of plak in plaats daarvan de bestandsinhoud.",
+          "invalid_tenant": "Er ontbreekt iets verplichts in de tenantgegevens: ze moeten deviceId en een niet-lege keys-pool bevatten, en elke sleutel moet base64 zijn in de indeling die de onboardingtool schrijft. Voer de onboardingtool opnieuw uit en gebruik het tenantbestand uit diezelfde run - de tokens en de tenant vormen een gekoppeld paar.",
+          "invalid_tenant_path": "Kon dat pad naar xpeng_tenant.json niet lezen op de Home Assistant-host. Controleer het pad, of plak in plaats daarvan de bestandsinhoud."
         }
       }
     }

@@ -383,6 +383,11 @@ class ChargingTests(unittest.IsolatedAsyncioTestCase):
             }
         }
         self.assertTrue(e.is_on)
+        # The same power without a cable and without a voltage is a stale value.
+        c.data["msg_content"]["instant"]["charge"].update(
+            charge_gun_status=0, charge_connector_status=7
+        )
+        self.assertFalse(e.is_on)
         send.return_value = None
         with self.assertRaises(Error):
             await e.async_turn_off()

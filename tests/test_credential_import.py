@@ -125,6 +125,15 @@ class ImportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entry.data["login_tokens"]["accessToken"], "renewed")
         self.assertEqual(entry.data["login_tokens"]["vin"], rc.VIN)
 
+    async def test_files_that_do_not_belong_together_change_nothing(self):
+        # The keys of the tenant do not open the tokens.
+        self.mint.side_effect = KeyError("key index 9 not in tenant key pool")
+        await self.refused("invalid_tenant", rc.Hass(rc.entry()), **pair())
+        entry = rc.entry()
+        for show in (self.import_form, self.repair):
+            form = await show(rc.Hass(entry), entry, pair())
+            self.assertEqual(form["errors"], {"base": "invalid_tenant"})
+
     async def test_a_renewed_pair_is_kept_when_xpeng_does_not_answer_the_mint(self):
         # The renewal spent the refresh token of the file.
         self.mint.side_effect = [

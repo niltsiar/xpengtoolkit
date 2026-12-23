@@ -457,12 +457,17 @@ def _test_pair_sync(
         raise _TokenImportError(
             "pair_refused", f"XPENG refuses the pair ({err})"
         ) from None
-    except Exception as err:  # noqa: BLE001 - only a refusal blocks an import
+    except OSError as err:
         _LOGGER.warning(
             "XPENG did not answer the test of the imported pair (%s)",
             type(err).__name__,
         )
         return renewed
+    except Exception as err:  # noqa: BLE001 - whatever the files did not allow
+        raise _TokenImportError(
+            "invalid_tenant",
+            f"the tokens and the tenant do not work together ({type(err).__name__})",
+        ) from None
     if not account.get("password"):
         return False
     tokens["mqttAccount"] = {**account, "tested": True}

@@ -754,7 +754,11 @@
         },
         "error": {
           "pair_refused": "XPENG lehnt dieses Token-Paar ab, weil seine Anmeldung abgelaufen ist. Es wurde nichts geändert. Führe das Onboarding-Tool erneut aus und importiere die beiden neuen Dateien.",
-          "vin_mismatch": "Das Token-Paar gehört zu einem anderen Fahrzeug als dieser Eintrag. Importiere es stattdessen in den Eintrag der VIN des Paars."
+          "vin_mismatch": "Das Token-Paar gehört zu einem anderen Fahrzeug als dieser Eintrag. Importiere es stattdessen in den Eintrag der VIN des Paars.",
+          "invalid_tokens": "In den Token-Daten fehlt etwas Erforderliches: Sie müssen accessToken enthalten sowie entweder eine mqttAccount-clientId oder eine uid. Führe das Onboarding-Tool erneut aus und verwende die Dateien aus demselben Lauf.",
+          "invalid_tokens_path": "Der Pfad zur xpeng_tokens.json konnte auf dem Home-Assistant-Host nicht gelesen werden. Prüfe den Pfad oder füge stattdessen den Dateiinhalt ein.",
+          "invalid_tenant": "In den Tenant-Daten fehlt etwas Erforderliches: Sie müssen deviceId und einen nicht leeren Keys-Pool enthalten, und jeder Schlüssel muss Base64 in dem Format sein, das das Onboarding-Tool schreibt. Führe das Onboarding-Tool erneut aus und verwende die Tenant-Datei aus demselben Lauf - Tokens und Tenant gehören zusammen.",
+          "invalid_tenant_path": "Der Pfad zur xpeng_tenant.json konnte auf dem Home-Assistant-Host nicht gelesen werden. Prüfe den Pfad oder füge stattdessen den Dateiinhalt ein."
         }
       }
     },
@@ -782,7 +786,11 @@
         },
         "error": {
           "pair_refused": "XPENG lehnt dieses Token-Paar ab, weil seine Anmeldung abgelaufen ist. Es wurde nichts geändert. Führe das Onboarding-Tool erneut aus und importiere die beiden neuen Dateien.",
-          "vin_mismatch": "Das Token-Paar gehört zu einem anderen Fahrzeug als dieser Eintrag. Importiere es stattdessen in den Eintrag der VIN des Paars."
+          "vin_mismatch": "Das Token-Paar gehört zu einem anderen Fahrzeug als dieser Eintrag. Importiere es stattdessen in den Eintrag der VIN des Paars.",
+          "invalid_tokens": "In den Token-Daten fehlt etwas Erforderliches: Sie müssen accessToken enthalten sowie entweder eine mqttAccount-clientId oder eine uid. Führe das Onboarding-Tool erneut aus und verwende die Dateien aus demselben Lauf.",
+          "invalid_tokens_path": "Der Pfad zur xpeng_tokens.json konnte auf dem Home-Assistant-Host nicht gelesen werden. Prüfe den Pfad oder füge stattdessen den Dateiinhalt ein.",
+          "invalid_tenant": "In den Tenant-Daten fehlt etwas Erforderliches: Sie müssen deviceId und einen nicht leeren Keys-Pool enthalten, und jeder Schlüssel muss Base64 in dem Format sein, das das Onboarding-Tool schreibt. Führe das Onboarding-Tool erneut aus und verwende die Tenant-Datei aus demselben Lauf - Tokens und Tenant gehören zusammen.",
+          "invalid_tenant_path": "Der Pfad zur xpeng_tenant.json konnte auf dem Home-Assistant-Host nicht gelesen werden. Prüfe den Pfad oder füge stattdessen den Dateiinhalt ein."
         }
       }
     }

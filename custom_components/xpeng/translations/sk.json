@@ -754,7 +754,11 @@
         },
         "error": {
           "pair_refused": "XPENG odmieta túto dvojicu tokenov, pretože jej prihlásenie vypršalo. Nič sa nezmenilo. Spusti prihlasovací nástroj znova a importuj dva nové súbory.",
-          "vin_mismatch": "Dvojica tokenov patrí k inému vozidlu než tento záznam integrácie. Importuj ich radšej do záznamu pre príslušné VIN."
+          "vin_mismatch": "Dvojica tokenov patrí k inému vozidlu než tento záznam integrácie. Importuj ich radšej do záznamu pre príslušné VIN.",
+          "invalid_tokens": "V dátach tokenov chýba povinná položka: musia obsahovať accessToken a buď clientId v mqttAccount, alebo uid. Spusti prihlasovací nástroj znova a použi súbory z toho istého spustenia.",
+          "invalid_tokens_path": "Nepodarilo sa načítať túto cestu k xpeng_tokens.json na hostiteľovi Home Assistanta. Skontroluj cestu alebo radšej vlož obsah súboru.",
+          "invalid_tenant": "V dátach tenanta chýba povinná položka: musí obsahovať deviceId a neprázdny zoznam kľúčov (keys), pričom každý kľúč musí byť v base64 formáte, aký zapisuje prihlasovací nástroj. Spusti prihlasovací nástroj znova a použi súbor tenant z toho istého spustenia – tokeny a tenant tvoria zhodný pár.",
+          "invalid_tenant_path": "Nepodarilo sa načítať túto cestu k xpeng_tenant.json na hostiteľovi Home Assistanta. Skontroluj cestu alebo radšej vlož obsah súboru."
         }
       }
     },
@@ -782,7 +786,11 @@
         },
         "error": {
           "pair_refused": "XPENG odmieta túto dvojicu tokenov, pretože jej prihlásenie vypršalo. Nič sa nezmenilo. Spusti prihlasovací nástroj znova a importuj dva nové súbory.",
-          "vin_mismatch": "Dvojica tokenov patrí k inému vozidlu než tento záznam integrácie. Importuj ich radšej do záznamu pre príslušné VIN."
+          "vin_mismatch": "Dvojica tokenov patrí k inému vozidlu než tento záznam integrácie. Importuj ich radšej do záznamu pre príslušné VIN.",
+          "invalid_tokens": "V dátach tokenov chýba povinná položka: musia obsahovať accessToken a buď clientId v mqttAccount, alebo uid. Spusti prihlasovací nástroj znova a použi súbory z toho istého spustenia.",
+          "invalid_tokens_path": "Nepodarilo sa načítať túto cestu k xpeng_tokens.json na hostiteľovi Home Assistanta. Skontroluj cestu alebo radšej vlož obsah súboru.",
+          "invalid_tenant": "V dátach tenanta chýba povinná položka: musí obsahovať deviceId a neprázdny zoznam kľúčov (keys), pričom každý kľúč musí byť v base64 formáte, aký zapisuje prihlasovací nástroj. Spusti prihlasovací nástroj znova a použi súbor tenant z toho istého spustenia – tokeny a tenant tvoria zhodný pár.",
+          "invalid_tenant_path": "Nepodarilo sa načítať túto cestu k xpeng_tenant.json na hostiteľovi Home Assistanta. Skontroluj cestu alebo radšej vlož obsah súboru."
         }
       }
     }

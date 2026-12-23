@@ -30,6 +30,7 @@ from .climate_modes import CLIMATE_MODES, mode_payload, mode_state
 from .vehicle_capabilities import from_coordinator
 from .charge_port import charge_cable_state, charging_state_label
 from .coordinator import XPengDataCoordinator
+from .energy_guard import charge_power_is_phantom
 from .entity import XPengEntity
 from .entity_layout import include_legacy_entity
 from .mqtt_client import XPengMQTTClient
@@ -500,7 +501,11 @@ class XPengChargingSwitch(XPengEntity, SwitchEntity):
             power = float(raw_power) if raw_power is not None else None
         except (TypeError, ValueError):
             power = None
-        if code == 2 or (power is not None and power > 0):
+        phantom = charge_power_is_phantom(
+            content.get("instant", {}).get("charge"),
+            content.get("interval", {}).get("charge"),
+        )
+        if code == 2 or (power is not None and power > 0 and not phantom):
             return True
         if code in (0, 1, 3, 4, 8, 15) or power == 0:
             return False

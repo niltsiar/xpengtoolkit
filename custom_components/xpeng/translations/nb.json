@@ -754,7 +754,11 @@
         },
         "error": {
           "pair_refused": "XPENG avviser dette tokenparet fordi innloggingen er utløpt. Ingenting ble endret. Kjør onboarding-verktøyet på nytt og importer de to nye filene.",
-          "vin_mismatch": "Tokenparet tilhører et annet kjøretøy enn denne oppføringen. Importer det til oppføringen for VIN-en i paret."
+          "vin_mismatch": "Tokenparet tilhører et annet kjøretøy enn denne oppføringen. Importer det til oppføringen for VIN-en i paret.",
+          "invalid_tokens": "Tokendataene mangler noe som kreves: de må inneholde accessToken, og enten en mqttAccount clientId eller en uid. Kjør onboarding-verktøyet på nytt og bruk filene fra samme kjøring.",
+          "invalid_tokens_path": "Kunne ikke lese banen til xpeng_tokens.json på Home Assistant-verten. Sjekk banen, eller lim inn filinnholdet i stedet.",
+          "invalid_tenant": "Tenantdataene mangler noe som kreves: de må inneholde deviceId og en ikke-tom keys-pool, og hver nøkkel må være base64 i formatet onboarding-verktøyet skriver. Kjør onboarding-verktøyet på nytt og bruk tenantfilen fra samme kjøring – tokenene og tenanten hører sammen som et par.",
+          "invalid_tenant_path": "Kunne ikke lese banen til xpeng_tenant.json på Home Assistant-verten. Sjekk banen, eller lim inn filinnholdet i stedet."
         }
       }
     },
@@ -782,7 +786,11 @@
         },
         "error": {
           "pair_refused": "XPENG avviser dette tokenparet fordi innloggingen er utløpt. Ingenting ble endret. Kjør onboarding-verktøyet på nytt og importer de to nye filene.",
-          "vin_mismatch": "Tokenparet tilhører et annet kjøretøy enn denne oppføringen. Importer det til oppføringen for VIN-en i paret."
+          "vin_mismatch": "Tokenparet tilhører et annet kjøretøy enn denne oppføringen. Importer det til oppføringen for VIN-en i paret.",
+          "invalid_tokens": "Tokendataene mangler noe som kreves: de må inneholde accessToken, og enten en mqttAccount clientId eller en uid. Kjør onboarding-verktøyet på nytt og bruk filene fra samme kjøring.",
+          "invalid_tokens_path": "Kunne ikke lese banen til xpeng_tokens.json på Home Assistant-verten. Sjekk banen, eller lim inn filinnholdet i stedet.",
+          "invalid_tenant": "Tenantdataene mangler noe som kreves: de må inneholde deviceId og en ikke-tom keys-pool, og hver nøkkel må være base64 i formatet onboarding-verktøyet skriver. Kjør onboarding-verktøyet på nytt og bruk tenantfilen fra samme kjøring – tokenene og tenanten hører sammen som et par.",
+          "invalid_tenant_path": "Kunne ikke lese banen til xpeng_tenant.json på Home Assistant-verten. Sjekk banen, eller lim inn filinnholdet i stedet."
         }
       }
     }
