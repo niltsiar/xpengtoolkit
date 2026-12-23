@@ -125,6 +125,21 @@ class ImportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entry.data["login_tokens"]["accessToken"], "renewed")
         self.assertEqual(entry.data["login_tokens"]["vin"], rc.VIN)
 
+    async def test_a_renewed_pair_is_kept_when_xpeng_does_not_answer_the_mint(self):
+        # The renewal spent the refresh token of the file.
+        self.mint.side_effect = [
+            errors.LoginExpiredError(12010101), ConnectionError("timed out")]
+        self.refresh.return_value = {"accessToken": "renewed", "refreshToken": "next"}
+        entry = rc.entry()
+        await self.service(rc.Hass(entry), admin=False, **pair())
+        self.assertEqual(entry.data["login_tokens"]["accessToken"], "renewed")
+
+    async def test_a_second_setup_of_a_car_does_not_touch_its_login(self):
+        hass = rc.Hass(rc.entry())
+        with self.assertRaisesRegex(rc.AbortFlow, "already_configured"):
+            await self.import_form(hass, None, pair())
+        self.mint.assert_not_called()
+
     async def test_a_pair_of_another_car_is_refused_on_every_path(self):
         await self.refused("vin_mismatch", rc.Hass(rc.entry()), **pair(vin=OTHER_VIN))
         await self.refused("vin_mismatch", rc.Hass(rc.entry()), vin=OTHER_VIN, **pair(vin=""))
@@ -193,6 +208,33 @@ class ImportTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual({key: entry.options[key] for key in OPTIONS}, OPTIONS)
             self.assertEqual(entry.data["login_tokens"]["accessToken"], "imported")
             self.assertEqual(rc.ISSUES, set())
+
+
+class AnswerTests(unittest.TestCase):
+    """Which failed answers of XPENG refuse the pair, and which only fail."""
+
+    def outcome(self, call, answer):
+        with mock.patch.object(api, "_send_api_request", return_value=answer), \
+                mock.patch.object(api, "build_mqtt_signed_headers", return_value=({}, {})), \
+                mock.patch.object(api, "build_authenticated_headers", return_value=({}, {})), \
+                self.assertRaises(Exception) as raised:
+            call(None, api.deserialize_tenant(rc.tenant()), rc.tokens())
+        return type(raised.exception)
+
+    def test_only_a_verdict_of_xpeng_refuses_the_pair(self):
+        def answer(status, **body):
+            return {"status": status, "body": json.dumps(body)}
+
+        for call in (api.create_mqtt_account, api.refresh_login_tokens):
+            for expected, response in (
+                (errors.XPengRefusedError, answer(200, code=12030001, msg="no")),
+                (errors.XPengRefusedError, answer(403, code=12030001, msg="no")),
+                (ConnectionError, answer(200, code=500, msg="busy")),
+                (ConnectionError, answer(503, code=12030001)),
+                (ConnectionError, {"error": "timed out"}),
+            ):
+                with self.subTest(call.__name__, response=response):
+                    self.assertIs(self.outcome(call, response), expected)
 
 
 _IMPORTS.finish(globals())

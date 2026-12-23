@@ -53,7 +53,11 @@ from .display_units import (
 from .frontend import CONF_ENABLE_VEHICLE_CARD
 from .login_state import login_state
 from .xpeng_api import resolve_cert_dir
-from .xpeng_errors import TOKEN_REFRESH_CODES, LoginExpiredError
+from .xpeng_errors import (
+    TOKEN_REFRESH_CODES,
+    LoginExpiredError,
+    XPengRefusedError,
+)
 from .const import (
     AUTH_METHOD_EMAIL,
     AUTH_METHOD_GOOGLE,
@@ -426,10 +430,13 @@ def _test_pair_sync(
     True when XPENG accepted the pair: *tokens* then carries the account, so
     nothing has to mint again. False when XPENG did not answer. A refusal raises.
     A pair whose access token only aged is renewed once, as a running entry does.
+    That spends its refresh token, so the renewed pair counts as accepted even
+    when XPENG does not answer the mint after it.
     """
     from . import xpeng_api
 
     lock = login_state(entry.entry_id).lock if entry else contextlib.nullcontext()
+    renewed = False
     try:
         with lock:
             try:
@@ -438,6 +445,7 @@ def _test_pair_sync(
                 if err.code not in TOKEN_REFRESH_CODES or not tokens.get("refreshToken"):
                     raise
                 tokens.update(xpeng_api.refresh_login_tokens(None, tenant, tokens))
+                renewed = True
                 account = xpeng_api.create_mqtt_account(None, tenant, tokens)
             if entry:
                 login_state(entry.entry_id).adopt(tokens)
@@ -445,12 +453,16 @@ def _test_pair_sync(
         raise _TokenImportError(
             "pair_refused", f"XPENG refuses the pair (code {err.code})"
         ) from None
+    except XPengRefusedError as err:
+        raise _TokenImportError(
+            "pair_refused", f"XPENG refuses the pair ({err})"
+        ) from None
     except Exception as err:  # noqa: BLE001 - only a refusal blocks an import
         _LOGGER.warning(
             "XPENG did not answer the test of the imported pair (%s)",
             type(err).__name__,
         )
-        return False
+        return renewed
     if not account.get("password"):
         return False
     tokens["mqttAccount"] = {**account, "tested": True}
@@ -943,6 +955,11 @@ class XPengConfigFlow(ConfigFlow, domain=DOMAIN):
                         raise _TokenImportError(
                             "vin_mismatch", "the pair is for another vehicle"
                         )
+                else:
+                    # Before the test: it can spend the refresh token that the
+                    # entry of this car still uses.
+                    await self.async_set_unique_id(vin)
+                    self._abort_if_unique_id_configured()
 
                 _import_mqtt_credentials(tokens, tenant)
                 await self.hass.async_add_executor_job(
@@ -954,6 +971,8 @@ class XPengConfigFlow(ConfigFlow, domain=DOMAIN):
                 # credentials and this log is what a support request attaches.
                 _LOGGER.warning("Token import rejected: %s", err)
                 errors["base"] = err.key
+            except AbortFlow:
+                raise
             except Exception:
                 _LOGGER.exception("Token import failed")
                 errors["base"] = "unknown"

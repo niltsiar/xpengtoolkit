@@ -74,6 +74,19 @@ class CommandErrorTests(unittest.IsolatedAsyncioTestCase):
                 self.rest.side_effect = None
                 self.rest.return_value = {"code": 200, "data": None}
 
+    async def test_an_aged_access_token_is_renewed_once_and_the_action_sent_again(self):
+        hass, data = await self.live()
+        expired = {"code": 12010101, "data": None, "msg": "Login status expired"}
+        renewed = {**data["entry"].data["login_tokens"], "accessToken": "renewed"}
+        with mock.patch.object(api, "refresh_login_tokens", return_value=renewed) as refresh:
+            self.rest.side_effect = [expired, {"code": 200, "data": None}]
+            await self.call(hass, "clear_stuck_commands")
+            self.assertEqual(self.rest.call_args.args[2]["accessToken"], "renewed")
+            self.rest.side_effect = [expired, expired]
+            with self.assertRaisesRegex(rc.HomeAssistantError, "12010101"):
+                await self.call(hass, "clear_stuck_commands")
+        self.assertEqual(refresh.call_count, 2)
+
     async def test_a_service_without_a_login_raises(self):
         hass, data = await self.live()
         data["entry"].data = {**data["entry"].data, "tenant_data": None}

@@ -198,6 +198,23 @@ class TokenFileTests(LoopTests):
             self.assertEqual(stat.S_IMODE(os.stat(paths["token_file"]).st_mode), 0o600)
             self.assertEqual(sorted(os.listdir(folder)), ["tenant_file", "token_file"])
 
+    def test_a_file_that_cannot_be_replaced_is_written_in_place(self):
+        # A token file that is mounted alone into a container.
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "tokens.json")
+            api.save_private_json(path, {"json": 1})
+            with mock.patch.object(api.os, "replace", side_effect=OSError(16, "busy")):
+                api.save_private_json(path, {"json": 2})
+            with open(path, encoding="utf-8") as handle:
+                self.assertEqual(json.load(handle), {"json": 2})
+            self.assertEqual(os.listdir(folder), ["tokens.json"])
+
+    def test_a_refresh_that_gives_the_same_access_token_ends_the_chain(self):
+        state = importlib.import_module("custom_components.xpeng.login_state").LoginState()
+        held = rc.tokens()
+        state.replace(held, {**held, "refreshToken": "next"})
+        self.assertIs(state.newest(held), held)
+
     def test_a_failed_write_keeps_the_old_file(self):
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder, "tokens.json")

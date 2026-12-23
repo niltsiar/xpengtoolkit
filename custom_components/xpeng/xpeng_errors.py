@@ -92,6 +92,10 @@ class XPengUnreachableError(ConnectionError):
     """The request got no answer at all: no connection, or a timeout."""
 
 
+class XPengRefusedError(ConnectionError):
+    """XPENG answered the request, and the answer is a refusal."""
+
+
 class LoginExpiredError(Exception):
     """The OAuth login token is no longer valid.
 

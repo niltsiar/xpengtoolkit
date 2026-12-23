@@ -22,7 +22,7 @@ from .command_gate import async_guard_service
 from .command_policy import default_policy, service_group
 from .command_execution import async_send_confirmed
 from .const import COMMAND_NOT_SENT_MESSAGE, DOMAIN
-from .xpeng_errors import rest_error_code
+from .xpeng_errors import is_token_expired_response, rest_error_code
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -409,7 +409,7 @@ async def async_call_rest(
     hass: HomeAssistant, entry: Any, action: str, call: Any, *args: Any,
 ) -> Any:
     """Make the REST call of a user action, and raise when XPENG did not take it."""
-    from . import _load_api_context
+    from . import _load_api_context, _refresh_login_tokens_sync
 
     if entry is None:
         raise HomeAssistantError(f"{action} failed: no live XPENG configuration")
@@ -420,6 +420,16 @@ async def async_call_rest(
         )
     try:
         result = await hass.async_add_executor_job(call, None, tenant, tokens, *args)
+        if is_token_expired_response(result):
+            # The access token aged since the last poll. XPENG did not run the
+            # action, so it is safe to ask again.
+            tokens = await hass.async_add_executor_job(
+                _refresh_login_tokens_sync, entry, tokens, tenant
+            )
+            if tokens:
+                result = await hass.async_add_executor_job(
+                    call, None, tenant, tokens, *args
+                )
     except Exception as err:
         raise HomeAssistantError(f"{action} failed: {err}") from err
     code = rest_error_code(result)

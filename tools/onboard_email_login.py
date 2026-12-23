@@ -143,10 +143,14 @@ STALE_RISK_SESSION_CODES: Final = frozenset({12051102, 12051103, 12040103, 12040
 
 
 def login_refused(api, code) -> bool:
-    """Whether a pwdLogin code is a verdict on the account, not on the captcha."""
+    """Whether a pwdLogin code is a verdict on the account, not on the captcha.
+
+    Codes in the range of HTTP (500, 503) come from the server, not from XPENG's
+    login.
+    """
     return (
         isinstance(code, int)
-        and code not in (0, 200)
+        and code >= 1000
         and code not in api.LOGIN_CAPTCHA_CODES
         and code not in STALE_RISK_SESSION_CODES
     )

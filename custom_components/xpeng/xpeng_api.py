@@ -125,15 +125,19 @@ DEFAULT_CERT_DIR: str = _default_cert_dir()
 try:  # normal package import
     from .xpeng_errors import (
         LoginExpiredError,
+        XPengRefusedError,
         XPengUnreachableError,
         is_token_expired_response,
+        rest_error_code,
     )
 except ImportError:  # loaded as a top-level module (tests/ and tools/ do this)
     try:
         from xpeng_errors import (
             LoginExpiredError,
+            XPengRefusedError,
             XPengUnreachableError,
             is_token_expired_response,
+            rest_error_code,
         )
     except ImportError:  # pragma: no cover - last-resort shim
         # Load the sibling module by path instead of re-declaring its codes: the
@@ -152,8 +156,10 @@ except ImportError:  # loaded as a top-level module (tests/ and tools/ do this)
         _xpeng_errors = _importlib_util.module_from_spec(_spec)
         _spec.loader.exec_module(_xpeng_errors)
         LoginExpiredError = _xpeng_errors.LoginExpiredError
+        XPengRefusedError = _xpeng_errors.XPengRefusedError
         XPengUnreachableError = _xpeng_errors.XPengUnreachableError
         is_token_expired_response = _xpeng_errors.is_token_expired_response
+        rest_error_code = _xpeng_errors.rest_error_code
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -890,16 +896,27 @@ def normalize_login_token_for_auth(
 
 
 def save_private_json(path: str, data: Any) -> None:
-    """Replace a credential file in one step, readable by its owner only."""
+    """Replace a credential file in one step, readable by its owner only.
+
+    A file that is mounted alone into a container cannot be replaced, so it is
+    written in place.
+    """
     path = os.path.realpath(path)
-    handle, temp_path = tempfile.mkstemp(dir=os.path.dirname(path))
+    text = json.dumps(data, indent=2, ensure_ascii=False)
     try:
-        with os.fdopen(handle, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
-        os.replace(temp_path, path)
-    except BaseException:
-        os.unlink(temp_path)
-        raise
+        handle, temp_path = tempfile.mkstemp(dir=os.path.dirname(path))
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.replace(temp_path, path)
+        except BaseException:
+            os.unlink(temp_path)
+            raise
+    except OSError:
+        if not os.path.exists(path):
+            raise
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
 
 
 def load_login_tokens(path: str) -> dict[str, Any]:
@@ -1473,6 +1490,16 @@ def fetch_tenant(
     return tenant
 
 
+def _failure(status: int, code: Any = None) -> type[ConnectionError]:
+    """The error for a failed answer: a busy or broken server refuses nothing.
+
+    XPENG's own verdicts have codes of five digits and more. A smaller one, such
+    as 500 in an HTTP 200 answer, is the state of its server.
+    """
+    server = status == 429 or status >= 500 or (isinstance(code, int) and code < 1000)
+    return ConnectionError if server else XPengRefusedError
+
+
 def create_mqtt_account(
     config: dict[str, str] | None,
     tenant: dict[str, Any],
@@ -1514,9 +1541,13 @@ def create_mqtt_account(
 
     status = int(resp.get("status", 0))
     if status >= 400:
-        raise ConnectionError(
+        raise _failure(status)(
             f"createMqttAccount HTTP {status}: {resp.get('body', '')[:200]}"
         )
+
+    code = rest_error_code(parsed)
+    if code is not None:
+        raise _failure(status, code)(f"createMqttAccount code {code}")
 
     data = parsed.get("data")
 
@@ -2038,8 +2069,10 @@ def refresh_login_tokens(
     base_url = cfg.get("LoginBaseUrl", "https://apps-global.xiaopeng.com")
     url = absolute_url(base_url, path)
     last_error = None
+    error_type = ConnectionError
 
     for body in bodies:
+        error_type = ConnectionError
         try:
             headers, _ = build_authenticated_headers(
                 config, tenant, tokens, url, "POST", body
@@ -2064,6 +2097,7 @@ def refresh_login_tokens(
                         body_json.get("msg") or body_json.get("desc") or "",
                     )
                 last_error = body_json.get("msg") or body_json.get("desc") or f"code={code}"
+                error_type = _failure(int(resp.get("status") or 200), code)
                 continue
 
             data = body_json.get("data")
@@ -2107,7 +2141,7 @@ def refresh_login_tokens(
             last_error = str(err)
             continue
 
-    raise ConnectionError(f"Token refresh failed: {last_error}")
+    raise error_type(f"Token refresh failed: {last_error}")
 
 
 def get_vehicles(

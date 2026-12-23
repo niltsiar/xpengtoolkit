@@ -812,7 +812,8 @@ class XPengMQTTClient:
         if password:
             self._password = password
             self._password_set_at = time.time()
-        if expires_at:
+            # The expiry belongs to the password: 0 (unknown) makes the next
+            # connect mint one instead of trusting the expiry of the old one.
             self._expires_at = float(expires_at)
         if server:
             self._server = server

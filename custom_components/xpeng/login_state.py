@@ -25,6 +25,8 @@ class LoginState:
     def replace(self, old: dict[str, Any], new: dict[str, Any]) -> None:
         """Remember that *new* replaced *old*."""
         self._renewed.pop(new["accessToken"], None)
+        if new["accessToken"] == old.get("accessToken"):
+            return
         self._renewed[old.get("accessToken", "")] = new
         while len(self._renewed) > 4:
             self._renewed.pop(next(iter(self._renewed)))

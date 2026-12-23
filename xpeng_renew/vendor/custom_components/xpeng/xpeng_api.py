@@ -12,6 +12,7 @@ Provides:
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import hmac as _hmac
 import json
@@ -20,6 +21,7 @@ import os
 import re
 import secrets
 import ssl
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -121,10 +123,22 @@ def resolve_cert_dir(configured: str = "") -> str:
 DEFAULT_CERT_DIR: str = _default_cert_dir()
 
 try:  # normal package import
-    from .xpeng_errors import LoginExpiredError, is_token_expired_response
+    from .xpeng_errors import (
+        LoginExpiredError,
+        XPengRefusedError,
+        XPengUnreachableError,
+        is_token_expired_response,
+        rest_error_code,
+    )
 except ImportError:  # loaded as a top-level module (tests/ and tools/ do this)
     try:
-        from xpeng_errors import LoginExpiredError, is_token_expired_response
+        from xpeng_errors import (
+            LoginExpiredError,
+            XPengRefusedError,
+            XPengUnreachableError,
+            is_token_expired_response,
+            rest_error_code,
+        )
     except ImportError:  # pragma: no cover - last-resort shim
         # Load the sibling module by path instead of re-declaring its codes: the
         # hand-kept copy that used to live here lagged the real set once and cost
@@ -142,7 +156,10 @@ except ImportError:  # loaded as a top-level module (tests/ and tools/ do this)
         _xpeng_errors = _importlib_util.module_from_spec(_spec)
         _spec.loader.exec_module(_xpeng_errors)
         LoginExpiredError = _xpeng_errors.LoginExpiredError
+        XPengRefusedError = _xpeng_errors.XPengRefusedError
+        XPengUnreachableError = _xpeng_errors.XPengUnreachableError
         is_token_expired_response = _xpeng_errors.is_token_expired_response
+        rest_error_code = _xpeng_errors.rest_error_code
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -878,6 +895,30 @@ def normalize_login_token_for_auth(
         return strip_token_prefix(value)
 
 
+def save_private_json(path: str, data: Any) -> None:
+    """Replace a credential file in one step, readable by its owner only.
+
+    A file that is mounted alone into a container cannot be replaced, so it is
+    written in place.
+    """
+    path = os.path.realpath(path)
+    text = json.dumps(data, indent=2, ensure_ascii=False)
+    try:
+        handle, temp_path = tempfile.mkstemp(dir=os.path.dirname(path))
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.replace(temp_path, path)
+        except BaseException:
+            os.unlink(temp_path)
+            raise
+    except OSError:
+        if not os.path.exists(path):
+            raise
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+
+
 def load_login_tokens(path: str) -> dict[str, Any]:
     with open(path, "r", encoding="utf-8") as f:
         wrapper = json.load(f)
@@ -914,8 +955,7 @@ def deserialize_tenant(data: dict[str, Any]) -> dict[str, Any]:
 
 def save_tenant_cache(path: str, tenant: dict[str, Any]) -> None:
     saveable = {k: v for k, v in tenant.items() if not k.startswith("_")}
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(saveable, f, indent=2, ensure_ascii=False)
+    save_private_json(path, saveable)
 
 
 # ============================================================
@@ -1337,6 +1377,20 @@ def build_mqtt_signed_headers(
 # High-level API calls
 # ============================================================
 
+def _modified(path: str) -> int:
+    """When this file changed last, or 0 when it is not there."""
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return 0
+
+
+@functools.lru_cache(maxsize=8)
+def _ssl_context(_cert_times: tuple[int, ...], **settings: Any) -> ssl.SSLContext:
+    """One context per certificate set, built again when a file changes."""
+    return make_ssl_context(**settings)
+
+
 def _send_api_request(
     config: dict[str, str] | None,
     url: str,
@@ -1347,12 +1401,18 @@ def _send_api_request(
 ) -> dict[str, Any]:
     """Send an API request with mTLS."""
     cfg = _get_config(config)
-    ssl_ctx = make_ssl_context(
+    cert_dir = cfg.get("CertDir", DEFAULT_CERT_DIR)
+    cert_path = cfg.get("ClientCertPath", "")
+    key_path = cfg.get("ClientKeyPath", "")
+    cert_files = [cert_path, key_path]
+    cert_files += [os.path.join(cert_dir, name) for name in _CERT_FILES]
+    ssl_ctx = _ssl_context(
+        tuple(map(_modified, cert_files)),
         use_mtls=cfg.get("UseMTLS", "1") == "1",
-        cert_path=cfg.get("ClientCertPath", ""),
-        key_path=cfg.get("ClientKeyPath", ""),
+        cert_path=cert_path,
+        key_path=key_path,
         key_password=cfg.get("ClientKeyPassword", CLIENT_KEY_PASSWORD),
-        cert_dir=cfg.get("CertDir", DEFAULT_CERT_DIR),
+        cert_dir=cert_dir,
         public_ca=public_ca,
     )
     return send_request(url, method, body, headers, ssl_ctx)
@@ -1430,6 +1490,16 @@ def fetch_tenant(
     return tenant
 
 
+def _failure(status: int, code: Any = None) -> type[ConnectionError]:
+    """The error for a failed answer: a busy or broken server refuses nothing.
+
+    XPENG's own verdicts have codes of five digits and more. A smaller one, such
+    as 500 in an HTTP 200 answer, is the state of its server.
+    """
+    server = status == 429 or status >= 500 or (isinstance(code, int) and code < 1000)
+    return ConnectionError if server else XPengRefusedError
+
+
 def create_mqtt_account(
     config: dict[str, str] | None,
     tenant: dict[str, Any],
@@ -1471,9 +1541,13 @@ def create_mqtt_account(
 
     status = int(resp.get("status", 0))
     if status >= 400:
-        raise ConnectionError(
+        raise _failure(status)(
             f"createMqttAccount HTTP {status}: {resp.get('body', '')[:200]}"
         )
+
+    code = rest_error_code(parsed)
+    if code is not None:
+        raise _failure(status, code)(f"createMqttAccount code {code}")
 
     data = parsed.get("data")
 
@@ -1939,7 +2013,7 @@ def get_authenticated_data(
     )
     resp = _send_api_request(config, url, method, body, headers, public_ca=public_ca)
     if "error" in resp:
-        raise ConnectionError(f"REST call failed: {resp['error']}")
+        raise XPengUnreachableError(f"REST call failed: {resp['error']}")
     raw_body = resp.get("body", "")
     _LOGGER.debug("REST %s %s -> status=%s body_len=%d body[:200]=%r",
                   method, path, resp.get("status"), len(raw_body), raw_body[:200])
@@ -1995,8 +2069,10 @@ def refresh_login_tokens(
     base_url = cfg.get("LoginBaseUrl", "https://apps-global.xiaopeng.com")
     url = absolute_url(base_url, path)
     last_error = None
+    error_type = ConnectionError
 
     for body in bodies:
+        error_type = ConnectionError
         try:
             headers, _ = build_authenticated_headers(
                 config, tenant, tokens, url, "POST", body
@@ -2021,6 +2097,7 @@ def refresh_login_tokens(
                         body_json.get("msg") or body_json.get("desc") or "",
                     )
                 last_error = body_json.get("msg") or body_json.get("desc") or f"code={code}"
+                error_type = _failure(int(resp.get("status") or 200), code)
                 continue
 
             data = body_json.get("data")
@@ -2064,7 +2141,7 @@ def refresh_login_tokens(
             last_error = str(err)
             continue
 
-    raise ConnectionError(f"Token refresh failed: {last_error}")
+    raise error_type(f"Token refresh failed: {last_error}")
 
 
 def get_vehicles(
