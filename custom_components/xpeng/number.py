@@ -92,18 +92,19 @@ class XPengSentinelSensitivity(XPengEntity, NumberEntity):
 
     async def async_set_native_value(self, value: float) -> None:
         self._guard()
-        level = int(value)
-        video = 1 if level > 0 else 0
+        ext = (
+            (self.coordinator.data or {})
+            .get("msg_content", {}).get("instant", {}).get("ext") or {}
+        )
+        settings = [{"code": "SENTINEL_MODE_SENSITIVITY", "value": int(value)}]
+        # A level alone must not arm the guard. A reported "off" can be hours
+        # old, so it is not sent back: that could disarm a guard armed since.
+        if ext.get("soldier_camera_status") == 1:
+            settings.insert(0, {"code": "SENTINEL_MODE_VIDEO", "value": 1})
         if not await self.hass.async_add_executor_job(
             self._mqtt_client.send_command,
             self._vin, 8,
-            {
-                "action": 2,
-                "settings": [
-                    {"code": "SENTINEL_MODE_VIDEO", "value": video},
-                    {"code": "SENTINEL_MODE_SENSITIVITY", "value": level},
-                ],
-            },
+            {"action": 2, "settings": settings},
         ):
             raise HomeAssistantError(COMMAND_NOT_SENT_MESSAGE)
 

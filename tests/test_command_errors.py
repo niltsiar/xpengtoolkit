@@ -127,6 +127,22 @@ class CommandErrorTests(unittest.IsolatedAsyncioTestCase):
                         self.assertRaisesRegex(rc.HomeAssistantError, "not sent"):
                     await entity.async_set_native_value(value)
 
+    async def test_a_sensitivity_change_does_not_arm_the_guard(self):
+        hass, data = await self.live()
+        entity = self.entity(
+            hass, data, number.XPengSentinelSensitivity, data["mqtt_client"])
+        level = {"code": "SENTINEL_MODE_SENSITIVITY", "value": 3}
+        for status, settings in (
+            (1, [{"code": "SENTINEL_MODE_VIDEO", "value": 1}, level]),
+            (0, [level]),
+            (None, [level]),
+        ):
+            data["coordinator"].data = {"msg_content": {"instant": {
+                "ext": {"soldier_camera_status": status}}}}
+            await entity.async_set_native_value(3.0)
+            data["mqtt_client"].send_command.assert_called_with(
+                rc.VIN, 8, {"action": 2, "settings": settings})
+
     async def test_a_refused_rest_switch_raises_and_leaves_the_state(self):
         hass, data = await self.live()
         data["coordinator"].set_rest_data(
