@@ -10,14 +10,16 @@ The login code is the toolkit's own, vendored into vendor/ by
 tools/sync_renew_vendor.py - the same code, so a renewal cannot take a different
 path from a manual onboarding.
 
-   POST /renew    run a renewal (bearer renew_token if set)
-   GET  /healthz  counters and the last outcome
+   POST /renew    run a renewal (bearer renew_token; refused while none is set)
+   GET  /healthz  counters and the last outcome; 503 when the scheduler died
 """
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -42,7 +44,25 @@ NOTIFY_AFTER = 2
 RETRY_IMPORT_SECONDS = 60
 #: A failure *before* a pair exists (solver, captcha, login, mint) has evicted
 #: nothing, so it can wait - and should, because every attempt costs a slider solve.
+#: Doubled for each consecutive failure, up to MAX_LOGIN_RETRY_SECONDS.
 RETRY_LOGIN_SECONDS = 300
+#: The first wait after XPENG itself refused the email or password.
+REFUSED_LOGIN_SECONDS = 3600
+MAX_LOGIN_RETRY_SECONDS = 6 * 3600
+#: How often one pair is delivered to a running Home Assistant that refuses it.
+MAX_IMPORT_REFUSALS = 5
+#: How long "credentials invalid" is ignored after a successful renewal. Doubled
+#: while renewals that it started do not make the credentials valid.
+INVALID_GRACE_SECONDS = 1800
+#: How long a Home Assistant path is not called after it refused the access token:
+#: each refusal counts toward its ban of this address.
+REFUSED_TOKEN_SECONDS = 900
+#: The earliest scheduled renewal after a start.
+STARTUP_SETTLE_SECONDS = 60
+#: The onboarding tool's exit code for "XPENG refused this login".
+LOGIN_REFUSED_EXIT = 3
+#: The image's unprivileged account, which runs the browser.
+BROWSER_USER = "pwuser"
 
 
 def _options() -> dict:
@@ -154,6 +174,8 @@ ENTRY_ID = _setting("entry_id")
 # requires `create_entry` back from the POST below). An older integration
 # ignores an unknown field; a newer one stores it.
 COMMAND_MODE = _setting("command_mode", "safe_plus") or "safe_plus"
+if COMMAND_MODE == "charging":  # the old name, which the form does not take
+    COMMAND_MODE = "safe_plus"
 # Whether the new entry may wake the car to refresh data. Sent with
 # command_mode; true keeps the behaviour every install had.
 ALLOW_WAKE = _setting_bool("allow_wake", True)
@@ -172,6 +194,11 @@ INVALID_POLL_INTERVAL = _setting_int("invalid_poll_interval", 300)
 #: still notify (after NOTIFY_AFTER consecutive attempts) either way. Default true keeps
 #: the behaviour every existing install had.
 NOTIFY_ON_SUCCESS = _setting_bool("notify_on_success", True)
+#: Why POST /renew answers 403.
+NO_RENEW_TOKEN = (
+    "POST /renew needs a token: set the renew_token option and send it as "
+    "'Authorization: Bearer <renew_token>'"
+)
 CORE_API = _setting("core_api", "http://supervisor/core/api")
 SUPERVISOR_TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
 
@@ -185,14 +212,23 @@ STATE = {
     #: RETRY_IMPORT_SECONDS, without another login.
     "pending_import": False,
     "import_retries": 0,
+    #: Deliveries of the current pair that a running Home Assistant refused.
+    "import_refusals": 0,
+    #: Consecutive logins without a delivered pair, and those XPENG refused.
+    "login_failures": 0,
+    "login_refusals": 0,
+    #: time.monotonic() of the last delivered pair, None before the first.
+    "renewed_at": None,
+    "invalid_streak": 0,
     "running": False,
     "last": None,
     # Reported by /healthz so the schedule is as visible as it was when an
-    # automation and its helper were the clock.
+    # automation and its helper were the clock. On the time.monotonic() clock.
     "next_run": 0.0,
     "schedule_reason": "",
 }
 LOCK = threading.Lock()
+_SCHEDULER_THREAD: threading.Thread | None = None
 #: Resolved once by _credentials_entity(); empty until then.
 _CREDENTIALS_ENTITY: list[str] = []
 
@@ -218,6 +254,50 @@ def _device_id() -> str:
     except FileNotFoundError:
         pass
     return ""
+
+
+_SECRET_PATTERNS = [
+    re.compile(pattern)
+    for pattern in (
+        r"[^\s\"'<>:=,;(]+(?:@|%40)[\w.-]+\.[A-Za-z]{2,}",  # email address
+        r"xmart:app:[\w:.-]+",  # MQTT client id: account uid and device id
+        r"(?i)\buid\W{0,4}\d+",
+        r"(?i)\w*(?:token|password|secret|sdata)s?[\"']?\s*[:=]\s*[\"']?[^\s\"',}]+",
+        r"(?i)\b(?=[A-Z]*\d)(?=\d*[A-Z])[A-HJ-NPR-Z0-9]{17}\b",  # VIN
+        r"(?i)\b[0-9a-f]{16,}\b",  # device id
+        r"(?i)(?=[A-Z]*\d)(?=\d*[A-Z])[A-Z0-9]{20,}",
+        r"(?=[^a-z\s]*[a-z])(?=[^A-Z\s]*[A-Z])(?=[^\d\s]*\d)[\w+=.~-]{20,}",
+        r"(?=[^a-z\s]*[a-z])(?=[^A-Z\s]*[A-Z])(?=[^\d\s]*\d)[A-Za-z0-9+/=]{40,}",
+    )
+]
+
+#: More than any summary keeps; the patterns are slow on very long lines.
+_REDACT_LIMIT = 8000
+
+
+def _redact(text: str) -> str:
+    """``text`` without account data: email, VIN, device id, passwords, tokens.
+
+    /healthz has no auth, and both the tool and Home Assistant quote what they were
+    given in an error. Call it before a text is cut: half a VIN matches no pattern.
+    """
+    for value in (
+        PASSWORD, EMAIL, VIN, _vin_from_pair(PAIR_DIR), DEVICE_ID,
+        SOLVER_TOKEN, RENEW_TOKEN, SUPERVISOR_TOKEN,
+    ):
+        if len(value) >= 4:
+            text = re.sub(re.escape(value), "[redacted]", text, flags=re.I)
+    for pattern in _SECRET_PATTERNS:
+        text = pattern.sub("[redacted]", text)
+    return text
+
+
+def _public(result: dict) -> dict:
+    """What /healthz and POST /renew may show of one attempt."""
+    shown = {key: result[key] for key in ("ok", "at", "kind", "ms") if key in result}
+    if result.get("error"):
+        shown["error"] = _redact(str(result["error"]))
+    return shown
 
 
 def _tail(primary: str, secondary: str = "", lines: int = 4, limit: int = 400) -> str:
@@ -275,6 +355,20 @@ def _write_run_log(stdout: str, stderr: str) -> None:
         _log("could not write %s: %s" % (path, exc))
 
 
+#: What the onboarding tool and its browser may see of this app's environment.
+_TOOL_ENV = frozenset({
+    "PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR",
+    "PLAYWRIGHT_BROWSERS_PATH", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+    "XPENG_CHROME", "XPENG_GUARDIAN_CHROME", "XPENG_GUARDIAN_TIMEOUT_MS",
+    "XPENG_CAPTCHA_SOLVER", "XPENG_CAPTCHA_SOLVER_TOKEN",
+})
+
+
+class LoginRefused(Exception):
+    """XPENG answered the login with a refusal that is not the captcha."""
+
+
 def _mint_pair() -> tuple[bool, str]:
     """Run the toolkit's onboarding tool, which writes the pair next to itself."""
     cmd = [
@@ -294,8 +388,10 @@ def _mint_pair() -> tuple[bool, str]:
         # XServer running", which is what ended every unattended renewal right
         # after the slider had been solved.
         "--guardian-headless",
-        "--save", "--mqtt",
+        "--save",
     ]
+    if os.geteuid() == 0:
+        cmd += ["--browser-user", BROWSER_USER]
     device_id = _device_id()
     if device_id:
         cmd += ["--device-id", device_id]
@@ -304,8 +400,9 @@ def _mint_pair() -> tuple[bool, str]:
 
     # The child runs a browser on XPENG's and NetEase's live JavaScript. It
     # never calls Core, so it gets no Supervisor token: a browser exploit must
-    # not be able to reach Home Assistant's API with it.
-    env = {k: v for k, v in os.environ.items() if k not in ("SUPERVISOR_TOKEN", "HASSIO_TOKEN")}
+    # not be able to reach Home Assistant's API with it. The tool removes the two
+    # secrets below from its environment before it starts the browser.
+    env = {k: v for k, v in os.environ.items() if k.upper() in _TOOL_ENV}
     env["XPENG_PASSWORD"] = PASSWORD
     if SOLVER_URL and SOLVER_TOKEN:
         env["XPENG_CAPTCHA_SOLVER_TOKEN"] = SOLVER_TOKEN
@@ -317,9 +414,15 @@ def _mint_pair() -> tuple[bool, str]:
     # missing-certificate failure to a bare "[0] device id = ..." and sent the
     # 2026-10-10 investigation looking for a request that never arrived.
     if proc.returncode != 0:
-        return False, "onboarding failed: " + _tail(
-            proc.stderr, proc.stdout, lines=5, limit=900
+        detail = "onboarding failed: " + _tail(
+            _redact((proc.stderr or "")[-_REDACT_LIMIT:]),
+            _redact((proc.stdout or "")[-_REDACT_LIMIT:]),
+            lines=5,
+            limit=900,
         )
+        if proc.returncode == LOGIN_REFUSED_EXIT:
+            raise LoginRefused(detail)
+        return False, detail
     return True, _tail(proc.stdout, proc.stderr, lines=3, limit=900)
 
 
@@ -333,6 +436,37 @@ def _publish_pair() -> str:
     return PAIR_DIR
 
 
+#: When each path that refused the access token may be called again (monotonic).
+_TOKEN_REFUSED: dict[str, float] = {}
+
+
+def _core_open(request: urllib.request.Request, timeout: float):
+    """Call Home Assistant, but not a path that refused the token just now."""
+    path = request.full_url.removeprefix(CORE_API)
+    if time.monotonic() < _TOKEN_REFUSED.get(path, 0.0):
+        raise PermissionError(
+            "Home Assistant refused the access token (HTTP 401); the next try waits"
+        )
+    try:
+        return urllib.request.urlopen(request, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401:
+            _TOKEN_REFUSED[path] = time.monotonic() + REFUSED_TOKEN_SECONDS
+            _log(
+                "Home Assistant refused the access token for %s; check the token "
+                "and the rights of its user" % path
+            )
+        raise
+
+
+def _error_body(exc: urllib.error.HTTPError) -> str:
+    """The start of an HTTP error's body, which can itself be cut short."""
+    try:
+        return _redact(exc.read().decode(errors="replace")[:_REDACT_LIMIT])[:400]
+    except Exception as err:  # noqa: BLE001
+        return "unreadable answer (%s)" % type(err).__name__
+
+
 def _call_service(path: str, payload: dict) -> tuple[int, str]:
     request = urllib.request.Request(
         CORE_API + path,
@@ -344,10 +478,10 @@ def _call_service(path: str, payload: dict) -> tuple[int, str]:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=600) as response:
+        with _core_open(request, timeout=600) as response:
             return response.status, response.read().decode()[:400]
     except urllib.error.HTTPError as exc:
-        return exc.code, exc.read().decode()[:400]
+        return exc.code, _error_body(exc)
     except Exception as exc:  # noqa: BLE001
         return 0, "%s: %s" % (type(exc).__name__, exc)
 
@@ -369,10 +503,10 @@ def _core_json(path: str, payload: dict | None = None, method: str = "POST"):
         method=method,
     )
     try:
-        with urllib.request.urlopen(request, timeout=120) as response:
+        with _core_open(request, timeout=120) as response:
             return response.status, json.loads(response.read().decode() or "null")
     except urllib.error.HTTPError as exc:
-        return exc.code, exc.read().decode()[:400]
+        return exc.code, _error_body(exc)
     except Exception as exc:  # noqa: BLE001
         return 0, "%s: %s" % (type(exc).__name__, exc)
 
@@ -590,6 +724,17 @@ def _pair_on_disk() -> bool:
     )
 
 
+def _pair_age() -> float | None:
+    """Seconds since the pair on disk was minted, or None without a pair."""
+    try:
+        return time.time() - max(
+            os.path.getmtime(os.path.join(PAIR_DIR, name))
+            for name in ("xpeng_tokens.json", "xpeng_tenant.json")
+        )
+    except OSError:
+        return None
+
+
 def _pair_is_fresh(max_age_s: int = 3600) -> bool:
     """Whether the pair on disk was minted recently enough to be worth delivering.
 
@@ -598,15 +743,21 @@ def _pair_is_fresh(max_age_s: int = 3600) -> bool:
     with an older one. An hour is comfortably longer than any outage this exists to
     shorten, and comfortably shorter than the renewal interval.
     """
-    if not _pair_on_disk():
-        return False
-    newest = 0.0
-    for name in ("xpeng_tokens.json", "xpeng_tenant.json"):
-        try:
-            newest = max(newest, os.path.getmtime(os.path.join(PAIR_DIR, name)))
-        except OSError:
-            return False
-    return (time.time() - newest) <= max_age_s
+    age = _pair_age()
+    return age is not None and age <= max_age_s
+
+
+def _home_assistant_down(status: int) -> bool:
+    """Whether a failed delivery with HTTP ``status`` met a stopped Home Assistant.
+
+    A running one refuses a dead pair with a plain 500, so the status alone cannot
+    tell the two apart. /config also names the start-up phase, in which the
+    integration's service can still be missing.
+    """
+    probe, body = _core_json("/config", method="GET")
+    if probe == 200 and isinstance(body, dict):
+        return body.get("state", "RUNNING") != "RUNNING"
+    return not 400 <= status < 500
 
 
 def _deliver_pair(pair_dir: str) -> dict:
@@ -628,7 +779,8 @@ def _deliver_pair(pair_dir: str) -> dict:
       whatever session had just come back.
 
     ``retry_import`` in the result says whether another attempt at *this* pair
-    is worth making without logging in again.
+    is worth making without logging in again. ``refused`` says that Home Assistant
+    was up and did not take the pair, which bounds those attempts.
     """
     state, entry = _entry_report()
 
@@ -639,6 +791,7 @@ def _deliver_pair(pair_dir: str) -> dict:
                 "ok": False,
                 "error": outcome,
                 "retry_import": True,
+                "refused": not _home_assistant_down(0),
             }
         return {"ok": True, "bootstrapped": outcome}
 
@@ -650,6 +803,7 @@ def _deliver_pair(pair_dir: str) -> dict:
                 "fix the option or clear it" % (ENTRY_ID or "?")
             ),
             "retry_import": True,
+            "refused": True,
         }
 
     if state == "unknown":
@@ -681,12 +835,15 @@ def _deliver_pair(pair_dir: str) -> dict:
     )
     if status != 200:
         # A 4xx is the pair being rejected (bad/expired tokens, a mismatch): a new
-        # login is the only cure. 0/5xx is Home Assistant being unavailable, which
-        # this pair survives - retry the delivery, do not mint again.
+        # login is the only cure. Home Assistant being unavailable is something this
+        # pair survives - retry the delivery, do not mint again. A 5xx from a running
+        # Home Assistant can be either, so it is retried a limited number of times.
+        down = _home_assistant_down(status)
         return {
             "ok": False,
             "error": "import_credentials returned %s: %s" % (status, body),
-            "retry_import": status == 0 or status >= 500,
+            "retry_import": down or status == 0 or status >= 500,
+            "refused": not down,
         }
     return {"ok": True, "imported": body}
 
@@ -706,7 +863,6 @@ def renew() -> dict:
                 "ok": False,
                 "error": detail,
                 "retry_import": False,
-                "retry_in": RETRY_LOGIN_SECONDS,
                 "ms": int((time.time() - started) * 1000),
             }
 
@@ -715,6 +871,14 @@ def renew() -> dict:
         result["onboarding"] = detail
         result["ms"] = int((time.time() - started) * 1000)
         return result
+    except LoginRefused as exc:
+        return {
+            "ok": False,
+            "error": str(exc),
+            "retry_import": False,
+            "login_refused": True,
+            "ms": int((time.time() - started) * 1000),
+        }
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": "onboarding timed out", "ms": int((time.time() - started) * 1000)}
     except Exception as exc:  # noqa: BLE001
@@ -749,6 +913,33 @@ def _next_delay(result: dict) -> int:
     return max(RETRY_IMPORT_SECONDS, int(result.get("retry_in") or RETRY_LOGIN_SECONDS))
 
 
+def _count_login_failure(result: dict) -> None:
+    """Set ``retry_in``: the wait doubles with each login that brought nothing."""
+    STATE["login_failures"] += 1
+    wait, failures = RETRY_LOGIN_SECONDS, STATE["login_failures"]
+    if result.get("login_refused"):
+        STATE["login_refusals"] += 1
+        wait, failures = REFUSED_LOGIN_SECONDS, STATE["login_refusals"]
+    result["retry_in"] = min(MAX_LOGIN_RETRY_SECONDS, wait * 2 ** (failures - 1))
+
+
+def _count_success() -> None:
+    STATE["login_failures"] = STATE["login_refusals"] = STATE["import_refusals"] = 0
+    STATE["renewed_at"] = time.monotonic()
+
+
+def _first_delay() -> int:
+    """Seconds from the start of the app to its first scheduled renewal.
+
+    Counted from the last pair, so a restart does not add a whole interval to the
+    age of the session.
+    """
+    age = _pair_age()
+    if age is None:
+        return RENEW_INTERVAL
+    return min(RENEW_INTERVAL, max(STARTUP_SETTLE_SECONDS, int(RENEW_INTERVAL - age)))
+
+
 def _no_entry_yet() -> bool:
     """Whether Home Assistant answered *and* has no XPENG entry worth keeping.
 
@@ -780,6 +971,10 @@ def _credentials_entity() -> str:
     scheduler then never saw a dead login and waited out the whole interval - measured
     2026-12-22, when restarts kept resetting that interval and the car stayed dark
     until a renewal was forced by hand.
+
+    With several cars the scan can meet another car's sensor. Its ``account``
+    attribute names the account the entry belongs to, so that decides; without a
+    match no sensor is used, because following the wrong one never stops renewing.
     """
     if _CREDENTIALS_ENTITY:
         return _CREDENTIALS_ENTITY[0]
@@ -796,13 +991,18 @@ def _credentials_entity() -> str:
             return ""
     status, body = _core_json("/states", method="GET")
     if status == 200 and isinstance(body, list):
+        accounts: dict[str, str] = {}
         for state in body:
             entity_id = str(state.get("entity_id") or "") if isinstance(state, dict) else ""
             if entity_id.startswith("binary_sensor.xpeng_") and entity_id.endswith(
                 "_credentials_valid"
             ):
-                _CREDENTIALS_ENTITY.append(entity_id)
-                break
+                account = (state.get("attributes") or {}).get("account")
+                accounts[entity_id] = str(account or "").strip().lower()
+        found = list(accounts)
+        if len(found) > 1:
+            found = [e for e in found if EMAIL and accounts[e] == EMAIL.lower()]
+        _CREDENTIALS_ENTITY.extend(found[:1])
     return _CREDENTIALS_ENTITY[0] if _CREDENTIALS_ENTITY else ""
 
 
@@ -823,6 +1023,22 @@ def _credentials_invalid() -> bool:
     # Stale id (renamed entity, or a different VIN): forget it and rediscover.
     _CREDENTIALS_ENTITY.clear()
     return False
+
+
+def _watch_credentials() -> bool:
+    """Whether "credentials invalid" may start a renewal ahead of the timer.
+
+    Not while a retry is already timed: its wait is what protects the account. And
+    not right after a renewal, because the sensor needs time to follow it.
+    """
+    if STATE["pending_import"] or STATE["login_failures"]:
+        return False
+    if STATE["renewed_at"] is None:
+        return True
+    grace = min(
+        MAX_LOGIN_RETRY_SECONDS, INVALID_GRACE_SECONDS * 2 ** STATE["invalid_streak"]
+    )
+    return time.monotonic() - STATE["renewed_at"] >= grace
 
 
 def _renewal_due(now: float, next_run: float, credentials_invalid: bool) -> str:
@@ -854,33 +1070,42 @@ def _scheduler(tick: float | None = None) -> None:
     """
     if RENEW_INTERVAL <= 0:
         _log("scheduler disabled (renew_interval=0): renewals must be triggered")
+        if not RENEW_TOKEN:
+            _log("[!] nothing can trigger a renewal. " + NO_RENEW_TOKEN)
+            _notify(
+                "XPENG renewal is off",
+                "The timer is off (renew_interval is 0). " + NO_RENEW_TOKEN,
+            )
         return
 
-    # A fresh install should not wait out a whole interval for its first renewal -
-    # that wait is what made "trigger it once by hand" a documented step.
-    if _no_entry_yet():
-        _log("no config entry yet: renewing now to create it")
-        result = _run_locked()
-        if not result["ok"] and result.get("retry_import"):
+    delay = _first_delay()
+    try:
+        # A fresh install should not wait out a whole interval for its first renewal -
+        # that wait is what made "trigger it once by hand" a documented step.
+        if _no_entry_yet():
+            _log("no config entry yet: renewing now to create it")
+            delay = _next_delay(_run_locked())
+        elif _pair_on_disk() and _pair_is_fresh() and _credentials_invalid():
+            # The add-on restarted between minting a pair and delivering it (a build,
+            # a supervisor restart): the login has already evicted the session, so the
+            # pair on disk is the thing to deliver - and doing it now, without a new
+            # login, is what keeps this window short.
             STATE["pending_import"] = True
-    elif _pair_on_disk() and _pair_is_fresh() and _credentials_invalid():
-        # The add-on restarted between minting a pair and delivering it (a build,
-        # a supervisor restart): the login has already evicted the session, so the
-        # pair on disk is the thing to deliver - and doing it now, without a new
-        # login, is what keeps this window short.
-        STATE["pending_import"] = True
-        _log(
-            "credentials are invalid and a freshly minted pair is on disk: "
-            "delivering it without another login"
-        )
+            delay = RETRY_IMPORT_SECONDS
+            _log(
+                "credentials are invalid and a freshly minted pair is on disk: "
+                "delivering it without another login"
+            )
+    except Exception as exc:  # noqa: BLE001 - a dead thread never renews again
+        _log("scheduler: start-up check failed: %s: %s" % (type(exc).__name__, exc))
 
-    STATE["next_run"] = time.time() + RENEW_INTERVAL
+    STATE["next_run"] = time.monotonic() + delay
     # 10s floor so a misconfigured zero cannot become a hot loop. `tick` lets a test
     # drive the loop without waiting out a real interval.
     interval = max(10, INVALID_POLL_INTERVAL) if tick is None else tick
     _log(
-        "scheduler: renew every %ds, credentials checked every %ds"
-        % (RENEW_INTERVAL, interval)
+        "scheduler: renew every %ds, first in %ds, credentials checked every %ds"
+        % (RENEW_INTERVAL, delay, interval)
     )
     while True:
         # Sleep until the next attempt is actually due, not just until the next
@@ -888,36 +1113,50 @@ def _scheduler(tick: float | None = None) -> None:
         # 300s poll would turn 60 seconds into five minutes of dark.
         sleep_for = interval
         if STATE["next_run"]:
-            sleep_for = min(interval, max(5, STATE["next_run"] - time.time()))
+            sleep_for = min(interval, max(5, STATE["next_run"] - time.monotonic()))
         time.sleep(sleep_for)
-        reason = _renewal_due(time.time(), STATE["next_run"], _credentials_invalid())
-        if not reason:
-            continue
-        result = _run_locked()
-        if result.get("error") == "a renewal is already running":
-            _log("scheduler: a renewal is already running, will retry")
-            continue
-        delay = _next_delay(result)
-        STATE["next_run"] = time.time() + delay
-        STATE["schedule_reason"] = reason
-        _log(
-            "scheduler: %s (%s) ok=%s next in %ds%s"
-            % (
-                "delivered saved pair" if STATE["last"].get("kind") == "import"
-                else "renewed",
-                reason,
-                result.get("ok"),
-                delay,
-                " (pending import)" if STATE["pending_import"] else "",
+        try:
+            invalid = False
+            if _watch_credentials():
+                invalid = _credentials_invalid()
+                if not invalid:
+                    STATE["invalid_streak"] = 0
+            reason = _renewal_due(time.monotonic(), STATE["next_run"], invalid)
+            if not reason:
+                continue
+            result = _run_locked()
+            if result.get("error") == "a renewal is already running":
+                _log("scheduler: a renewal is already running, will retry")
+                continue
+            if result["ok"] and invalid:
+                STATE["invalid_streak"] += 1
+            delay = _next_delay(result)
+            STATE["next_run"] = time.monotonic() + delay
+            STATE["schedule_reason"] = reason
+            _log(
+                "scheduler: %s (%s) ok=%s next in %ds%s"
+                % (
+                    "delivered saved pair" if STATE["last"].get("kind") == "import"
+                    else "renewed",
+                    reason,
+                    result.get("ok"),
+                    delay,
+                    " (pending import)" if STATE["pending_import"] else "",
+                )
             )
-        )
+        except Exception as exc:  # noqa: BLE001 - a dead thread never renews again
+            _log("scheduler: this round failed: %s: %s" % (type(exc).__name__, exc))
+            STATE["next_run"] = max(
+                STATE["next_run"], time.monotonic() + RETRY_LOGIN_SECONDS
+            )
 
 
 def _record_result(result: dict, kind: str = "renew") -> None:
     """Counters and the user-facing notification, for one attempt."""
     if kind == "renew":
         STATE["renewals"] += 1
-    STATE["last"] = {**result, "at": time.time(), "kind": kind}
+    result.update(at=time.time(), kind=kind)
+    STATE["last"] = _public(result)
     if result["ok"]:
         STATE["consecutive_failures"] = 0
         _log("%s ok in %sms" % (kind, result.get("ms")))
@@ -927,6 +1166,15 @@ def _record_result(result: dict, kind: str = "renew") -> None:
     STATE["failures"] += 1
     STATE["consecutive_failures"] += 1
     _log("%s failed: %s" % (kind, result.get("error")))
+    if result.get("login_refused"):
+        _notify(
+            "XPENG login refused",
+            "XPENG refused the login. Check the email and the password in the "
+            "options of the renewal app. The next attempt is in %d minutes. "
+            "Reason: %s"
+            % (_next_delay(result) // 60, _redact(str(result.get("error")))[:300]),
+        )
+        return
     if STATE["consecutive_failures"] >= NOTIFY_AFTER:
         _notify(
             "XPENG renewal failing",
@@ -935,7 +1183,8 @@ def _record_result(result: dict, kind: str = "renew") -> None:
         )
 
 
-def _run_locked() -> dict:
+def _run_locked(manual: bool = False) -> dict:
+    """One attempt. ``manual`` skips the wait before a login, never the lock."""
     if not LOCK.acquire(blocking=False):
         return {"ok": False, "error": "a renewal is already running"}
     try:
@@ -946,22 +1195,44 @@ def _run_locked() -> dict:
         # the login to fix a delivery failure would only lengthen the outage.
         if STATE["pending_import"]:
             STATE["import_retries"] += 1
+            fresh = _pair_is_fresh()
             result = retry_pending_import()
-            if result["ok"] or result.get("retry_import"):
+            if result.get("refused"):
+                STATE["import_refusals"] += 1
+            give_up = not result.get("retry_import") or (
+                result.get("refused")
+                and (not fresh or STATE["import_refusals"] >= MAX_IMPORT_REFUSALS)
+            )
+            if result["ok"] or not give_up:
                 STATE["pending_import"] = not result["ok"]
+                if result["ok"]:
+                    _count_success()
                 _record_result(result, kind="import")
                 return result
             # The pair itself was refused (not a transient HA failure), so only a
-            # fresh login can help now.
+            # fresh login can help now. When a fresh pair was refused, that login is
+            # one more in a row and waits like a failed one; the first 4xx does not.
             STATE["pending_import"] = False
+            if fresh:
+                wait_first = bool(result.get("retry_import") or STATE["login_failures"])
+                result["retry_import"] = False
+                _count_login_failure(result)
+                if wait_first and not manual:
+                    _record_result(result, kind="import")
+                    return result
             _log(
                 "the saved pair was refused (%s); minting a new one"
                 % result.get("error")
             )
 
         result = renew()
-        if not result["ok"] and result.get("retry_import"):
+        if result["ok"]:
+            _count_success()
+        elif result.get("retry_import"):
             STATE["pending_import"] = True
+            STATE["import_refusals"] = 1 if result.get("refused") else 0
+        else:
+            _count_login_failure(result)
         _record_result(result)
         return result
     finally:
@@ -981,8 +1252,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         if self.path.rstrip("/") not in ("/healthz", ""):
             return self._json(404, {"ok": False, "error": "GET /healthz"})
-        return self._json(200, {
-            "ok": True,
+        enabled = RENEW_INTERVAL > 0
+        alive = _SCHEDULER_THREAD is not None and _SCHEDULER_THREAD.is_alive()
+        healthy = alive or not enabled
+        return self._json(200 if healthy else 503, {
+            "ok": healthy,
             "uptime_s": int(time.time() - STATE["started_at"]),
             "renewals": STATE["renewals"],
             "failures": STATE["failures"],
@@ -992,8 +1266,9 @@ class Handler(BaseHTTPRequestHandler):
             "import_retries": STATE["import_retries"],
             "last": STATE["last"],
             "scheduler": {
+                "alive": alive,
                 "interval_s": RENEW_INTERVAL,
-                "next_run_s": max(0, int(STATE["next_run"] - time.time()))
+                "next_run_s": max(0, int(STATE["next_run"] - time.monotonic()))
                 if STATE["next_run"]
                 else None,
                 "last_reason": STATE["schedule_reason"] or None,
@@ -1006,26 +1281,30 @@ class Handler(BaseHTTPRequestHandler):
                 **({"solver_url_note": SOLVER_URL_NOTE} if SOLVER_URL_NOTE else {}),
                 "pair_dir": PAIR_DIR,
                 "device_id": "configured" if DEVICE_ID else "remembered/generated",
-                "auth": "bearer" if RENEW_TOKEN else "open",
+                "auth": "bearer" if RENEW_TOKEN else "refused",
             },
         })
 
     def do_POST(self):  # noqa: N802
         if self.path.rstrip("/") != "/renew":
             return self._json(404, {"ok": False, "error": "POST /renew"})
-        if RENEW_TOKEN and self.headers.get("Authorization") != "Bearer " + RENEW_TOKEN:
+        if not RENEW_TOKEN:
+            _log("refused POST /renew: the renew_token option is empty")
+            return self._json(403, {"ok": False, "error": NO_RENEW_TOKEN})
+        sent = (self.headers.get("Authorization") or "").encode("latin-1", "replace")
+        if not hmac.compare_digest(sent, ("Bearer " + RENEW_TOKEN).encode()):
             return self._json(401, {"ok": False, "error": "unauthorised"})
         length = int(self.headers.get("Content-Length") or 0)
         if length:
             self.rfile.read(length)
-        result = _run_locked()
+        result = _run_locked(manual=True)
         # A manual trigger is a renewal: move the scheduled one out by the interval,
         # or the timer fires minutes later and logs in again (that happened on
         # 2026-10-17: a manual renew at 21:44, the scheduled run at 21:48 evicted the
         # session a second time while HA was restarting, and the import failed).
-        STATE["next_run"] = time.time() + _next_delay(result)
+        STATE["next_run"] = time.monotonic() + _next_delay(result)
         _log("manual trigger: next scheduled attempt in %ds" % _next_delay(result))
-        return self._json(200 if result["ok"] else 502, result)
+        return self._json(200 if result["ok"] else 502, _public(result))
 
     def log_message(self, fmt, *args):  # route access logs through our prefix
         _log(fmt % args)
@@ -1033,12 +1312,18 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT") or OPTIONS.get("port") or 8090)
+    try:
+        # The browser runs as another user, and a mounted file can be open to all.
+        os.chmod(os.environ.get("OPTIONS_PATH", "/data/options.json"), 0o600)
+    except OSError:
+        pass
     if SOLVER_URL_NOTE:
         # Startup, not first renewal: a corrected address is worth seeing before
         # the run that would have failed cryptically three hours later.
         _log("[!] " + SOLVER_URL_NOTE)
     _log("listening on :%d (email=%s solver=%s auth=%s)"
          % (port, "set" if EMAIL else "<unset>", SOLVER_URL or "<unset>",
-            "bearer" if RENEW_TOKEN else "open"))
-    threading.Thread(target=_scheduler, name="scheduler", daemon=True).start()
+            "bearer" if RENEW_TOKEN else "refused"))
+    _SCHEDULER_THREAD = threading.Thread(target=_scheduler, name="scheduler", daemon=True)
+    _SCHEDULER_THREAD.start()
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()

@@ -1,5 +1,5 @@
 name: XPENG credential renewal
-version: "0.1.25"
+version: "0.1.25.1"
 slug: xpeng_renew
 description: >-
   Renews XPENG credentials unattended. Solves the login slider through the solver
@@ -50,9 +50,11 @@ options:
   # were exercised on a live install; only this one worked.
   solver_url: "http://571f4c18-xpeng-slider-solver:8080"
   solver_token: ""
+  # The bearer token of POST /renew. While it is empty, the app refuses every
+  # POST /renew with 403. The app's own timer needs no token.
   renew_token: ""
   # Send a persistent notification after every successful renewal. Failures still
-  # notify after two consecutive attempts either way. Turn this off on an install
+  # notify after two consecutive attempts either way, a refused login at once. Turn this off on an install
   # that renews on its own timer and does not want a card every interval.
   notify_on_success: true
   pair_dir: "/config/xpeng-secrets"

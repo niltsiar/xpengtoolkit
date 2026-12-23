@@ -4,7 +4,7 @@ A second slot of [XPENG credential renewal](../xpeng_renew) for a second car on 
 own XPENG account (XPENG keeps one active session per account, so two cars need two
 accounts).
 
-It is the **same worker and the same published image**, with two defaults changed:
+It is the **same worker**, as the published image, with two defaults changed:
 
 | Setting | This slot | The first slot |
 | --- | --- | --- |
@@ -17,6 +17,7 @@ solver; see the [two cars, two accounts](https://xpengtoolkit.github.io/xpengtoo
 section of the guide.
 
 Do not copy `renew_server.py` or the Dockerfile into this directory. The app pulls
-`ghcr.io/xpengtoolkit/xpeng-renew`, published by the `Renewal image` workflow, so
-both slots always run the same code. `tests/test_addon_slots.py` fails if the
-versions, options or schema drift apart.
+`ghcr.io/xpengtoolkit/xpeng-renew`, published by the `Renewal image` workflow. The
+first slot builds from this repository, so a version with a fourth number (`0.1.25.1`)
+exists only there, and this slot runs the published version it is based on (`0.1.25`).
+`tests/test_addon_slots.py` fails if the versions, options or schema drift apart.

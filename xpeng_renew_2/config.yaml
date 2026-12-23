@@ -5,12 +5,13 @@
 #   * slug / name / description;
 #   * `image:` instead of a Dockerfile — the Renewal image workflow already
 #     publishes the worker, and the Supervisor pulls that image tagged with
-#     `version`. A copied Dockerfile would need the Playwright base and npm
+#     `version`, so `version` must be a published tag. A copied Dockerfile would need the Playwright base and npm
 #     install again, and a copied worker is how two apps drift apart;
 #   * host port 8091 (the worker still listens on 8090 inside the container);
 #   * `pair_dir` defaults to /config/xpeng-secrets-2.
 # tests/test_addon_slots.py keeps version, options and schema in step with
-# xpeng_renew/config.yaml.
+# xpeng_renew/config.yaml. A fourth version number there is not published, so it is
+# left out here.
 name: XPENG credential renewal (2nd car)
 version: "0.1.25"
 slug: xpeng_renew_2
@@ -48,6 +49,7 @@ options:
   invalid_poll_interval: 300
   solver_url: "http://571f4c18-xpeng-slider-solver:8080"
   solver_token: ""
+  # Set it: POST /renew must not be open to the network.
   renew_token: ""
   notify_on_success: true
   # This slot's own pair directory. The first slot uses /config/xpeng-secrets, and

@@ -34,7 +34,7 @@ Both are needed, and both are ordinary apps:
   `https://github.com/xpengtoolkit/xpengtoolkit`, then install it.
 
 A second car on its own XPENG account installs the repository's second slot,
-**XPENG credential renewal (2nd car)**: the same worker and the same published image,
+**XPENG credential renewal (2nd car)**: the same worker, as the published image,
 with host port `8091` and `pair_dir` `/config/xpeng-secrets-2` as its defaults. Give
 it the second account's email and password and leave `entry_id` empty — the pair's VIN
 selects its own config entry. The first slot's defaults are port `8090` and
@@ -48,8 +48,8 @@ Configure the worker:
 | `device_id` | optional, and worth pinning — see [the device identity](#4-the-device-identity) below. Leave empty and the first renewal's device id is remembered and reused, so the identity at least does not change every two hours. |
 | `solver_url` | where the solver app listens. Defaults to `http://571f4c18-xpeng-slider-solver:8080`, the solver's container hostname as installed from the store. |
 | `solver_token` | the solver's `solver_token`, if you set one. |
-| `renew_token` | what the automation presents to `POST /renew`. **Set this** — the worker holds your password. |
-| `notify_on_success` | send a persistent notification after every successful renewal (default `true`). Failures still notify after two consecutive attempts. |
+| `renew_token` | what the automation presents to `POST /renew`. While it is empty, the app refuses every `POST /renew` with `403`. The app's own timer needs no token. |
+| `notify_on_success` | send a persistent notification after every successful renewal (default `true`). Failures still notify after two consecutive attempts, and a login that XPENG refuses notifies at once. |
 | `pair_dir` | where the fresh pair is written for Home Assistant to read; `/config/xpeng-secrets` by default. |
 | `entry_id` | target one config entry by its id instead of the entry whose title matches this pair's VIN. Only needed when more than one XPENG entry exists — two cars on two accounts — or when the entry was renamed. A pair whose VIN matches no entry creates a new one rather than landing in the only existing entry. |
 | `command_mode` | what the integration may do to the car when this app creates the entry (`read_only`, `safe`, `safe_plus`, `full`; `charging` is the old name for `safe_plus`). Defaults to `safe_plus` - see the README's Command permissions section |
@@ -165,9 +165,22 @@ replaced within a few minutes. That was the one thing an outside scheduler could
 that a plain timer cannot, and section 2's bootstrap means the first renewal needs no
 trigger either.
 
+**How long it waits after a failure.** A failed login is tried again after 5 minutes,
+and each further failure in a row doubles that, up to 6 hours. When XPENG refuses the
+email or the password, the waits are 1, 2, 4 and then 6 hours, and the app sends a
+notification at the first refusal. "Credentials invalid" does not shorten these waits,
+and it is ignored for 30 minutes after a successful renewal. `POST /renew` always tries
+at once, so an automation that repeats it with a wrong password logs in every time.
+
+**When Home Assistant does not take the pair.** While Home Assistant is down or starting,
+the app keeps the pair and delivers it again every minute, without a login. When Home
+Assistant runs and refuses the pair, the app stops after 5 deliveries and logs in again
+after the wait above. A pair older than an hour gets one delivery.
+
 What an automation adds is **control**: Home Assistant deciding when to renew, rather
 than the app. If you want that, set **`renew_interval: 0`** on the app first, so the two
-are not both renewing.
+are not both renewing, and set **`renew_token`**, because the app refuses a `POST /renew`
+without one.
 
 **Visibility does not need any of it.** `sensor.xpeng_<the last six characters of your
 VIN>_last_renewal` is a timestamp set by every path that installs a token + tenant pair -
@@ -246,7 +259,8 @@ cap, and the failure state for the case where it did not.
                        - state_attr('input_datetime.xpeng_last_renewal', 'timestamp')) > 6000 }}
       then:
         # Order is the failure policy. A non-2xx answer (the worker returns 502
-        # for a failed renewal, 401 for a bad token) raises, an action error
+        # for a failed renewal, 401 for a bad token, 403 without a configured
+        # one) raises, an action error
         # stops the sequence, and the stamp below is therefore skipped — so a
         # failed renewal is retried on the next trigger instead of being
         # suppressed for a whole interval.
@@ -407,7 +421,9 @@ Read these in order:
    lines and whatever the browser or the API said, so it is usually the whole
    answer. Treat it as sensitive: it describes the account's login attempts.
 2. **`GET http://<your-ha-host>:8090/healthz`** — renewals, failures, consecutive
-   failures, and the last outcome including what `import_credentials` returned.
+   failures, and the time, duration and error of the last attempt. It has no auth, so
+   the error is shown without the email, VIN, device id and tokens. It answers `503`
+   when the app's timer is on but has stopped.
 3. **The HA log**, for `homeassistant.components.rest_command` errors: they name
    the status the worker answered with.
 4. **Most entities `unknown` while the credentials are healthy** — that is the
@@ -416,7 +432,8 @@ Read these in order:
    problem. Look for `MQTT connection refused: rc=Not authorized`, then count the
    distinct `clientId`s.
 
-The worker raises a persistent notification after **two consecutive failures**, and
+The worker raises a persistent notification after **two consecutive failures**, at once
+when XPENG refuses the email or the password, and
 one after each successful renewal unless `notify_on_success` is false. The success
 card is the repetitive one on an install that renews on its own timer; failures keep
 notifying either way.
@@ -501,8 +518,8 @@ Then set the blueprint's action to:
 ```
 
 `{{ message }}` is what the blueprint works out from whichever check fired, and
-`{{ trigger.id }}` names it: `credentials`, `mqtt`, `polling`, `renewal`, `recovered` or
-`mqtt_recovered`. Both are available to any action you put there.
+`{{ trigger.id }}` names it: `credentials`, `mqtt`, `polling`, `renewal`, `recovered`,
+`mqtt_recovered` or `polling_recovered`. Both are available to any action you put there.
 
 ### What it checks, and the version floor
 
@@ -511,7 +528,7 @@ Then set the blueprint's action to:
 | Credentials valid | `off` for 20 minutes | Covers a renewal (about a minute) and a session being replaced |
 | MQTT connected | `off` for 30 minutes | The broker, not the car: blips while parked are normal |
 | Polling status | `Reconnecting` for 45 minutes | `Parked` is the healthy idle state and stays silent |
-| The renewal app | its persistent notification appears | It posts that after two consecutive failed renewals, so this forwards it |
+| The renewal app | its persistent notification appears | It posts that after two consecutive failed renewals or a refused login, so this forwards it |
 
 Needs **Home Assistant 2026.6** or newer (the per-trigger `note:` fields) and integration
 **0.4.4+**, which is where the health binary sensors arrived. An older install carries

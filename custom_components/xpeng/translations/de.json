@@ -24,7 +24,7 @@
           "email_code": "6-stelliger Code, der an deine E-Mail gesendet wurde",
           "usable_battery_kwh": "Trage hier das Batteriepaket deines Fahrzeugs ein, und zwar anhand der Bezeichnung, unter der es bekannt ist. Eine VIN verrät nur die Modellfamilie, daher kann diesen Wert nichts für dich auswählen. Nutzbare kWh: G6 66,0 Paket = 65,3 | G6 68,5 = 67,8 | G6 80,8 = 80,0 | G6 87,5 (MY24 NMC) = 87,5 | G9 78,2 = 75,8 | G9 79,0 = 78,2 | G9 93,1 (LFP, MY25 aufwärts) = 92,2 | G9 98,0 (NMC, MY23-24) = 93,1. Nur die Schätzung des Standverbrauchs verwendet diesen Wert.",
           "command_mode": "Safe Plus ist die Voreinstellung für eine neue Installation: Status, Klima, Licht, Verriegeln und Laden, wobei Entriegeln, Kofferraum und Fenster, OTA und Rohbefehle ausgeschaltet bleiben. Read only und Safe sind enger gefasst; Full access enthält das Entriegeln. Custom wird unter Konfigurieren angeboten.",
-          "allow_wake": "Das Aufwecken eines schlafenden Fahrzeugs kostet etwas von seiner 12-V-Batterie und wird nur genutzt, um einen frischen Vollzustand zu holen. Lade- und Fahrabfragen sind nicht betroffen."
+          "allow_wake": "Das Aufwecken eines schlafenden Fahrzeugs kostet etwas von seiner 12-V-Batterie. Ist dies ausgeschaltet, weckt die Integration ein geparktes Fahrzeug nie von selbst auf, daher können die Sensorwerte älter sein. Sie fragt weiterhin ein ladendes oder fahrendes Fahrzeug nach Aktualisierungen und aktualisiert den Zustand einmal nach einem Verriegelungs- oder X-Guard-Befehl, den du sendest."
         }
       },
       "reauth_confirm": {
@@ -63,7 +63,7 @@
           "vin": "Die 17-stellige VIN deines Fahrzeugs - sie bestimmt die Entitäts-IDs dieses Eintrags.",
           "usable_battery_kwh": "Trage hier das Batteriepaket deines Fahrzeugs ein, und zwar anhand der Bezeichnung, unter der es bekannt ist. Eine VIN verrät nur die Modellfamilie, daher kann diesen Wert nichts für dich auswählen. Nutzbare kWh: G6 66,0 Paket = 65,3 | G6 68,5 = 67,8 | G6 80,8 = 80,0 | G6 87,5 (MY24 NMC) = 87,5 | G9 78,2 = 75,8 | G9 79,0 = 78,2 | G9 93,1 (LFP, MY25 aufwärts) = 92,2 | G9 98,0 (NMC, MY23-24) = 93,1. Nur die Schätzung des Standverbrauchs verwendet diesen Wert.",
           "command_mode": "Safe Plus ist die Voreinstellung für eine neue Installation: Status, Klima, Licht, Verriegeln und Laden, wobei Entriegeln, Kofferraum und Fenster, OTA und Rohbefehle ausgeschaltet bleiben. Read only und Safe sind enger gefasst; Full access enthält das Entriegeln. Custom wird unter Konfigurieren angeboten.",
-          "allow_wake": "Das Aufwecken eines schlafenden Fahrzeugs kostet etwas von seiner 12-V-Batterie und wird nur genutzt, um einen frischen Vollzustand zu holen. Lade- und Fahrabfragen sind nicht betroffen."
+          "allow_wake": "Das Aufwecken eines schlafenden Fahrzeugs kostet etwas von seiner 12-V-Batterie. Ist dies ausgeschaltet, weckt die Integration ein geparktes Fahrzeug nie von selbst auf, daher können die Sensorwerte älter sein. Sie fragt weiterhin ein ladendes oder fahrendes Fahrzeug nach Aktualisierungen und aktualisiert den Zustand einmal nach einem Verriegelungs- oder X-Guard-Befehl, den du sendest."
         }
       },
       "email_password": {
@@ -99,7 +99,7 @@
           "vin": "Wird aus der Token-Datei gelesen, wenn sie eine enthält, daher meist leer lassen",
           "usable_battery_kwh": "Trage hier das Batteriepaket deines Fahrzeugs ein, und zwar anhand der Bezeichnung, unter der es bekannt ist. Eine VIN verrät nur die Modellfamilie, daher kann diesen Wert nichts für dich auswählen. Nutzbare kWh: G6 66,0 Paket = 65,3 | G6 68,5 = 67,8 | G6 80,8 = 80,0 | G6 87,5 (MY24 NMC) = 87,5 | G9 78,2 = 75,8 | G9 79,0 = 78,2 | G9 93,1 (LFP, MY25 aufwärts) = 92,2 | G9 98,0 (NMC, MY23-24) = 93,1. Nur die Schätzung des Standverbrauchs verwendet diesen Wert.",
           "command_mode": "Safe Plus ist die Voreinstellung für eine neue Installation: Status, Klima, Licht, Verriegeln und Laden, wobei Entriegeln, Kofferraum und Fenster, OTA und Rohbefehle ausgeschaltet bleiben. Read only und Safe sind enger gefasst; Full access enthält das Entriegeln. Custom wird unter Konfigurieren angeboten.",
-          "allow_wake": "Das Aufwecken eines schlafenden Fahrzeugs kostet etwas von seiner 12-V-Batterie und wird nur genutzt, um einen frischen Vollzustand zu holen. Lade- und Fahrabfragen sind nicht betroffen."
+          "allow_wake": "Das Aufwecken eines schlafenden Fahrzeugs kostet etwas von seiner 12-V-Batterie. Ist dies ausgeschaltet, weckt die Integration ein geparktes Fahrzeug nie von selbst auf, daher können die Sensorwerte älter sein. Sie fragt weiterhin ein ladendes oder fahrendes Fahrzeug nach Aktualisierungen und aktualisiert den Zustand einmal nach einem Verriegelungs- oder X-Guard-Befehl, den du sendest."
         }
       },
       "command_mode": {
@@ -111,7 +111,7 @@
         },
         "data_description": {
           "command_mode": "Safe Plus ist die Voreinstellung für eine neue Installation: Status, Klima, Licht, Verriegeln und Laden, wobei Entriegeln, Kofferraum und Fenster, OTA und Rohbefehle ausgeschaltet bleiben. Read only und Safe sind enger gefasst; Full access ist das, was die Integration vor dieser Option getan hat, und enthält das Entriegeln. Wähle Custom, um stattdessen pro Fähigkeitsgruppe zu entscheiden.",
-          "allow_wake": "Das Aufwecken eines schlafenden Fahrzeugs kostet etwas von seiner 12-V-Batterie und wird nur genutzt, um einen frischen Vollzustand zu holen. Schaltest du dies aus, arbeitet die Integration streng passiv, zum Preis veralteterer Sensoren."
+          "allow_wake": "Das Aufwecken eines schlafenden Fahrzeugs kostet etwas von seiner 12-V-Batterie. Ist dies ausgeschaltet, weckt die Integration ein geparktes Fahrzeug nie von selbst auf, daher können die Sensorwerte älter sein. Sie fragt weiterhin ein ladendes oder fahrendes Fahrzeug nach Aktualisierungen und aktualisiert den Zustand einmal nach einem Verriegelungs- oder X-Guard-Befehl, den du sendest."
         }
       }
     },
@@ -130,7 +130,8 @@
       "invalid_tenant": "In den Tenant-Daten fehlt etwas Erforderliches: Sie müssen deviceId und einen nicht leeren Keys-Pool enthalten, und jeder Schlüssel muss Base64 in dem Format sein, das das Onboarding-Tool schreibt. Führe das Onboarding-Tool erneut aus und verwende die Tenant-Datei aus demselben Lauf - Tokens und Tenant gehören zusammen.",
       "invalid_tenant_path": "Der Pfad zur xpeng_tenant.json konnte auf dem Home-Assistant-Host nicht gelesen werden. Prüfe den Pfad oder füge stattdessen den Dateiinhalt ein.",
       "invalid_vin": "Die Token-Datei enthält keine VIN, und es wurde keine eingegeben. Gib die 17-stellige VIN des Fahrzeugs ein, zu dem diese Tokens gehören.",
-      "vin_mismatch": "Das Token-Paar gehört zu einem anderen Fahrzeug als dieser Eintrag. Importiere es stattdessen in den Eintrag der VIN des Paars."
+      "vin_mismatch": "Das Token-Paar gehört zu einem anderen Fahrzeug als dieser Eintrag. Importiere es stattdessen in den Eintrag der VIN des Paars.",
+      "pair_refused": "XPENG lehnt dieses Token-Paar ab, weil seine Anmeldung abgelaufen ist. Es wurde nichts geändert. Führe das Onboarding-Tool erneut aus und importiere die beiden neuen Dateien."
     },
     "abort": {
       "already_configured": "Dieses Fahrzeug ist bereits konfiguriert",
@@ -181,7 +182,7 @@
         },
         "data_description": {
           "command_mode": "Read only, Safe, Safe Plus und Full access sind Voreinstellungen; Custom öffnet einen zweiten Bildschirm und lässt dich jede Fähigkeitsgruppe auf Full, Read only oder Disabled setzen. Eine Installation, die nie konfiguriert wurde, bleibt bei Full access, daher kann eine Änderung hier einer Automatisierung nicht überraschend eine Fähigkeit entziehen.",
-          "allow_wake": "Betrifft nur das Aufwecken eines schlafenden Fahrzeugs für eine vollständige Zustandsaktualisierung. Lade- und Fahrabfragen sind nicht betroffen, weil das Fahrzeug dabei bereits wach ist.",
+          "allow_wake": "Das Aufwecken eines schlafenden Fahrzeugs kostet etwas von seiner 12-V-Batterie. Ist dies ausgeschaltet, weckt die Integration ein geparktes Fahrzeug nie von selbst auf, daher können die Sensorwerte älter sein. Sie fragt weiterhin ein ladendes oder fahrendes Fahrzeug nach Aktualisierungen und aktualisiert den Zustand einmal nach einem Verriegelungs- oder X-Guard-Befehl, den du sendest.",
           "scan_interval": "Wie oft der Fahrzeugzustand per MQTT abgefragt wird (10-3600 Sekunden). Die Abfrage erzwingt nur dann ein Hochladen, wenn das Fahrzeug lädt oder fährt, und weckt es daher nie; ein Ladehinweis hebt die Abfrage auf diesen Takt an.",
           "parked_scan_interval": "Passives Abfrageintervall im Stand (60-7200 Sekunden). Verlangsamt im Stand auch die REST-Abfrage. Weckt das Fahrzeug nie.",
           "mqtt_refresh_interval": "Wiederholungstakt für einen getrennten MQTT-Client und die Altersgrenze hinter dem Anmeldedaten-Sensor (10-300 Sekunden). Anmeldedaten werden bei Bedarf vor einer Verbindung erzeugt; eine laufende Sitzung wird dabei nie erneuert.",
@@ -750,6 +751,14 @@
         },
         "abort": {
           "entry_gone": "Dieser Integrationseintrag existiert nicht mehr, es gab also nichts zu reparieren."
+        },
+        "error": {
+          "pair_refused": "XPENG lehnt dieses Token-Paar ab, weil seine Anmeldung abgelaufen ist. Es wurde nichts geändert. Führe das Onboarding-Tool erneut aus und importiere die beiden neuen Dateien.",
+          "vin_mismatch": "Das Token-Paar gehört zu einem anderen Fahrzeug als dieser Eintrag. Importiere es stattdessen in den Eintrag der VIN des Paars.",
+          "invalid_tokens": "In den Token-Daten fehlt etwas Erforderliches: Sie müssen accessToken enthalten sowie entweder eine mqttAccount-clientId oder eine uid. Führe das Onboarding-Tool erneut aus und verwende die Dateien aus demselben Lauf.",
+          "invalid_tokens_path": "Der Pfad zur xpeng_tokens.json konnte auf dem Home-Assistant-Host nicht gelesen werden. Prüfe den Pfad oder füge stattdessen den Dateiinhalt ein.",
+          "invalid_tenant": "In den Tenant-Daten fehlt etwas Erforderliches: Sie müssen deviceId und einen nicht leeren Keys-Pool enthalten, und jeder Schlüssel muss Base64 in dem Format sein, das das Onboarding-Tool schreibt. Führe das Onboarding-Tool erneut aus und verwende die Tenant-Datei aus demselben Lauf - Tokens und Tenant gehören zusammen.",
+          "invalid_tenant_path": "Der Pfad zur xpeng_tenant.json konnte auf dem Home-Assistant-Host nicht gelesen werden. Prüfe den Pfad oder füge stattdessen den Dateiinhalt ein."
         }
       }
     },
@@ -774,6 +783,14 @@
         },
         "abort": {
           "entry_gone": "Dieser Integrationseintrag existiert nicht mehr, es gab also nichts zu reparieren."
+        },
+        "error": {
+          "pair_refused": "XPENG lehnt dieses Token-Paar ab, weil seine Anmeldung abgelaufen ist. Es wurde nichts geändert. Führe das Onboarding-Tool erneut aus und importiere die beiden neuen Dateien.",
+          "vin_mismatch": "Das Token-Paar gehört zu einem anderen Fahrzeug als dieser Eintrag. Importiere es stattdessen in den Eintrag der VIN des Paars.",
+          "invalid_tokens": "In den Token-Daten fehlt etwas Erforderliches: Sie müssen accessToken enthalten sowie entweder eine mqttAccount-clientId oder eine uid. Führe das Onboarding-Tool erneut aus und verwende die Dateien aus demselben Lauf.",
+          "invalid_tokens_path": "Der Pfad zur xpeng_tokens.json konnte auf dem Home-Assistant-Host nicht gelesen werden. Prüfe den Pfad oder füge stattdessen den Dateiinhalt ein.",
+          "invalid_tenant": "In den Tenant-Daten fehlt etwas Erforderliches: Sie müssen deviceId und einen nicht leeren Keys-Pool enthalten, und jeder Schlüssel muss Base64 in dem Format sein, das das Onboarding-Tool schreibt. Führe das Onboarding-Tool erneut aus und verwende die Tenant-Datei aus demselben Lauf - Tokens und Tenant gehören zusammen.",
+          "invalid_tenant_path": "Der Pfad zur xpeng_tenant.json konnte auf dem Home-Assistant-Host nicht gelesen werden. Prüfe den Pfad oder füge stattdessen den Dateiinhalt ein."
         }
       }
     }

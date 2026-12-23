@@ -29,6 +29,8 @@ vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../../custom_components/
 });
 const Card = registry.get("xpeng-vehicle-card");
 const state = (value, attributes={}) => ({state:String(value),attributes,last_updated:new Date().toISOString()});
+// The entity registry as the frontend holds it: display entries, no unique_id.
+const displayRegistry = rows => Object.fromEntries(rows.map(([entity_id,device_id,translation_key])=>[entity_id,{entity_id,device_id,translation_key,platform:"xpeng",labels:[],has_entity_name:true}]));
 function setup(prefix="xpeng_test") {
   localStorage.clear();
   clipboard.copied.length = 0;
@@ -142,8 +144,24 @@ async function test(name,fn) {await fn();passed++;console.log(`PASS ${name}`);}
     const {card,hass,calls}=setup();let finish;hass.callService=(...args)=>{calls.push(args);return new Promise(resolve=>{finish=resolve;});};const first=card._send(card._action("horn","button.press",{},"Horn"));await card._send(card._action("flash","button.press",{},"Flash"));assert.equal(calls.length,1);finish();await first;
   });
   await test("renamed entities stay anchored to the selected car's registry device",()=>{
-    const {card,hass}=setup();hass.entities={"image.xpeng_test_vehicle_picture":{device_id:"carA"},"lock.renamed_doors":{entity_id:"lock.renamed_doors",platform:"xpeng",device_id:"carA",unique_id:"xpeng_PRIVATE_door_lock"},"lock.other_car":{entity_id:"lock.other_car",platform:"xpeng",device_id:"carB",unique_id:"xpeng_OTHER_door_lock"}};
+    const {card,hass}=setup();hass.entities=displayRegistry([["image.xpeng_test_vehicle_picture","carA","vehicle_picture"],["lock.renamed_doors","carA","door_lock"],["lock.other_car","carB","door_lock"]]);
     assert.equal(card._id("lock"),"lock.renamed_doors");card.setConfig({entity_prefix:"xpeng_test",entities:{horn:false,lock:"lock.renamed_doors"}});assert.equal(card._id("horn"),null);assert.equal(card._id("lock"),"lock.renamed_doors");
+  });
+  await test("every role finds its renamed entity by the integration's translation key",()=>{
+    const {card,hass}=setup();const names=JSON.parse(fs.readFileSync(path.join(__dirname,"../../custom_components/xpeng/translations/en.json"),"utf8")).entity;
+    const slug=name=>name.toLowerCase().replace(/[^a-z0-9]+/g,"_");const roles=[];
+    const entity=card._entity;card._entity=function(role){roles.push(role);return entity.call(this,role);};card.hass=hass;delete card._entity;
+    assert.ok(roles.length>40);
+    const standard=Object.fromEntries(roles.map(role=>[role,card._id(role)]));
+    const image="image.xpeng_test_vehicle_picture";const rows=[];
+    for(const [domain,keys] of Object.entries(names))for(const [key,{name}] of Object.entries(keys))if(name)rows.push([`${domain}.xpeng_test_${slug(name)}`,domain,key]);
+    hass.entities=displayRegistry(rows.map(([id,domain,key])=>[id===image?id:`${domain}.renamed_${key}`,"carA",key]));
+    for(const role of roles){const [,domain,key]=rows.find(([id])=>id===standard[role]);assert.equal(card._id(role),role==="image"?image:`${domain}.renamed_${key}`,role);}
+  });
+  await test("a changed registry is read again",()=>{
+    const {card,hass}=setup();const image=["image.xpeng_test_vehicle_picture","carA","vehicle_picture"];
+    hass.entities=displayRegistry([image,["lock.first","carA","door_lock"]]);assert.equal(card._id("lock"),"lock.first");
+    hass.entities=displayRegistry([image,["lock.second","carA","door_lock"]]);assert.equal(card._id("lock"),"lock.second");
   });
   await test("multiple auto-discovered cars require an explicit selection",()=>{
     const {card,hass}=setup();hass.states["image.xpeng_second_vehicle_picture"]=state("test");card.setConfig({});assert.equal(card._prefix(),null);assert.ok(card.shadowRoot.innerHTML.includes("Choose a vehicle"));

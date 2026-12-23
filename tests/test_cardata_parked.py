@@ -31,6 +31,7 @@ def _load(name: str, path: pathlib.Path):
     return module
 
 
+_load("xpengtest.energy_guard", PKG / "energy_guard.py")
 derive = _load("xpengtest.cardata_derive_parked", PKG / "cardata_derive.py")
 analytics = _load("xpengtest.cardata_analytics_parked", PKG / "cardata_analytics.py")
 

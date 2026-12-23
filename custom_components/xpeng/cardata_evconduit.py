@@ -14,6 +14,7 @@ way. The surface used here is GET-only, and the key is never logged.
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import json
 import logging
 import os
@@ -118,13 +119,39 @@ class ExportFile:
         return self.data_to or self.requested_at
 
 
+def _is_local(host: str | None) -> bool:
+    """Whether *host* names a machine that the public internet cannot reach."""
+    host = (host or "").rstrip(".").lower()
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return bool(host) and (
+            "." not in host
+            or host.endswith((".local", ".localhost", ".lan", ".internal", ".home.arpa"))
+        )
+    return not (getattr(address, "ipv4_mapped", None) or address).is_global
+
+
 def normalize_base(url: str | None) -> str:
-    """A base origin with no trailing slash, or the default."""
+    """A base origin with no trailing slash, or the default.
+
+    Each listing carries the API key, so plain http is only for a local host.
+    """
     text = (url or "").strip().rstrip("/")
     if not text:
         return DEFAULT_BASE_URL
     if not text.startswith(("https://", "http://")):
         text = "https://" + text
+    if text.startswith("http://"):
+        try:
+            local = _is_local(urllib.parse.urlsplit(text).hostname)
+        except ValueError:
+            local = False
+        if not local:
+            raise EvconduitError(
+                "The EVConduit address must start with https://. Plain http would "
+                "send the API key unencrypted and is only for a local server"
+            )
     return text
 
 

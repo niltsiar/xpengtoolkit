@@ -24,7 +24,7 @@
           "email_code": "Code à 6 chiffres envoyé à votre adresse e-mail",
           "usable_battery_kwh": "Réglez cette valeur sur la capacité de la batterie de votre voiture, d'après le chiffre qui la caractérise. Un VIN ne donne que la famille du modèle, donc rien ne peut la choisir à votre place. kWh utiles : batterie G6 66,0 = 65,3 | G6 68,5 = 67,8 | G6 80,8 = 80,0 | G6 87,5 (NMC MY24) = 87,5 | G9 78,2 = 75,8 | G9 79,0 = 78,2 | G9 93,1 (LFP, MY25 et après) = 92,2 | G9 98,0 (NMC, MY23-24) = 93,1. Seule l'estimation de la consommation en stationnement l'utilise.",
           "command_mode": "Safe Plus est la valeur par défaut d'une nouvelle installation : état, climatisation, éclairage, verrouillage et charge, le déverrouillage, le coffre et les vitres, l'OTA et les commandes brutes restant désactivés. Read only et Safe sont plus restrictifs ; Full access inclut le déverrouillage. Custom est proposé sous Configurer.",
-          "allow_wake": "Réveiller une voiture en veille consomme un peu de sa batterie 12 V et sert uniquement à récupérer un état complet à jour. Les relevés de charge et de conduite ne sont pas affectés."
+          "allow_wake": "Réveiller une voiture en veille consomme un peu de sa batterie 12 V. Si cette option est désactivée, l'intégration ne réveille jamais d'elle-même une voiture stationnée, et les capteurs peuvent donc être moins à jour. Elle continue d'interroger une voiture en charge ou en mouvement, et elle actualise l'état une fois après une commande de verrouillage ou X-Guard que vous envoyez."
         }
       },
       "reauth_confirm": {
@@ -63,7 +63,7 @@
           "vin": "Le VIN à 17 caractères de votre véhicule — il détermine les ID d'entité de cette entrée.",
           "usable_battery_kwh": "Réglez cette valeur sur la capacité de la batterie de votre voiture, d'après le chiffre qui la caractérise. Un VIN ne donne que la famille du modèle, donc rien ne peut la choisir à votre place. kWh utiles : batterie G6 66,0 = 65,3 | G6 68,5 = 67,8 | G6 80,8 = 80,0 | G6 87,5 (NMC MY24) = 87,5 | G9 78,2 = 75,8 | G9 79,0 = 78,2 | G9 93,1 (LFP, MY25 et après) = 92,2 | G9 98,0 (NMC, MY23-24) = 93,1. Seule l'estimation de la consommation en stationnement l'utilise.",
           "command_mode": "Safe Plus est la valeur par défaut d'une nouvelle installation : état, climatisation, éclairage, verrouillage et charge, le déverrouillage, le coffre et les vitres, l'OTA et les commandes brutes restant désactivés. Read only et Safe sont plus restrictifs ; Full access inclut le déverrouillage. Custom est proposé sous Configurer.",
-          "allow_wake": "Réveiller une voiture en veille consomme un peu de sa batterie 12 V et sert uniquement à récupérer un état complet à jour. Les relevés de charge et de conduite ne sont pas affectés."
+          "allow_wake": "Réveiller une voiture en veille consomme un peu de sa batterie 12 V. Si cette option est désactivée, l'intégration ne réveille jamais d'elle-même une voiture stationnée, et les capteurs peuvent donc être moins à jour. Elle continue d'interroger une voiture en charge ou en mouvement, et elle actualise l'état une fois après une commande de verrouillage ou X-Guard que vous envoyez."
         }
       },
       "email_password": {
@@ -99,7 +99,7 @@
           "vin": "Lu depuis le fichier de jetons lorsqu'il en contient un ; laissez donc généralement ce champ vide",
           "usable_battery_kwh": "Réglez cette valeur sur la capacité de la batterie de votre voiture, d'après le chiffre qui la caractérise. Un VIN ne donne que la famille du modèle, donc rien ne peut la choisir à votre place. kWh utiles : batterie G6 66,0 = 65,3 | G6 68,5 = 67,8 | G6 80,8 = 80,0 | G6 87,5 (NMC MY24) = 87,5 | G9 78,2 = 75,8 | G9 79,0 = 78,2 | G9 93,1 (LFP, MY25 et après) = 92,2 | G9 98,0 (NMC, MY23-24) = 93,1. Seule l'estimation de la consommation en stationnement l'utilise.",
           "command_mode": "Safe Plus est la valeur par défaut d'une nouvelle installation : état, climatisation, éclairage, verrouillage et charge, le déverrouillage, le coffre et les vitres, l'OTA et les commandes brutes restant désactivés. Read only et Safe sont plus restrictifs ; Full access inclut le déverrouillage. Custom est proposé sous Configurer.",
-          "allow_wake": "Réveiller une voiture en veille consomme un peu de sa batterie 12 V et sert uniquement à récupérer un état complet à jour. Les relevés de charge et de conduite ne sont pas affectés."
+          "allow_wake": "Réveiller une voiture en veille consomme un peu de sa batterie 12 V. Si cette option est désactivée, l'intégration ne réveille jamais d'elle-même une voiture stationnée, et les capteurs peuvent donc être moins à jour. Elle continue d'interroger une voiture en charge ou en mouvement, et elle actualise l'état une fois après une commande de verrouillage ou X-Guard que vous envoyez."
         }
       },
       "command_mode": {
@@ -111,7 +111,7 @@
         },
         "data_description": {
           "command_mode": "Safe Plus est la valeur par défaut d'une nouvelle installation : état, climatisation, éclairage, verrouillage et charge, le déverrouillage, le coffre et les vitres, l'OTA et les commandes brutes restant désactivés. Read only et Safe sont plus restrictifs ; Full access correspond à ce que faisait l'intégration avant l'existence de cette option et inclut le déverrouillage. Choisissez Custom pour choisir par groupe de capacités.",
-          "allow_wake": "Réveiller une voiture en veille consomme un peu de sa batterie 12 V et sert uniquement à récupérer un état complet à jour. Désactiver cette option rend l'intégration strictement passive, au prix de capteurs moins à jour."
+          "allow_wake": "Réveiller une voiture en veille consomme un peu de sa batterie 12 V. Si cette option est désactivée, l'intégration ne réveille jamais d'elle-même une voiture stationnée, et les capteurs peuvent donc être moins à jour. Elle continue d'interroger une voiture en charge ou en mouvement, et elle actualise l'état une fois après une commande de verrouillage ou X-Guard que vous envoyez."
         }
       }
     },
@@ -130,7 +130,8 @@
       "invalid_tenant": "Il manque quelque chose d'obligatoire dans les données de tenant : elles doivent contenir deviceId et un pool de clés non vide, et chaque clé doit être en base64 au format écrit par l'outil d'onboarding. Réexécutez l'outil d'onboarding et utilisez le fichier de tenant de cette même exécution — les jetons et le tenant forment une paire assortie.",
       "invalid_tenant_path": "Impossible de lire ce chemin xpeng_tenant.json sur l'hôte Home Assistant. Vérifiez le chemin, ou collez plutôt le contenu du fichier.",
       "invalid_vin": "Le fichier de jetons ne contient aucun VIN et aucun n'a été saisi. Saisissez le VIN à 17 caractères du véhicule auquel ces jetons appartiennent.",
-      "vin_mismatch": "La paire de jetons appartient à un autre véhicule que cette entrée. Importez-la dans l'entrée correspondant au VIN de la paire."
+      "vin_mismatch": "La paire de jetons appartient à un autre véhicule que cette entrée. Importez-la dans l'entrée correspondant au VIN de la paire.",
+      "pair_refused": "XPENG refuse cette paire de jetons, car sa connexion a expiré. Rien n'a été modifié. Réexécutez l'outil d'onboarding et importez les deux nouveaux fichiers."
     },
     "abort": {
       "already_configured": "Ce véhicule est déjà configuré",
@@ -181,7 +182,7 @@
         },
         "data_description": {
           "command_mode": "Read only, Safe, Safe Plus et Full access sont des préréglages ; Custom ouvre un second écran et vous permet de régler chaque groupe de capacités sur Full, Read only ou Disabled. Une installation qui n'a jamais été configurée reste en Full access, donc ce changement ne peut pas retirer une capacité à une automatisation à l'improviste.",
-          "allow_wake": "Cela ne concerne que le réveil d'une voiture en veille pour une mise à jour complète de l'état. Les relevés de charge et de conduite ne sont pas affectés, car la voiture est déjà éveillée.",
+          "allow_wake": "Réveiller une voiture en veille consomme un peu de sa batterie 12 V. Si cette option est désactivée, l'intégration ne réveille jamais d'elle-même une voiture stationnée, et les capteurs peuvent donc être moins à jour. Elle continue d'interroger une voiture en charge ou en mouvement, et elle actualise l'état une fois après une commande de verrouillage ou X-Guard que vous envoyez.",
           "scan_interval": "Fréquence d'interrogation de l'état du véhicule via MQTT (10 à 3600 secondes). L'interrogation ne force le téléversement que pendant la charge ou la conduite, elle ne réveille donc jamais une voiture en veille ; un indice de charge porte l'interrogation à cette cadence.",
           "parked_scan_interval": "Intervalle d'interrogation passive en stationnement (60 à 7200 secondes). Ralentit aussi l'interrogation REST en stationnement. Ne réveille jamais la voiture.",
           "mqtt_refresh_interval": "Cadence de nouvelle tentative pour un client MQTT déconnecté, et limite d'âge derrière le capteur des identifiants (10 à 300 secondes). Les identifiants sont générés à la demande avant une connexion ; cela ne renouvelle jamais une session active.",
@@ -750,6 +751,14 @@
         },
         "abort": {
           "entry_gone": "Cette entrée d'intégration n'existe plus ; il n'y avait donc rien à réparer."
+        },
+        "error": {
+          "pair_refused": "XPENG refuse cette paire de jetons, car sa connexion a expiré. Rien n'a été modifié. Réexécutez l'outil d'onboarding et importez les deux nouveaux fichiers.",
+          "vin_mismatch": "La paire de jetons appartient à un autre véhicule que cette entrée. Importez-la dans l'entrée correspondant au VIN de la paire.",
+          "invalid_tokens": "Il manque quelque chose d'obligatoire dans les données de jeton : elles doivent contenir accessToken, ainsi qu'un clientId mqttAccount ou un uid. Réexécutez l'outil d'onboarding et utilisez les fichiers de cette même exécution.",
+          "invalid_tokens_path": "Impossible de lire ce chemin xpeng_tokens.json sur l'hôte Home Assistant. Vérifiez le chemin, ou collez plutôt le contenu du fichier.",
+          "invalid_tenant": "Il manque quelque chose d'obligatoire dans les données de tenant : elles doivent contenir deviceId et un pool de clés non vide, et chaque clé doit être en base64 au format écrit par l'outil d'onboarding. Réexécutez l'outil d'onboarding et utilisez le fichier de tenant de cette même exécution — les jetons et le tenant forment une paire assortie.",
+          "invalid_tenant_path": "Impossible de lire ce chemin xpeng_tenant.json sur l'hôte Home Assistant. Vérifiez le chemin, ou collez plutôt le contenu du fichier."
         }
       }
     },
@@ -774,6 +783,14 @@
         },
         "abort": {
           "entry_gone": "Cette entrée d'intégration n'existe plus ; il n'y avait donc rien à réparer."
+        },
+        "error": {
+          "pair_refused": "XPENG refuse cette paire de jetons, car sa connexion a expiré. Rien n'a été modifié. Réexécutez l'outil d'onboarding et importez les deux nouveaux fichiers.",
+          "vin_mismatch": "La paire de jetons appartient à un autre véhicule que cette entrée. Importez-la dans l'entrée correspondant au VIN de la paire.",
+          "invalid_tokens": "Il manque quelque chose d'obligatoire dans les données de jeton : elles doivent contenir accessToken, ainsi qu'un clientId mqttAccount ou un uid. Réexécutez l'outil d'onboarding et utilisez les fichiers de cette même exécution.",
+          "invalid_tokens_path": "Impossible de lire ce chemin xpeng_tokens.json sur l'hôte Home Assistant. Vérifiez le chemin, ou collez plutôt le contenu du fichier.",
+          "invalid_tenant": "Il manque quelque chose d'obligatoire dans les données de tenant : elles doivent contenir deviceId et un pool de clés non vide, et chaque clé doit être en base64 au format écrit par l'outil d'onboarding. Réexécutez l'outil d'onboarding et utilisez le fichier de tenant de cette même exécution — les jetons et le tenant forment une paire assortie.",
+          "invalid_tenant_path": "Impossible de lire ce chemin xpeng_tenant.json sur l'hôte Home Assistant. Vérifiez le chemin, ou collez plutôt le contenu du fichier."
         }
       }
     }

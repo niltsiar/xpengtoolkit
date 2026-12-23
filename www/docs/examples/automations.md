@@ -10,7 +10,8 @@ keep an install alive. What it adds is Home Assistant-side visibility: a helper
 that shows when a renewal last ran, and a trigger you can see and edit in the UI.
 
 If you add it, set **`renew_interval: 0`** on the app first, so that the app and
-the automation are not both renewing.
+the automation are not both renewing. The app refuses a `POST /renew` while its
+**`renew_token`** is empty, so set that too.
 
 `configuration.yaml`:
 

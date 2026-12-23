@@ -262,6 +262,7 @@ MQTT_DISCOVERY_CANDIDATES: Final = (
 # ``charge_port.py``: a pure module, so the mapping can be tested without Home
 # Assistant. Imported here because the entity descriptions below are built from
 # them.
+from .door_guard import trunk_open
 from .energy_guard import state_is_charging
 from .charge_port import (
     CHARGE_PORT_STATES,
@@ -867,7 +868,7 @@ BINARY_SENSOR_DESCRIPTIONS: tuple[XPengBinarySensorEntityDescription, ...] = (
                     "bonnet_ajar_st",
                 )
             )
-            or v.get("tail", {}).get("tail_status", 0) == 1
+            or trunk_open(v) is True
             if isinstance(v, dict) else False
         ),
     ),
@@ -903,8 +904,8 @@ BINARY_SENSOR_DESCRIPTIONS: tuple[XPengBinarySensorEntityDescription, ...] = (
         key="trunk",
         translation_key="trunk",
         device_class=BinarySensorDeviceClass.DOOR,
-        value_path="msg_content.instant.tail.tail_status",
-        on_value=1,
+        value_path="msg_content.instant",
+        value_fn=trunk_open,
         icon="mdi:car-back",
     ),
     XPengBinarySensorEntityDescription(

@@ -137,7 +137,7 @@ class ExpiryDetection(unittest.TestCase):
     def test_an_unrelated_error_code_does_not_raise_login_expired(self):
         """Other failures must not trigger a token refresh and retry."""
         self._respond({"code": 21310001, "data": None, "msg": "not configured"})
-        with self.assertRaises(ValueError) as ctx:
+        with self.assertRaises(api.XPengRefusedError) as ctx:
             api.create_mqtt_account(None, self.tenant, self.tokens)
         self.assertNotIsInstance(ctx.exception, api.LoginExpiredError)
 

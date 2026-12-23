@@ -36,6 +36,7 @@ from .config_flow import (
     _read_text_file,
     _serialize_tenant,
     _tenant_from_text,
+    _test_pair_sync,
     _TokenImportError,
     _tokens_from_text,
     _vin_from_tokens,
@@ -94,7 +95,23 @@ def _vin_check(
         return pair_vin, entry_vin
     if pair_vin and caller_vin and pair_vin != caller_vin:
         return pair_vin, caller_vin
+    if caller_vin and entry_vin and caller_vin != entry_vin:
+        return caller_vin, entry_vin
     return None
+
+
+def _account_uid(client_id: str) -> str:
+    """The XPENG account in an MQTT client id (``xmart:app:<uid>:<deviceId>``)."""
+    parts = str(client_id or "").split(":")
+    return parts[2] if len(parts) >= 3 else ""
+
+
+def _require_same_account(entry: Any, client_id: str) -> None:
+    """Refuse a pair of another XPENG account than the one of the entry."""
+    if _account_uid(client_id) != _account_uid(entry.data.get(CONF_CLIENT_ID)):
+        raise _TokenImportError(
+            "account_mismatch", "the pair belongs to another XPENG account"
+        )
 
 
 def _identity_moved(entry: Any, resolved_vin: str, device_id: str) -> bool:
@@ -127,6 +144,7 @@ async def _apply_to_running_client(
     vin: str,
     renewed_at: Any,
     expires_at: float = 0.0,
+    tested: bool = True,
 ) -> None:
     """Stage a renewed pair on the live MQTT client and reconnect once.
 
@@ -151,12 +169,14 @@ async def _apply_to_running_client(
         # Both clocks this arrival moves. Setup normally sets them from the entry
         # after a reload; without one, they are set here or the renewal would be
         # invisible until the next restart.
-        coordinator.set_credential_timestamp()
+        if tested:
+            coordinator.set_credential_timestamp()
         coordinator.set_last_renewal(renewed_at)
-    # The mint above is the strongest success signal there is, so the
-    # credentials-valid diagnostic must not keep reporting an older failure until
-    # the next rotation happens to clear it.
-    _record_credential_success(entry_data.get("refresh_state"))
+    # The mint that tested the pair is the strongest success signal there is, so
+    # the credentials-valid diagnostic must not keep reporting an older failure
+    # until the next rotation happens to clear it.
+    if tested:
+        _record_credential_success(entry_data.get("refresh_state"))
 
 
 async def async_import_credentials(
@@ -168,11 +188,13 @@ async def async_import_credentials(
     tenant_json: str = "",
     tenant_path: str = "",
     vin: str = "",
+    renewal_only: bool = False,
 ) -> dict[str, Any]:
     """Validate a pair and install it into ``entry``.
 
     Applied to the running client when it is the same car, reloaded when it is
-    not. Raises ``_TokenImportError`` (``.key`` names the failure) so both callers
+    not. ``renewal_only`` accepts nothing but a pair of the account that the entry
+    has, and only when XPENG accepts it now. Raises ``_TokenImportError`` (``.key`` names the failure) so both callers
     can report a reason without touching the payload.
     """
     tokens_text = (tokens_json or "").strip()
@@ -215,21 +237,31 @@ async def async_import_credentials(
             "vin_mismatch",
             f"the pair is for VIN {pair_vin} but the import target is VIN {target_vin}",
         )
+    if renewal_only:
+        # What the file claims; the mint below answers for the account itself.
+        _require_same_account(entry, _import_mqtt_credentials(tokens, tenant)[0])
     # Mints MQTT credentials against the live API: this is what proves the pair is
     # current and belongs together, so a stale file cannot silently replace a
     # working one.
+    _import_mqtt_credentials(tokens, tenant)
+    tested = await hass.async_add_executor_job(_test_pair_sync, tokens, tenant, entry)
     client_id, password, server = _import_mqtt_credentials(tokens, tenant)
-    # The imported pair may carry the mint's expiry (the onboarding tool stores
-    # the whole mqttAccount). Zero means "unknown", which the client treats as
-    # expired and mints a fresh credential on demand.
+    if renewal_only:
+        if not tested:
+            raise _TokenImportError(
+                "pair_not_tested", "XPENG did not answer, so nothing was imported"
+            )
+        _require_same_account(entry, client_id)
+    # Zero means "unknown", which the client treats as expired and mints a fresh
+    # credential on demand.
     from .mqtt_client import expires_at_from_account
 
     account = tokens.get("mqttAccount")
     expires_at = expires_at_from_account(account if isinstance(account, dict) else None)
 
     resolved_vin = (
-        (vin or "").strip().upper()
-        or entry.data.get(CONF_VIN, "")
+        entry.data.get(CONF_VIN, "")
+        or (vin or "").strip().upper()
         or _vin_from_tokens(tokens)
     )
     device_id = str(tenant.get("deviceId") or "").strip()
@@ -297,6 +329,7 @@ async def async_import_credentials(
             vin=resolved_vin,
             renewed_at=renewed_at,
             expires_at=expires_at,
+            tested=tested,
         )
         async_dispatcher_send(hass, tokens_updated_signal(entry.entry_id))
         _LOGGER.info(

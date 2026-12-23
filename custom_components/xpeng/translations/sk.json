@@ -24,7 +24,7 @@
           "email_code": "6-miestny kód odoslaný na tvoj e-mail",
           "usable_battery_kwh": "Nastav podľa batérie tvojho vozidla a hodnoty, pod ktorou sa uvádza. VIN určuje iba modelovú radu, takže sa to nedá určiť automaticky. Využiteľné kWh: G6 66.0 = 65.3 | G6 68.5 = 67.8 | G6 80.8 = 80.0 | G6 87.5 (MY24 NMC) = 87.5 | G9 78.2 = 75.8 | G9 79.0 = 78.2 | G9 93.1 (LFP, od MY25) = 92.2 | G9 98.0 (NMC, MY23-24) = 93.1. Používa sa len na odhad spotreby pri parkovaní.",
           "command_mode": "Predvolené pre novú inštaláciu je Safe Plus: stav, klimatizácia, svetlá, zamknutie a nabíjanie; odomknutie, kufor, okná, OTA a surové príkazy zostávajú vypnuté. Read only a Safe sú užšie; Full access zahŕňa aj odomknutie. Custom je dostupné v nastaveniach (Configure).",
-          "allow_wake": "Prebudenie spiaceho vozidla spotrebuje trochu 12V batérie a používa sa len na získanie čerstvého úplného stavu. Dopyty počas nabíjania a jazdy tým nie sú ovplyvnené."
+          "allow_wake": "Prebudenie spiaceho vozidla spotrebuje trochu 12V batérie. Keď je táto voľba vypnutá, integrácia nikdy sama neprebudí zaparkované vozidlo, takže údaje v senzoroch môžu byť staršie. Vozidla, ktoré sa nabíja alebo jazdí, sa naďalej pýta na aktualizácie a po príkaze na zamknutie, odomknutie alebo X-Guard, ktorý odošlete, raz obnoví stav."
         }
       },
       "reauth_confirm": {
@@ -63,7 +63,7 @@
           "vin": "17-znakové VIN tvojho vozidla – určuje ID entít tohto záznamu.",
           "usable_battery_kwh": "Nastav podľa batérie tvojho vozidla a hodnoty, pod ktorou sa uvádza. VIN určuje iba modelovú radu, takže sa to nedá určiť automaticky. Využiteľné kWh: G6 66.0 = 65.3 | G6 68.5 = 67.8 | G6 80.8 = 80.0 | G6 87.5 (MY24 NMC) = 87.5 | G9 78.2 = 75.8 | G9 79.0 = 78.2 | G9 93.1 (LFP, od MY25) = 92.2 | G9 98.0 (NMC, MY23-24) = 93.1. Používa sa len na odhad spotreby pri parkovaní.",
           "command_mode": "Predvolené pre novú inštaláciu je Safe Plus: stav, klimatizácia, svetlá, zamknutie a nabíjanie; odomknutie, kufor, okná, OTA a surové príkazy zostávajú vypnuté. Read only a Safe sú užšie; Full access zahŕňa aj odomknutie. Custom je dostupné v nastaveniach (Configure).",
-          "allow_wake": "Prebudenie spiaceho vozidla spotrebuje trochu 12V batérie a používa sa len na získanie čerstvého úplného stavu. Dopyty počas nabíjania a jazdy tým nie sú ovplyvnené."
+          "allow_wake": "Prebudenie spiaceho vozidla spotrebuje trochu 12V batérie. Keď je táto voľba vypnutá, integrácia nikdy sama neprebudí zaparkované vozidlo, takže údaje v senzoroch môžu byť staršie. Vozidla, ktoré sa nabíja alebo jazdí, sa naďalej pýta na aktualizácie a po príkaze na zamknutie, odomknutie alebo X-Guard, ktorý odošlete, raz obnoví stav."
         }
       },
       "email_password": {
@@ -99,7 +99,7 @@
           "vin": "Načíta sa zo súboru tokenov, ak ho obsahuje, takže toto pole zvyčajne nechaj prázdne",
           "usable_battery_kwh": "Nastav podľa batérie tvojho vozidla a hodnoty, pod ktorou sa uvádza. VIN určuje iba modelovú radu, takže sa to nedá určiť automaticky. Využiteľné kWh: G6 66.0 = 65.3 | G6 68.5 = 67.8 | G6 80.8 = 80.0 | G6 87.5 (MY24 NMC) = 87.5 | G9 78.2 = 75.8 | G9 79.0 = 78.2 | G9 93.1 (LFP, od MY25) = 92.2 | G9 98.0 (NMC, MY23-24) = 93.1. Používa sa len na odhad spotreby pri parkovaní.",
           "command_mode": "Predvolené pre novú inštaláciu je Safe Plus: stav, klimatizácia, svetlá, zamknutie a nabíjanie; odomknutie, kufor, okná, OTA a surové príkazy zostávajú vypnuté. Read only a Safe sú užšie; Full access zahŕňa aj odomknutie. Custom je dostupné v nastaveniach (Configure).",
-          "allow_wake": "Prebudenie spiaceho vozidla spotrebuje trochu 12V batérie a používa sa len na získanie čerstvého úplného stavu. Dopyty počas nabíjania a jazdy tým nie sú ovplyvnené."
+          "allow_wake": "Prebudenie spiaceho vozidla spotrebuje trochu 12V batérie. Keď je táto voľba vypnutá, integrácia nikdy sama neprebudí zaparkované vozidlo, takže údaje v senzoroch môžu byť staršie. Vozidla, ktoré sa nabíja alebo jazdí, sa naďalej pýta na aktualizácie a po príkaze na zamknutie, odomknutie alebo X-Guard, ktorý odošlete, raz obnoví stav."
         }
       },
       "command_mode": {
@@ -111,7 +111,7 @@
         },
         "data_description": {
           "command_mode": "Predvolené pre novú inštaláciu je Safe Plus: stav, klimatizácia, svetlá, zamknutie a nabíjanie; odomknutie, kufor, okná, OTA a surové príkazy zostávajú vypnuté. Read only a Safe sú užšie; Full access je režim, v ktorom integrácia fungovala pred pridaním tejto voľby, a zahŕňa aj odomknutie. Ak chceš nastaviť jednotlivé skupiny funkcií zvlášť, zvoľ Custom.",
-          "allow_wake": "Prebudenie spiaceho vozidla spotrebuje trochu 12V batérie a používa sa len na získanie čerstvého úplného stavu. Vypnutím bude integrácia prísne pasívna za cenu starších údajov v senzoroch."
+          "allow_wake": "Prebudenie spiaceho vozidla spotrebuje trochu 12V batérie. Keď je táto voľba vypnutá, integrácia nikdy sama neprebudí zaparkované vozidlo, takže údaje v senzoroch môžu byť staršie. Vozidla, ktoré sa nabíja alebo jazdí, sa naďalej pýta na aktualizácie a po príkaze na zamknutie, odomknutie alebo X-Guard, ktorý odošlete, raz obnoví stav."
         }
       }
     },
@@ -130,7 +130,8 @@
       "invalid_tenant": "V dátach tenanta chýba povinná položka: musí obsahovať deviceId a neprázdny zoznam kľúčov (keys), pričom každý kľúč musí byť v base64 formáte, aký zapisuje prihlasovací nástroj. Spusti prihlasovací nástroj znova a použi súbor tenant z toho istého spustenia – tokeny a tenant tvoria zhodný pár.",
       "invalid_tenant_path": "Nepodarilo sa načítať túto cestu k xpeng_tenant.json na hostiteľovi Home Assistanta. Skontroluj cestu alebo radšej vlož obsah súboru.",
       "invalid_vin": "Súbor tokenov neobsahuje VIN a žiadne nebolo zadané. Zadaj 17-znakové VIN vozidla, ku ktorému tieto tokeny patria.",
-      "vin_mismatch": "Dvojica tokenov patrí k inému vozidlu než tento záznam integrácie. Importuj ich radšej do záznamu pre príslušné VIN."
+      "vin_mismatch": "Dvojica tokenov patrí k inému vozidlu než tento záznam integrácie. Importuj ich radšej do záznamu pre príslušné VIN.",
+      "pair_refused": "XPENG odmieta túto dvojicu tokenov, pretože jej prihlásenie vypršalo. Nič sa nezmenilo. Spusti prihlasovací nástroj znova a importuj dva nové súbory."
     },
     "abort": {
       "already_configured": "Toto vozidlo je už nakonfigurované",
@@ -181,7 +182,7 @@
         },
         "data_description": {
           "command_mode": "Read only, Safe, Safe Plus a Full access sú predvoľby; Custom otvorí druhú obrazovku, kde môžeš pre každú skupinu funkcií nastaviť Full, Read only alebo Disabled. Inštalácia, ktorá ešte nebola konfigurovaná, zostáva na Full access, takže zmena tohto nastavenia nemôže nečakane odobrať funkciu automatizácii.",
-          "allow_wake": "Ovplyvňuje iba prebúdzanie spiaceho vozidla pre úplnú aktualizáciu stavu. Dopyty počas nabíjania a jazdy tým nie sú ovplyvnené, pretože auto je už prebudené.",
+          "allow_wake": "Prebudenie spiaceho vozidla spotrebuje trochu 12V batérie. Keď je táto voľba vypnutá, integrácia nikdy sama neprebudí zaparkované vozidlo, takže údaje v senzoroch môžu byť staršie. Vozidla, ktoré sa nabíja alebo jazdí, sa naďalej pýta na aktualizácie a po príkaze na zamknutie, odomknutie alebo X-Guard, ktorý odošlete, raz obnoví stav.",
           "scan_interval": "Ako často dopytovať stav vozidla cez MQTT (10–3600 sekúnd). Dopyt vynúti odoslanie dát iba vtedy, keď sa auto nabíja alebo jazdí, takže nikdy neprebudí spiace auto; náznak nabíjania zvýši frekvenciu na tento interval.",
           "parked_scan_interval": "Interval pasívnych dopytov pri parkovaní (60–7200 sekúnd). Spomalí aj REST dopyty počas parkovania. Nikdy neprebúdza vozidlo.",
           "mqtt_refresh_interval": "Interval opakovania pri odpojenom MQTT klientovi a hranica veku pre senzor platnosti údajov (10–300 sekúnd). Údaje sa vytvárajú na vyžiadanie pred pripojením; toto nikdy neobnovuje aktívnu reláciu.",
@@ -750,6 +751,14 @@
         },
         "abort": {
           "entry_gone": "Tento záznam integrácie už neexistuje, takže nebolo čo opravovať."
+        },
+        "error": {
+          "pair_refused": "XPENG odmieta túto dvojicu tokenov, pretože jej prihlásenie vypršalo. Nič sa nezmenilo. Spusti prihlasovací nástroj znova a importuj dva nové súbory.",
+          "vin_mismatch": "Dvojica tokenov patrí k inému vozidlu než tento záznam integrácie. Importuj ich radšej do záznamu pre príslušné VIN.",
+          "invalid_tokens": "V dátach tokenov chýba povinná položka: musia obsahovať accessToken a buď clientId v mqttAccount, alebo uid. Spusti prihlasovací nástroj znova a použi súbory z toho istého spustenia.",
+          "invalid_tokens_path": "Nepodarilo sa načítať túto cestu k xpeng_tokens.json na hostiteľovi Home Assistanta. Skontroluj cestu alebo radšej vlož obsah súboru.",
+          "invalid_tenant": "V dátach tenanta chýba povinná položka: musí obsahovať deviceId a neprázdny zoznam kľúčov (keys), pričom každý kľúč musí byť v base64 formáte, aký zapisuje prihlasovací nástroj. Spusti prihlasovací nástroj znova a použi súbor tenant z toho istého spustenia – tokeny a tenant tvoria zhodný pár.",
+          "invalid_tenant_path": "Nepodarilo sa načítať túto cestu k xpeng_tenant.json na hostiteľovi Home Assistanta. Skontroluj cestu alebo radšej vlož obsah súboru."
         }
       }
     },
@@ -774,6 +783,14 @@
         },
         "abort": {
           "entry_gone": "Tento záznam integrácie už neexistuje, takže nebolo čo opravovať."
+        },
+        "error": {
+          "pair_refused": "XPENG odmieta túto dvojicu tokenov, pretože jej prihlásenie vypršalo. Nič sa nezmenilo. Spusti prihlasovací nástroj znova a importuj dva nové súbory.",
+          "vin_mismatch": "Dvojica tokenov patrí k inému vozidlu než tento záznam integrácie. Importuj ich radšej do záznamu pre príslušné VIN.",
+          "invalid_tokens": "V dátach tokenov chýba povinná položka: musia obsahovať accessToken a buď clientId v mqttAccount, alebo uid. Spusti prihlasovací nástroj znova a použi súbory z toho istého spustenia.",
+          "invalid_tokens_path": "Nepodarilo sa načítať túto cestu k xpeng_tokens.json na hostiteľovi Home Assistanta. Skontroluj cestu alebo radšej vlož obsah súboru.",
+          "invalid_tenant": "V dátach tenanta chýba povinná položka: musí obsahovať deviceId a neprázdny zoznam kľúčov (keys), pričom každý kľúč musí byť v base64 formáte, aký zapisuje prihlasovací nástroj. Spusti prihlasovací nástroj znova a použi súbor tenant z toho istého spustenia – tokeny a tenant tvoria zhodný pár.",
+          "invalid_tenant_path": "Nepodarilo sa načítať túto cestu k xpeng_tenant.json na hostiteľovi Home Assistanta. Skontroluj cestu alebo radšej vlož obsah súboru."
         }
       }
     }

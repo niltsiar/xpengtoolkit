@@ -19,7 +19,7 @@ from .command_policy import (
 )
 from .command_execution import async_send_confirmed
 from .charge_current import current_limit_amperes, current_limit_index
-from .const import DOMAIN, UNIT_AMPERE
+from .const import COMMAND_NOT_SENT_MESSAGE, DOMAIN, UNIT_AMPERE
 from .coordinator import XPengDataCoordinator
 from .entity import XPengEntity
 from .entity_layout import include_legacy_entity
@@ -92,19 +92,21 @@ class XPengSentinelSensitivity(XPengEntity, NumberEntity):
 
     async def async_set_native_value(self, value: float) -> None:
         self._guard()
-        level = int(value)
-        video = 1 if level > 0 else 0
-        await self.hass.async_add_executor_job(
+        ext = (
+            (self.coordinator.data or {})
+            .get("msg_content", {}).get("instant", {}).get("ext") or {}
+        )
+        settings = [{"code": "SENTINEL_MODE_SENSITIVITY", "value": int(value)}]
+        # A level alone must not arm the guard. A reported "off" can be hours
+        # old, so it is not sent back: that could disarm a guard armed since.
+        if ext.get("soldier_camera_status") == 1:
+            settings.insert(0, {"code": "SENTINEL_MODE_VIDEO", "value": 1})
+        if not await self.hass.async_add_executor_job(
             self._mqtt_client.send_command,
             self._vin, 8,
-            {
-                "action": 2,
-                "settings": [
-                    {"code": "SENTINEL_MODE_VIDEO", "value": video},
-                    {"code": "SENTINEL_MODE_SENSITIVITY", "value": level},
-                ],
-            },
-        )
+            {"action": 2, "settings": settings},
+        ):
+            raise HomeAssistantError(COMMAND_NOT_SENT_MESSAGE)
 
 
 class XPengTrunkPowerTimer(XPengEntity, NumberEntity):
@@ -141,18 +143,12 @@ class XPengTrunkPowerTimer(XPengEntity, NumberEntity):
     async def async_set_native_value(self, value: float) -> None:
         self._guard()
         minutes = int(value)
-        if minutes == 0:
-            await self.hass.async_add_executor_job(
-                self._mqtt_client.send_command,
-                self._vin, 13,
-                {"action": 3, "timeToPowerOffInMin": 0},
-            )
-        else:
-            await self.hass.async_add_executor_job(
-                self._mqtt_client.send_command,
-                self._vin, 13,
-                {"action": 2, "timeToPowerOffInMin": minutes},
-            )
+        if not await self.hass.async_add_executor_job(
+            self._mqtt_client.send_command,
+            self._vin, 13,
+            {"action": 2 if minutes else 3, "timeToPowerOffInMin": minutes},
+        ):
+            raise HomeAssistantError(COMMAND_NOT_SENT_MESSAGE)
 
 
 class XPengChargeLimit(XPengEntity, NumberEntity):

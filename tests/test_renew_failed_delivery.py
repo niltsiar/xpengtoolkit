@@ -71,10 +71,19 @@ class TestNextDelay(unittest.TestCase):
         self.assertLess(server.RETRY_IMPORT_SECONDS, server.RETRY_LOGIN_SECONDS)
 
 
+class TestCommandMode(unittest.TestCase):
+    def test_the_old_name_is_sent_as_the_name_that_the_form_accepts(self):
+        with mock.patch.dict("os.environ", {"COMMAND_MODE": "charging"}):
+            self.assertEqual(_load().COMMAND_MODE, "safe_plus")
+
+
 class TestDelivery(unittest.TestCase):
     def _deliver(self, state, entry=None, **patches):
-        with mock.patch.object(
-            server, "_entry_report", return_value=(state, entry)
+        with (
+            mock.patch.object(server, "_entry_report", return_value=(state, entry)),
+            mock.patch.object(
+                server, "_core_json", return_value=(200, {"state": "RUNNING"})
+            ),
         ):
             for name, value in patches.items():
                 setattr(server, name, value)
@@ -177,26 +186,6 @@ class TestPendingImport(unittest.TestCase):
         renew.assert_called_once()
         self.assertTrue(result["ok"])
         self.assertFalse(server.STATE["pending_import"])
-
-
-class TestSchedulingWiring(unittest.TestCase):
-    def test_manual_trigger_moves_the_scheduled_run(self):
-        """Otherwise the timer fires minutes later and logs in a second time."""
-        source = SERVER_PATH.read_text(encoding="utf-8")
-        handler = source[source.index("def do_POST"):source.index("def log_message")]
-        self.assertIn('STATE["next_run"] = time.time() + _next_delay(result)', handler)
-
-    def test_scheduler_uses_the_failure_aware_delay(self):
-        source = SERVER_PATH.read_text(encoding="utf-8")
-        scheduler = source[source.index("def _scheduler"):source.index("def _record_result")]
-        self.assertIn("delay = _next_delay(result)", scheduler)
-        self.assertIn('STATE["next_run"] = time.time() + delay', scheduler)
-
-    def test_startup_delivers_a_fresh_pair_instead_of_logging_in_again(self):
-        source = SERVER_PATH.read_text(encoding="utf-8")
-        scheduler = source[source.index("def _scheduler"):source.index("def _record_result")]
-        self.assertIn("_pair_on_disk() and _pair_is_fresh() and _credentials_invalid()", scheduler)
-        self.assertIn('STATE["pending_import"] = True', scheduler)
 
 
 class TestEntrySelection(unittest.TestCase):

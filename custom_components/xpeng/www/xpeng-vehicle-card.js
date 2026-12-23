@@ -37,6 +37,19 @@
   ROLES.schedules=["sensor","hvac_schedules"];
   const SEATS = [["driver", "Driver"], ["passenger", "Passenger"], ["left_rear", "Rear left"], ["right_rear", "Rear right"]];
   for (const [seat] of SEATS) for (const kind of ["heating", "ventilation"]) ROLES[`${seat}_${kind}`] = ["select", `${seat}_seat_${kind}`];
+  // hass.entities has no unique_id. An entity is known by its translation key,
+  // which is the role's own name except here.
+  const TRANSLATION_KEYS = {
+    battery: "battery_soc", climate: "cabin_climate", parking_lights: "parking_lights_switch",
+    guard: "sentinel_switch", charge_limit: "charge_limit_control",
+    charge_current_limit: "charge_current_limit_control", trunk_power: "trunk_power_switch",
+    outside: "weather", updated: "last_update", steering: "steering_wheel_heat_select", doors: "any_door_open",
+    tyre_fl: "tyre_pressure_fl", tyre_fr: "tyre_pressure_fr", tyre_rl: "tyre_pressure_rl", tyre_rr: "tyre_pressure_rr",
+  };
+  for (const [seat] of SEATS) {
+    TRANSLATION_KEYS[`${seat}_heating`] = `${seat}_seat_heat_select`;
+    TRANSLATION_KEYS[`${seat}_ventilation`] = `${seat}_seat_ventilation_select`;
+  }
   const I18N = {
     sk: {
       "Controls": "Ovládanie", "Navigate": "Navigácia", "Climate": "Klíma", "Charging": "Nabíjanie", "Status": "Stav",
@@ -258,6 +271,18 @@
       const images = Object.keys(this._hass?.states || {}).filter(id => /^image\.xpeng_.+_vehicle_picture$/.test(id));
       return images.length === 1 ? images[0].slice(6, -16) : null;
     }
+    _deviceEntities(registry, device) {
+      const cached = this._deviceIndex;
+      if (cached?.registry === registry && cached.device === device) return cached.ids;
+      const ids = new Map();
+      for (const e of Object.values(registry)) {
+        if (e.platform !== "xpeng" || e.device_id !== device || !e.entity_id) continue;
+        const name = `${e.entity_id.split(".", 1)[0]}.${e.translation_key}`;
+        if (!ids.has(name)) ids.set(name, e.entity_id);
+      }
+      this._deviceIndex = {registry, device, ids};
+      return ids;
+    }
     _id(key) {
       if (!this.config || !ROLES[key]) return null;
       if (Object.hasOwn(this.config.entities, key)) return this.config.entities[key] || null;
@@ -267,8 +292,8 @@
       const registry = this._hass?.entities || {};
       const device = imageId && registry[imageId]?.device_id;
       if (device) {
-        const match = Object.values(registry).find(e => e.platform === "xpeng" && e.device_id === device && e.entity_id?.startsWith(domain + ".") && e.unique_id?.endsWith("_" + suffix));
-        if (match) return match.entity_id;
+        const match = this._deviceEntities(registry, device).get(`${domain}.${TRANSLATION_KEYS[key] || suffix}`);
+        if (match) return match;
       }
       const prefix = this._prefix(); return prefix ? `${domain}.${prefix}_${CLIMATE_MODES.find(m=>m[0]===key)?.[3]||suffix}` : null;
     }

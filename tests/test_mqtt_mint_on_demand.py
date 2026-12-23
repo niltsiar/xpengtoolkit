@@ -202,6 +202,12 @@ class TestProvider(unittest.TestCase):
         self.assertEqual(c.expires_at, expires)
         self.assertFalse(c.credentials_expired)
 
+    def test_a_password_without_an_expiry_does_not_keep_the_old_one(self):
+        c = _client()
+        c.stage_credentials(password="P9", expires_at=mqtt_client.time.time() + 3600)
+        c.stage_credentials(password="P10")
+        self.assertTrue(c.credentials_expired)
+
 
 class TestConnectedEvidence(unittest.TestCase):
     """The sensor rule lives in health.py; this is the input it now needs."""

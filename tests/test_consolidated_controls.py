@@ -383,6 +383,11 @@ class ChargingTests(unittest.IsolatedAsyncioTestCase):
             }
         }
         self.assertTrue(e.is_on)
+        # The same power without a cable and without a voltage is a stale value.
+        c.data["msg_content"]["instant"]["charge"].update(
+            charge_gun_status=0, charge_connector_status=7
+        )
+        self.assertFalse(e.is_on)
         send.return_value = None
         with self.assertRaises(Error):
             await e.async_turn_off()
@@ -752,6 +757,7 @@ class LegacyAndOptionsTests(unittest.IsolatedAsyncioTestCase):
             "CONF_COMMAND_MODE": "command_mode",
             "CONF_ALLOW_WAKE": "allow_wake",
             "CONF_ABRP_TOKEN": "abrp_token",
+            "_TEXT_OPTIONS": ("token_file", "abrp_token"),
             "DEFAULT_COMMAND_MODE": "safe_plus",
             "PRESET_CUSTOM": policy.PRESET_CUSTOM,
         }
@@ -774,7 +780,8 @@ class LegacyAndOptionsTests(unittest.IsolatedAsyncioTestCase):
             async_create_entry=lambda **kwargs: kwargs,
         )
         result = await ns["async_step_init"](
-            f, {"legacy_entities": False, "charge_port_controls": False}
+            f, {"legacy_entities": False, "charge_port_controls": False,
+                "token_file": stored["token_file"]}
         )
         self.assertEqual(result["data"]["token_file"], stored["token_file"])
         self.assertEqual(result["data"]["scan_interval"], 90)

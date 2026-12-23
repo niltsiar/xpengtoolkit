@@ -105,10 +105,29 @@ The event carries `what` (service or entity id), `group`, `group_label`, `mode`,
 ## Allow wake
 
 Waking a sleeping car costs a little of its 12V battery, so it is a separate toggle
-rather than part of any group. With it off the integration is strictly passive: it
-sends queries only, and the sensors are staler for it. The watchdog honours it too,
-degrading to a passive query instead of a force-upload. Charge and drive polls are
-unaffected - the car is already awake.
+rather than part of any group. With it off the integration never wakes a parked car by
+itself, and the sensors are staler for it. The watchdog honours it too, degrading to a
+passive query instead of a force-upload. The **Wake vehicle** and **Force update**
+buttons and the `xpeng.force_update` service are refused.
+
+Two force-uploads stay:
+
+* A car that charges or drives is still asked at the normal interval. It is already
+  awake.
+* A lock, unlock or X-Guard command from the entity is followed by one refresh. The
+  command itself already reaches the car.
+
+## Importing credentials
+
+`xpeng.import_credentials` sends nothing to the car, so no group governs it. The
+caller still counts:
+
+* An administrator, or a call with no user (an automation or a script), can import any
+  pair for the car of the entry. When XPENG refuses the pair, nothing changes. When
+  XPENG does not answer, the pair is imported untested and the log has a warning.
+* A user without admin rights must be allowed to control an entity of the entry, and can
+  only renew it: the pair must belong to the same car and the same XPENG account, and
+  XPENG must accept it during the call. The response then names only the entry.
 
 ## What this does *not* protect against
 

@@ -28,8 +28,8 @@ no phone):
    once** — and registers the solved challenge against that same session;
 5. retries `pwdLogin` and receives the real account tokens;
 6. writes `xpeng_tokens.json` **and** `xpeng_tenant.json` as a matched pair;
-7. with `--mqtt`, also mints the initial MQTT credentials and writes them into
-   the token file;
+7. with `--mqtt`, also mints an MQTT credential as a check of the pair and prints
+   the result. It is not saved: the integration mints its own;
 8. records the **VIN** and the account email in the token file, so nothing has to be
    typed at import time - the VIN decides the entity ids, and it is the one piece of
    identity the pair cannot carry. The import flow reads it from there. Best effort:
@@ -96,6 +96,10 @@ either way.
 
 > `--mqtt` requires `--save`: the MQTT account must be minted with the same
 > tenant that was used for the login, never a re-loaded cache.
+
+A script that calls the tool can use its exit code: `0` done, `1` failed, `2` no
+password or a wrong argument, `3` XPENG refused the login for a reason that is not the
+captcha. After a `3`, check the email and the password before the next attempt.
 
 ### Where the Node helpers live
 

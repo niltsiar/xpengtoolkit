@@ -16,12 +16,16 @@ import io
 import os
 import pathlib
 import sqlite3
+import struct
 import sys
 import tempfile
+import time
+import tracemalloc
 import types
 import unittest
 import zipfile
 from datetime import datetime, timezone
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _component  # noqa: E402
@@ -35,7 +39,7 @@ def _package() -> types.ModuleType:
     package = types.ModuleType("xpengtest")
     package.__path__ = []  # type: ignore[attr-defined]
     sys.modules["xpengtest"] = package
-    for name in ("cardata_store", "cardata_derive", "cardata_analytics"):
+    for name in ("energy_guard", "cardata_store", "cardata_derive", "cardata_analytics"):
         spec = importlib.util.spec_from_file_location(
             f"xpengtest.{name}", PKG / f"{name}.py"
         )
@@ -96,8 +100,11 @@ STATUS_HEADER = [
 ]
 
 
-def export_zip() -> bytes:
-    """One 90-minute charge and one 20-minute drive, at the real 1 Hz."""
+def export_zip(second_car: str | None = None) -> bytes:
+    """One 90-minute charge and one 20-minute drive, at the real 1 Hz.
+
+    ``second_car`` charges and drives at the same times, one second later.
+    """
     power = io.StringIO()
     writer = csv.writer(power)
     writer.writerow(POWER_HEADER)
@@ -108,6 +115,13 @@ def export_zip() -> bytes:
     for offset in range(0, 1200, 5):  # drive 12:00-12:20, 15 A out of the pack
         writer.writerow([START + 7200 + offset, VIN, "F30", 400, 15, 0.0,
                          50, 25, 24, 250])
+    if second_car:
+        for offset in range(0, 5400, 5):
+            writer.writerow([START + offset + 1, second_car, "F30", 400, -36, 14.0,
+                             round(20 + 20 * offset / 5400, 1), 25, 24, 100])
+        for offset in range(0, 1200, 5):
+            writer.writerow([START + 7200 + offset + 1, second_car, "F30", 400, 60,
+                             0.0, 40, 25, 24, 150])
 
     operation = io.StringIO()
     writer = csv.writer(operation)
@@ -115,11 +129,17 @@ def export_zip() -> bytes:
     for offset in range(0, 1200, 5):
         writer.writerow([START + 7200 + offset, VIN, 50,
                          1000 + offset * 50 / 3600, 1, 1.5, -0.8, 30])
+    if second_car:
+        for offset in range(0, 1200, 5):
+            writer.writerow([START + 7200 + offset + 1, second_car, 90,
+                             9000 + offset * 90 / 3600, 1, 1.5, -0.8, 30])
 
     status = io.StringIO()
     writer = csv.writer(status)
     writer.writerow(STATUS_HEADER)
     for offset in range(0, 5400, 60):
+        if second_car:
+            writer.writerow([START + offset, second_car, 200, 201, 202, 203])
         writer.writerow([START + offset, VIN, 250, 251, 252, 253])
 
     buffer = io.BytesIO()
@@ -169,6 +189,52 @@ class ImportTest(unittest.TestCase):
         self.assertEqual(charges[0]["origin"], "export")
         self.assertAlmostEqual(charges[0]["energy_kwh"], 10.8, places=1)
         self.assertEqual(charges[0]["is_dc"], 0)
+
+    def test_an_export_of_two_cars_gives_only_the_rows_of_this_car(self):
+        other = "L1NNSGHA0SB000000"
+        stored = {}
+        for second_car in (None, other):
+            path = f"{self.tmp.name}/{second_car}.zip"
+            with open(path, "wb") as handle:
+                handle.write(export_zip(second_car))
+            db = f"{self.tmp.name}/{second_car}.db"
+            result = importer.import_zip(path, store_path=db, vin=VIN, tz=timezone.utc)
+            self.assertIsNone(result["error"])
+            with store.opened(db) as conn:
+                samples = conn.execute(
+                    "SELECT ts, dataset, data FROM export_samples ORDER BY dataset, ts"
+                ).fetchall()
+                stored[second_car] = (
+                    store.trips_between(conn, VIN, 0, 2**40),
+                    store.charges_between(conn, VIN, 0, 2**40),
+                    [tuple(row) for row in samples],
+                )
+        self.assertEqual(stored[other], stored[None])
+
+    def test_an_export_of_two_other_cars_is_refused(self):
+        with open(self.zip_path, "wb") as handle:
+            handle.write(export_zip("L1NNSGHA0SB000000"))
+        result = importer.import_zip(
+            self.zip_path, store_path=self.store_path, vin="L1NNSGHA0SB999999",
+            tz=timezone.utc,
+        )
+        self.assertIn("2 cars", result["error"])
+        with store.opened(self.store_path) as conn:
+            for table in ("trips", "charges", "export_samples"):
+                count = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                self.assertEqual(count, 0, table)
+            self.assertIn("2 cars", store.imports_recent(conn)[0]["error"])
+
+    def test_an_export_of_one_other_car_is_refused(self):
+        result = importer.import_zip(
+            self.zip_path, store_path=self.store_path, vin="L1NNSGHA0SB999999",
+            tz=timezone.utc,
+        )
+        self.assertIn("another car", result["error"])
+
+    def test_an_export_with_a_masked_vin_is_taken_as_this_car(self):
+        for masked in ("L1N****A3SB800783", "L1NXXXXA3SB800783", "L1NNSGHA3SB******", "DEMO"):
+            self.assertTrue(package.cardata_export.parse.own_rows({masked}, VIN)(masked), masked)
 
     def test_a_charge_keeps_its_curve(self):
         importer.import_zip(
@@ -372,6 +438,54 @@ class ImportTest(unittest.TestCase):
         self.assertEqual(len(history), 1)
         self.assertIsNotNone(history[0]["error"])
 
+    def _error_of(self, data):
+        with open(self.zip_path, "wb") as handle:
+            handle.write(data)
+        return importer.import_zip(
+            self.zip_path, store_path=self.store_path, vin=VIN, tz=timezone.utc
+        )["error"]
+
+    def test_a_zip_that_unpacks_to_too_much_is_refused(self):
+        with mock.patch.object(importer, "MAX_UNPACKED_BYTES", 10_000):
+            self.assertIn("unpacks to", self._error_of(export_zip()))
+        self.assertEqual(self._rows(), ([], []))
+
+    def test_a_member_longer_than_its_header_says_is_refused(self):
+        data = export_zip()
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            sizes = [info.file_size for info in archive.infolist()]
+        for size in sizes:
+            data = data.replace(struct.pack("<L", size), struct.pack("<L", 2000))
+        self.assertIn("CRC", self._error_of(data))
+        self.assertEqual(self._rows(), ([], []))
+
+    def test_a_line_without_end_does_not_fill_the_memory(self):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("export_driving_power_energy_di.csv", b"1" * (32 << 20))
+        tracemalloc.start()
+        try:
+            error = self._error_of(buffer.getvalue())
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertIn("field larger", error)
+        self.assertLess(peak, 16 << 20)
+
+    def test_the_archive_rows_are_streamed(self):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            for part, vin in enumerate((VIN, "DAMAGED")):
+                archive.writestr(
+                    f"export_driving_status_{part}.csv", f"timer,vin\n{START},{vin}\n"
+                )
+        damaged = buffer.getvalue().replace(b"DAMAGED", b"damaged")
+        with zipfile.ZipFile(io.BytesIO(damaged)) as archive:
+            rows = package.cardata_export.iter_archive_samples(archive)
+            self.assertEqual(next(rows)[:2], ("status", START))
+            with self.assertRaises(zipfile.BadZipFile):
+                next(rows)
+
 
 class ExportDateTest(unittest.TestCase):
     def test_daily_and_monthly_names(self):
@@ -442,6 +556,62 @@ class WatcherTest(unittest.TestCase):
                 self.assertEqual(len(stats["history"]), 1)
             finally:
                 runner.stop()
+
+
+class SharedFolderTest(unittest.TestCase):
+    """Two cars watch one folder, which is the default for each entry."""
+
+    OTHER = "L1NNSGHA0SB000000"
+
+    def _import(self, data, prepare=lambda watch: None):
+        import time
+
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        watch = f"{tmp}/incoming"
+        os.makedirs(watch)
+        prepare(watch)
+        with open(f"{watch}/export.zip", "wb") as handle:
+            handle.write(data)
+        runners = [
+            importer.CardataImporter(
+                store_path=f"{tmp}/{vin}.db", vin=vin, directory=watch, tz=timezone.utc
+            )
+            for vin in (VIN, self.OTHER)
+        ]
+        for runner in runners:
+            runner.start()
+        try:
+            deadline = time.time() + 20
+            while time.time() < deadline and os.path.isfile(f"{watch}/export.zip"):
+                time.sleep(0.1)
+        finally:
+            for runner in runners:
+                runner.stop()
+        trips = []
+        for runner in runners:
+            with store.opened(runner.store_path) as conn:
+                trips.append(len(store.trips_between(conn, runner.vin, 0, 2**40)))
+        return trips, os.listdir(f"{watch}/imported")
+
+    def test_each_car_gets_its_rows_of_one_export(self):
+        self.assertEqual(self._import(export_zip(self.OTHER)), ([1, 1], ["export.zip"]))
+
+    def test_an_export_of_one_car_reaches_that_car_only(self):
+        self.assertEqual(self._import(export_zip()), ([1, 0], ["export.zip"]))
+
+    def test_a_file_that_cannot_be_moved_is_not_read_without_a_pause(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = f"{tmp}/export.zip"
+            with open(path, "wb") as handle:
+                handle.write(export_zip())
+            runner = importer.CardataImporter(
+                store_path=f"{tmp}/cardata.db", vin=VIN, directory=tmp, tz=timezone.utc
+            )
+            with mock.patch.object(importer.shutil, "move", side_effect=OSError("read-only")):
+                self.assertTrue(runner._process(path))
+            self.assertFalse(runner._scan_requested)
 
 
 class AFreshBrokenFileTest(unittest.TestCase):
@@ -531,6 +701,37 @@ class DefaultFolderTest(unittest.TestCase):
     def test_the_default_folder_is_used_when_it_is_a_mount_itself(self):
         tmp, directory = self._start(default=True, mounted=("share/xpeng-data",))
         self.assertEqual(directory, f"{tmp}/share/xpeng-data")
+
+    def test_a_folder_the_owner_set_waits_for_its_share(self):
+        from unittest import mock
+
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        os.makedirs(f"{tmp}/db")
+        # A file where the mount point belongs: the folder cannot be made yet.
+        with open(f"{tmp}/share", "w", encoding="utf-8"):
+            pass
+        watch = f"{tmp}/share/exports"
+        runner = importer.CardataImporter(
+            store_path=f"{tmp}/db/cardata.db", vin=VIN, directory=watch,
+            tz=timezone.utc,
+        )
+        with mock.patch.object(importer, "DIRECTORY_RETRY_SECONDS", 0.05):
+            with self.assertLogs(importer._LOGGER, "WARNING") as logs:
+                runner.start()
+                time.sleep(0.3)
+            self.addCleanup(runner.stop)
+            self.assertEqual(len(logs.output), 1)
+            self.assertEqual(runner.directory, watch)
+            self.assertFalse(os.path.exists(f"{tmp}/db/imports"))
+            self.assertIn(watch, runner.stats["last_error"])
+            os.unlink(f"{tmp}/share")
+            deadline = time.time() + 10
+            while not os.path.isdir(f"{watch}/imported") and time.time() < deadline:
+                time.sleep(0.05)
+            while runner.stats["last_error"] and time.time() < deadline:
+                time.sleep(0.05)
+        self.assertTrue(os.path.isdir(f"{watch}/imported"))
+        self.assertIsNone(runner.stats["last_error"])
 
     def test_a_folder_the_owner_set_is_kept(self):
         tmp, directory = self._start(default=False)

@@ -67,11 +67,12 @@ class SlotsTest(unittest.TestCase):
         self.assertIsNone(_scalar(self.first, "image"))
 
     def test_versions_match_so_the_pulled_image_exists(self):
+        """A fourth number marks a build of this repository that nobody publishes."""
         first = _scalar(self.first, "version")
         second = _scalar(self.second, "version")
         self.assertIsNotNone(first)
-        self.assertRegex(first, r"^\d+\.\d+\.\d+$")
-        self.assertEqual(first, second)
+        self.assertRegex(first, r"^\d+\.\d+\.\d+(\.\d+)?$")
+        self.assertEqual(second, ".".join(first.split(".")[:3]))
 
     def test_port_and_pair_dir_defaults_differ(self):
         first_port = re.search(r'"(\d+)/tcp":\s*(\d+)', self.first)

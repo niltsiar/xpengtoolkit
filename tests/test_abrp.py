@@ -37,11 +37,20 @@ import _component  # noqa: E402
 
 MODULE_PATH = _component.module_path("abrp.py")
 
-_spec = importlib.util.spec_from_file_location("abrp_under_test", MODULE_PATH)
-assert _spec and _spec.loader
-abrp = importlib.util.module_from_spec(_spec)
-sys.modules["abrp_under_test"] = abrp
-_spec.loader.exec_module(abrp)
+
+def _load(name):
+    spec = importlib.util.spec_from_file_location(
+        f"xpengtest.{name}", _component.module_path(f"{name}.py")
+    )
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_load("energy_guard")
+abrp = _load("abrp")
 
 TOKEN = "11111111-2222-3333-4444-555555555555"
 
@@ -128,6 +137,22 @@ class TelemetryTests(unittest.TestCase):
         tlm = abrp.telemetry(state(charging=True, power=120.0), sampled_at=1)
         self.assertEqual(tlm["is_dcfc"], 1)
         self.assertEqual(tlm["power"], -120.0)
+
+    def test_power_without_cable_and_voltage_is_not_charging(self):
+        raw = state(power=1.6)
+        raw["msg_content"]["instant"]["charge"].update({
+            "charging_state": 15, "charge_gun_status": 0, "charge_connector_status": 7,
+        })
+        tlm = abrp.telemetry(raw, sampled_at=1)
+        self.assertEqual(tlm["is_charging"], 0)
+        self.assertNotIn("power", tlm)
+        del raw["msg_content"]["instant"]["charge"]["charging_state"]
+        self.assertEqual(abrp.telemetry(raw, sampled_at=1)["is_charging"], 0)
+        raw["msg_content"]["instant"]["charge"]["charging_state"] = 15
+        # The connector fields can be older than the first reading of a charge.
+        raw["msg_content"]["interval"]["charge"]["voltage"] = 230
+        tlm = abrp.telemetry(raw, sampled_at=1)
+        self.assertEqual((tlm["is_charging"], tlm["power"]), (1, -1.6))
 
     def test_power_alone_is_enough_to_say_charging(self):
         """A frame without a charge code but with charger power is still charging."""

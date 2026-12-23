@@ -1,6 +1,7 @@
 """Config flow for the XPENG integration."""
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -17,6 +18,7 @@ from homeassistant.config_entries import (
     OptionsFlow,
 )
 from homeassistant.core import callback
+from homeassistant.data_entry_flow import AbortFlow
 
 from homeassistant.helpers.selector import (
     SelectSelector,
@@ -49,7 +51,13 @@ from .display_units import (
     TYRE_PRESSURE_UNIT_OPTIONS,
 )
 from .frontend import CONF_ENABLE_VEHICLE_CARD
+from .login_state import login_state
 from .xpeng_api import resolve_cert_dir
+from .xpeng_errors import (
+    TOKEN_REFRESH_CODES,
+    LoginExpiredError,
+    XPengRefusedError,
+)
 from .const import (
     AUTH_METHOD_EMAIL,
     AUTH_METHOD_GOOGLE,
@@ -388,8 +396,8 @@ def _import_mqtt_credentials(
     otherwise builds the documented shape from the account uid and the tenant's
     device id. An empty password is deliberate and already supported: the
     integration mints one through the API on its first refresh, which is why
-    tools/configure_ha_entry.py stores an empty password too — so importing
-    needs no network call of its own.
+    tools/configure_ha_entry.py stores an empty password too. That is also what
+    remains when XPENG did not answer `_test_pair_sync`.
     """
     account = tokens.get("mqttAccount")
     account = account if isinstance(account, dict) else {}
@@ -412,6 +420,58 @@ def _import_mqtt_credentials(
         str(account.get("password") or ""),
         str(account.get("serverSsl") or DEFAULT_SERVER),
     )
+
+
+def _test_pair_sync(
+    tokens: dict[str, Any], tenant: dict[str, Any], entry: ConfigEntry | None
+) -> bool:
+    """Mint one MQTT account with an imported pair (blocking).
+
+    True when XPENG accepted the pair: *tokens* then carries the account, so
+    nothing has to mint again. False when XPENG did not answer. A refusal raises.
+    A pair whose access token only aged is renewed once, as a running entry does.
+    That spends its refresh token, so the renewed pair counts as accepted even
+    when XPENG does not answer the mint after it.
+    """
+    from . import xpeng_api
+
+    lock = login_state(entry.entry_id).lock if entry else contextlib.nullcontext()
+    renewed = False
+    try:
+        with lock:
+            try:
+                account = xpeng_api.create_mqtt_account(None, tenant, tokens)
+            except LoginExpiredError as err:
+                if err.code not in TOKEN_REFRESH_CODES or not tokens.get("refreshToken"):
+                    raise
+                tokens.update(xpeng_api.refresh_login_tokens(None, tenant, tokens))
+                renewed = True
+                account = xpeng_api.create_mqtt_account(None, tenant, tokens)
+            if entry:
+                login_state(entry.entry_id).adopt(tokens)
+    except LoginExpiredError as err:
+        raise _TokenImportError(
+            "pair_refused", f"XPENG refuses the pair (code {err.code})"
+        ) from None
+    except XPengRefusedError as err:
+        raise _TokenImportError(
+            "pair_refused", f"XPENG refuses the pair ({err})"
+        ) from None
+    except OSError as err:
+        _LOGGER.warning(
+            "XPENG did not answer the test of the imported pair (%s)",
+            type(err).__name__,
+        )
+        return renewed
+    except Exception as err:  # noqa: BLE001 - whatever the files did not allow
+        raise _TokenImportError(
+            "invalid_tenant",
+            f"the tokens and the tenant do not work together ({type(err).__name__})",
+        ) from None
+    if not account.get("password"):
+        return False
+    tokens["mqttAccount"] = {**account, "tested": True}
+    return True
 
 
 def _read_text_file(path: str, key: str) -> str:
@@ -449,7 +509,9 @@ def _command_policy_fields(policy: CommandPolicy | None = None) -> dict[Any, Any
             CONF_COMMAND_MODE, default=current.mode
         ): SelectSelector(
             SelectSelectorConfig(
-                options=_preset_options(),
+                # A form that has no per-group step offers Custom only to an entry
+                # that is on it already, where it means "keep my groups".
+                options=_preset_options(custom=current.mode == PRESET_CUSTOM),
                 mode=SelectSelectorMode.DROPDOWN,
             )
         ),
@@ -530,18 +592,22 @@ def _submitted_option_writes(user_input: Mapping[str, Any] | None) -> dict[str, 
     Only what the form actually carried. An absent field has to mean "leave it
     alone" rather than "apply the new-install default", or a caller posting a
     partial form would silently narrow an existing install - the same mistake as
-    dropping the answer, pointing the other way.
+    dropping the answer, pointing the other way. ``custom`` names no groups, so
+    the stored ones stay.
     """
     user_input = user_input or {}
     writes: dict[str, Any] = {}
-    if CONF_COMMAND_MODE in user_input or CONF_ALLOW_WAKE in user_input:
+    if CONF_COMMAND_MODE in user_input and user_input[CONF_COMMAND_MODE] != PRESET_CUSTOM:
         writes.update(_command_policy_from(user_input).to_options())
+        writes.pop(CONF_ALLOW_WAKE)
+    if CONF_ALLOW_WAKE in user_input:
+        writes[CONF_ALLOW_WAKE] = bool(user_input[CONF_ALLOW_WAKE])
     writes.update(_capacity_write(user_input))
     return writes
 
 
 def _command_policy_from(user_input: Mapping[str, Any] | None) -> CommandPolicy:
-    """The policy a submitted form asked for. Absent means Full access."""
+    """The policy a submitted form asked for. Absent means the new-install preset."""
     user_input = user_input or {}
     return CommandPolicy.from_preset(
         str(user_input.get(CONF_COMMAND_MODE, DEFAULT_COMMAND_MODE)),
@@ -549,7 +615,7 @@ def _command_policy_from(user_input: Mapping[str, Any] | None) -> CommandPolicy:
     )
 
 
-def _preset_options() -> list[dict[str, str]]:
+def _preset_options(custom: bool = True) -> list[dict[str, str]]:
     """Preset choices, with the groups each one includes spelled out.
 
     The label is the whole point of the step: "Safe" means nothing until it
@@ -569,12 +635,13 @@ def _preset_options() -> list[dict[str, str]]:
     options = [
         {"value": preset, "label": labels[preset]} for preset in SELECTABLE_PRESETS
     ]
-    options.append(
-        {
-            "value": PRESET_CUSTOM,
-            "label": "Custom - choose per capability group",
-        }
-    )
+    if custom:
+        options.append(
+            {
+                "value": PRESET_CUSTOM,
+                "label": "Custom - choose per capability group",
+            }
+        )
     return options
 
 
@@ -617,6 +684,15 @@ class XPengConfigFlow(ConfigFlow, domain=DOMAIN):
         return self.hass.config_entries.async_get_entry(
             self.context.get("entry_id", "")
         )
+
+    def _clear_repair_card(self, entry: ConfigEntry) -> None:
+        """Remove the "credentials need re-onboarding" card: a new login fixed it."""
+        try:
+            from . import _clear_reauth_repair
+
+            _clear_reauth_repair(self.hass, entry)
+        except Exception:  # pragma: no cover - repair card is optional
+            pass
 
     def _policy_fields(self) -> dict[Any, Any]:
         """Permission fields, pre-filled from the entry on a reauth."""
@@ -874,12 +950,36 @@ class XPengConfigFlow(ConfigFlow, domain=DOMAIN):
                         "the tokens carry no VIN and none was entered",
                     )
 
+                if self._reauth_mode:
+                    from .credential_import import _vin_check
+
+                    mismatch = _vin_check(
+                        self._vin, _vin_from_tokens(tokens), user_input.get(CONF_VIN)
+                    )
+                    if mismatch is not None:
+                        raise _TokenImportError(
+                            "vin_mismatch", "the pair is for another vehicle"
+                        )
+                elif self.hass.config_entries.async_entry_for_domain_unique_id(
+                    DOMAIN, vin
+                ):
+                    # Before the test: it can spend the refresh token that the
+                    # entry of this car still uses. The unique id is not set yet:
+                    # a refused form that stays open would block the next flow.
+                    raise AbortFlow("already_configured")
+
+                _import_mqtt_credentials(tokens, tenant)
+                await self.hass.async_add_executor_job(
+                    _test_pair_sync, tokens, tenant, self._entry()
+                )
                 mqtt = _import_mqtt_credentials(tokens, tenant)
             except _TokenImportError as err:
                 # Log the reason but never the payload: both files are live
                 # credentials and this log is what a support request attaches.
                 _LOGGER.warning("Token import rejected: %s", err)
                 errors["base"] = err.key
+            except AbortFlow:
+                raise
             except Exception:
                 _LOGGER.exception("Token import failed")
                 errors["base"] = "unknown"
@@ -996,13 +1096,6 @@ class XPengConfigFlow(ConfigFlow, domain=DOMAIN):
         # source lacks it cannot blank a value already recorded.
         if account_email:
             data[CONF_XPENG_EMAIL] = account_email
-        options = {
-            CONF_CONFIGURED_DEVICE_ID: self._ensure_device_id(),
-            CONF_SCAN_INTERVAL: DEFAULT_SCAN_INTERVAL,
-            CONF_MQTT_REFRESH_INTERVAL: DEFAULT_MQTT_REFRESH_INTERVAL,
-            CONF_REST_SCAN_INTERVAL: DEFAULT_REST_SCAN_INTERVAL,
-        }
-
         if self._reauth_mode:
             entry = self.hass.config_entries.async_get_entry(
                 self.context.get("entry_id", "")
@@ -1017,26 +1110,24 @@ class XPengConfigFlow(ConfigFlow, domain=DOMAIN):
                 # this entry, so an untouched submit writes back what it read.
                 options={
                     **_entry_options(entry),
-                    **options,
+                    CONF_CONFIGURED_DEVICE_ID: self._ensure_device_id(),
                     **_submitted_option_writes(form),
                 },
             )
-            # A fresh pair means the "credentials need re-onboarding" Repairs
-            # card is stale; clear it rather than leave the user staring at a
-            # problem they just fixed.
-            try:
-                from . import _clear_reauth_repair
-
-                _clear_reauth_repair(self.hass, entry)
-            except Exception:  # pragma: no cover - repair card is optional
-                pass
+            self._clear_repair_card(entry)
             await self.hass.config_entries.async_reload(entry.entry_id)
             return self.async_abort(reason="reauth_successful")
 
         await self.async_set_unique_id(vin)
         self._abort_if_unique_id_configured()
 
-        options = {**options, **_setup_option_writes(form)}
+        options = {
+            CONF_CONFIGURED_DEVICE_ID: self._ensure_device_id(),
+            CONF_SCAN_INTERVAL: DEFAULT_SCAN_INTERVAL,
+            CONF_MQTT_REFRESH_INTERVAL: DEFAULT_MQTT_REFRESH_INTERVAL,
+            CONF_REST_SCAN_INTERVAL: DEFAULT_REST_SCAN_INTERVAL,
+            **_setup_option_writes(form),
+        }
 
         return self.async_create_entry(
             title=f"XPENG {vin[-6:]}",
@@ -1115,10 +1206,12 @@ class XPengConfigFlow(ConfigFlow, domain=DOMAIN):
                             CONF_SCAN_INTERVAL: DEFAULT_SCAN_INTERVAL,
                             CONF_MQTT_REFRESH_INTERVAL: DEFAULT_MQTT_REFRESH_INTERVAL,
                             CONF_REST_SCAN_INTERVAL: DEFAULT_REST_SCAN_INTERVAL,
-                            **_command_policy_from(user_input).to_options(),
+                            **_setup_option_writes(user_input),
                         },
                     )
 
+                except AbortFlow:
+                    raise
                 except Exception as err:
                     if _login_captcha_gate(err):
                         # pwdLogin refused with 12040106 even after the code: the
@@ -1219,6 +1312,8 @@ class XPengConfigFlow(ConfigFlow, domain=DOMAIN):
                     else:
                         _LOGGER.warning("Google sign-in failed: %s", err)
                         errors["base"] = "login_failed"
+                except AbortFlow:
+                    raise
                 except Exception as err:
                     if _login_captcha_gate(err):
                         _LOGGER.warning("Google sign-in is captcha-gated: %s", err)
@@ -1305,6 +1400,7 @@ class XPengConfigFlow(ConfigFlow, domain=DOMAIN):
                     **_submitted_option_writes(form),
                 },
             )
+            self._clear_repair_card(entry)
             await self.hass.config_entries.async_reload(entry.entry_id)
             return self.async_abort(reason="reauth_successful")
 
@@ -1492,14 +1588,16 @@ class XPengConfigFlow(ConfigFlow, domain=DOMAIN):
                         token_file = entry.options.get(CONF_TOKEN_FILE, "").strip()
                         if token_file:
                             try:
-                                import json
-                                tokens["mqttAccount"] = mqtt_creds
-                                with open(token_file, "w") as f:
-                                    json.dump({"json": tokens}, f, indent=2)
+                                await self.hass.async_add_executor_job(
+                                    xpeng_api.save_private_json,
+                                    token_file,
+                                    {"json": {**tokens, "mqttAccount": mqtt_creds}},
+                                )
                                 _LOGGER.info("Reauth: updated token file %s", token_file)
                             except Exception as err:
                                 _LOGGER.warning("Reauth: failed to update token file: %s", err)
 
+                        self._clear_repair_card(entry)
                         await self.hass.config_entries.async_reload(entry.entry_id)
 
                     return self.async_abort(reason="reauth_successful")
@@ -1600,6 +1698,24 @@ class XPengConfigFlow(ConfigFlow, domain=DOMAIN):
         return XPengOptionsFlow()
 
 
+#: Text fields of the options form. Home Assistant sends no key for a text field
+#: that the user emptied, so the form suggests the stored value instead of
+#: declaring it as the default, which would come back in its place.
+_TEXT_OPTIONS = (
+    CONF_CARDATA_EVCONDUIT_URL,
+    CONF_CARDATA_EVCONDUIT_KEY,
+    CONF_TESLAMATE_TOKEN,
+    CONF_MQTT_LISTENER_TOPICS,
+    CONF_CAPTURE_PATH,
+    CONF_CAPTURE_TOPICS,
+    CONF_TOKEN_FILE,
+    CONF_TENANT_FILE,
+    CONF_CERT_DIR,
+    CONF_ICCID,
+    CONF_ABRP_TOKEN,
+)
+
+
 class XPengOptionsFlow(OptionsFlow):
     """Handle XPENG options."""
 
@@ -1609,14 +1725,14 @@ class XPengOptionsFlow(OptionsFlow):
         """Manage the options."""
         errors: dict[str, str] = {}
         if user_input is not None:
+            user_input = {
+                **user_input,
+                **{key: str(user_input.get(key) or "") for key in _TEXT_OPTIONS},
+            }
             # The ABRP token is pasted, so trim it: a trailing newline from the
             # app's copy button would otherwise be stored and sent as part of
             # the query string, where ABRP reads it as a different token.
-            user_input = dict(user_input)
-            if CONF_ABRP_TOKEN in user_input:
-                user_input[CONF_ABRP_TOKEN] = str(
-                    user_input.get(CONF_ABRP_TOKEN) or ""
-                ).strip()
+            user_input[CONF_ABRP_TOKEN] = user_input[CONF_ABRP_TOKEN].strip()
             # An explicit cert dir must actually hold the mTLS material,
             # otherwise the integration can never connect to the broker.
             # Blank means "use the default dir", which is a valid choice.
@@ -1714,16 +1830,16 @@ class XPengOptionsFlow(OptionsFlow):
                     ): bool,
                     vol.Optional(
                         CONF_CARDATA_EVCONDUIT_URL,
-                        default=str(
+                        description={"suggested_value": str(
                             current.get(CONF_CARDATA_EVCONDUIT_URL)
                             or DEFAULT_CARDATA_EVCONDUIT_URL
-                        ),
+                        )},
                     ): TextSelector(TextSelectorConfig(type=TextSelectorType.URL)),
                     vol.Optional(
                         CONF_CARDATA_EVCONDUIT_KEY,
-                        default=str(
+                        description={"suggested_value": str(
                             current.get(CONF_CARDATA_EVCONDUIT_KEY) or ""
-                        ),
+                        )},
                     ): TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD)),
                     vol.Optional(
                         CONF_LEGACY_ENTITIES, default=current[CONF_LEGACY_ENTITIES]
@@ -1793,8 +1909,10 @@ class XPengOptionsFlow(OptionsFlow):
                     ): vol.All(int, vol.Range(min=1, max=65535)),
                     vol.Optional(
                         CONF_TESLAMATE_TOKEN,
-                        default=current.get(CONF_TESLAMATE_TOKEN)
-                        or secrets.token_urlsafe(24),
+                        description={
+                            "suggested_value": current.get(CONF_TESLAMATE_TOKEN)
+                            or secrets.token_urlsafe(24)
+                        },
                     ): str,
                     vol.Optional(
                         CONF_MQTT_LISTENER_ENABLED,
@@ -1802,7 +1920,9 @@ class XPengOptionsFlow(OptionsFlow):
                     ): bool,
                     vol.Optional(
                         CONF_MQTT_LISTENER_TOPICS,
-                        default=current.get(CONF_MQTT_LISTENER_TOPICS, ""),
+                        description={
+                            "suggested_value": current.get(CONF_MQTT_LISTENER_TOPICS, "")
+                        },
                     ): TextSelector(TextSelectorConfig(multiline=True)),
                     vol.Optional(
                         CONF_MQTT_TOPIC_DISCOVERY,
@@ -1818,19 +1938,29 @@ class XPengOptionsFlow(OptionsFlow):
                     ): bool,
                     vol.Optional(
                         CONF_CAPTURE_PATH,
-                        default=current.get(CONF_CAPTURE_PATH, DEFAULT_CAPTURE_PATH),
+                        description={
+                            "suggested_value": current.get(CONF_CAPTURE_PATH)
+                            or DEFAULT_CAPTURE_PATH
+                        },
                     ): str,
                     vol.Optional(
                         CONF_CAPTURE_TOPICS,
-                        default=current.get(CONF_CAPTURE_TOPICS, ""),
+                        description={
+                            "suggested_value": current.get(CONF_CAPTURE_TOPICS, "")
+                        },
                     ): TextSelector(TextSelectorConfig(multiline=True)),
                     vol.Optional(
                         CONF_TOKEN_FILE,
-                        default=current.get(CONF_TOKEN_FILE, ""),
+                        description={
+                            "suggested_value": current.get(CONF_TOKEN_FILE, "")
+                        },
                     ): str,
                     vol.Optional(
                         CONF_TENANT_FILE,
-                        default=current.get(CONF_TENANT_FILE, DEFAULT_TENANT_FILE),
+                        description={
+                            "suggested_value": current.get(CONF_TENANT_FILE)
+                            or DEFAULT_TENANT_FILE
+                        },
                     ): str,
                     # Resolved here rather than taken from const: the recommended
                     # update-safe layout keeps the certificates outside the integration
@@ -1838,11 +1968,16 @@ class XPengOptionsFlow(OptionsFlow):
                     # the wrong one is what broke a fresh install (see resolve_cert_dir).
                     vol.Optional(
                         CONF_CERT_DIR,
-                        default=current.get(CONF_CERT_DIR, resolve_cert_dir("")),
+                        description={
+                            "suggested_value": current.get(CONF_CERT_DIR)
+                            or resolve_cert_dir("")
+                        },
                     ): str,
                     vol.Optional(
                         CONF_ICCID,
-                        default=current.get(CONF_ICCID, ""),
+                        description={
+                            "suggested_value": current.get(CONF_ICCID, "")
+                        },
                     ): str,
                     vol.Optional(
                         CONF_USABLE_BATTERY_KWH,
@@ -1857,7 +1992,9 @@ class XPengOptionsFlow(OptionsFlow):
                     # blank means "send nothing" - the integration cannot mint it.
                     vol.Optional(
                         CONF_ABRP_TOKEN,
-                        default=current.get(CONF_ABRP_TOKEN, ""),
+                        description={
+                            "suggested_value": current.get(CONF_ABRP_TOKEN, "")
+                        },
                     ): str,
                 }
             ),

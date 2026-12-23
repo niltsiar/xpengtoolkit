@@ -93,13 +93,13 @@ class XPengLock(XPengEntity, LockEntity):
             getattr(self.coordinator, "door_data_timestamp", None)
         )
 
-    async def _send_and_refresh(self, msg_content: dict) -> None:
+    async def _send_and_refresh(self, msg_content: dict, locked: bool) -> None:
         """Send command then wake car to refresh state.
 
         The lock command itself must be reported if it never went out: on a
         reconnecting client the publish is dropped (`Cannot send command: not
-        connected`) while the entity still flips to its optimistic state, so the
-        UI says "locked" for a car that was never asked (measured 2026-10-16).
+        connected`), and an optimistic state would say "locked" for a car that
+        was never asked (measured 2026-10-16).
         The follow-up wake is best effort - it only asks for a state refresh -
         so a failure there is logged, not raised.
         """
@@ -108,6 +108,9 @@ class XPengLock(XPengEntity, LockEntity):
         )
         if not sent:
             raise HomeAssistantError(COMMAND_NOT_SENT_MESSAGE)
+        self._optimistic_state = locked
+        self._optimistic_until = time.monotonic() + 30
+        self.async_write_ha_state()
         # Wait for car to process, then force state refresh
         await asyncio.sleep(5)
         refreshed = await self.coordinator.force_upload("user")
@@ -120,15 +123,9 @@ class XPengLock(XPengEntity, LockEntity):
     async def async_lock(self, **kwargs: Any) -> None:
         """Lock the vehicle."""
         self._guard(group=GROUP_SECURING)
-        self._optimistic_state = True
-        self._optimistic_until = time.monotonic() + 30
-        self.async_write_ha_state()
-        await self._send_and_refresh({"cmd_type": 1})
+        await self._send_and_refresh({"cmd_type": 1}, True)
 
     async def async_unlock(self, **kwargs: Any) -> None:
         """Unlock the vehicle."""
         self._guard(group=GROUP_ACCESS)
-        self._optimistic_state = False
-        self._optimistic_until = time.monotonic() + 30
-        self.async_write_ha_state()
-        await self._send_and_refresh({"cmd_type": 0})
+        await self._send_and_refresh({"cmd_type": 0}, False)

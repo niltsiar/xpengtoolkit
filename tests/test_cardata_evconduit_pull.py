@@ -24,6 +24,7 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from datetime import datetime, timezone
 from unittest import mock
 from zoneinfo import ZoneInfo
@@ -322,6 +323,34 @@ class SkipTest(PullTest):
         self.assertEqual(self.server.downloads, ["a", "a"])
         self.assertEqual(result["downloaded"], 1)
         self.assertIsNone(result["error"])
+
+    def test_an_unreadable_export_is_fetched_twice_and_kept_once(self):
+        broken = io.BytesIO()
+        with zipfile.ZipFile(broken, "w") as archive:
+            archive.writestr("export_driving_power_energy_di.csv", b"timer,vin\n1,DAMAGED\n")
+        damaged = broken.getvalue().replace(b"DAMAGED", b"damaged")
+        with mock.patch.object(base, "VIN", "L1NNSGHA0SB111111"):
+            two_other_cars = base.export_zip("L1NNSGHA0SB000000")
+        for name, body in (("damaged", damaged), ("cars", two_other_cars)):
+            with self.subTest(name):
+                self.server.rows = [row(name, updated="2026-12-10T10:00:00Z")]
+                self.server.bodies[name] = body
+                self.server.downloads.clear()
+                self.runner().pull_evconduit()
+                result = self.runner().pull_evconduit()
+                self.assertIn(f"Export {name} could not be read twice", result["error"])
+                last = self.runner().pull_evconduit()
+                self.assertEqual(self.server.downloads, [name] * 2)
+                self.assertEqual((last["skipped"], last["error"]), (1, None))
+        self.assertEqual(
+            self.files(), ["failed/evconduit-cars.zip", "failed/evconduit-damaged.zip"]
+        )
+
+    def test_a_public_http_address_is_reported_and_gets_no_request(self):
+        runner = self.runner(evconduit_url="http://backend.evconduit.com")
+        self.assertIn("https://", runner.pull_evconduit()["error"])
+        self.assertEqual(self.server.listings, [])
+        self.assertIn("https://", runner.stats["evconduit"]["last"]["error"])
 
     def test_a_pulled_export_is_removed_after_it_is_imported(self):
         self.server.rows = [row("a")]

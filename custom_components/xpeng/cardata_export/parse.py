@@ -48,7 +48,8 @@ import logging
 import zipfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from typing import Iterable, Iterator
+from functools import partial
+from typing import IO, Callable, Iterable, Iterator
 
 from .isotime import read_epoch
 from . import model_codes
@@ -57,6 +58,10 @@ logger = logging.getLogger(__name__)
 
 # The dataset holding voltage, current, charge power, SoC and temperatures.
 POWER_ENERGY_MARKER = "driving_power_energy"
+
+# A real line is under 2,000 characters. A longer one is cut here, so a file
+# without line ends cannot fill the memory; the csv module then refuses its field.
+MAX_LINE_CHARS = 1024 * 1024
 
 # CAN "signal invalid" values. A reading at or above these is absence, not a
 # measurement — see the module docstring.
@@ -299,7 +304,50 @@ def _iso(ts: int) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
 
 
-def iter_power_samples(source: zipfile.ZipFile) -> Iterator[PowerSample]:
+def read_rows(handle: IO[bytes]) -> csv.DictReader:
+    """The rows of one CSV member, never holding more than a line's worth of it."""
+    text = io.TextIOWrapper(handle, "utf-8-sig", errors="replace")
+    return csv.DictReader(iter(partial(text.readline, MAX_LINE_CHARS), ""))
+
+
+def _normal_vin(vin: str | None) -> str:
+    return (vin or "").strip().upper()
+
+
+def note_vin(vins: set[str] | None, vin: str | None) -> None:
+    """Remember a VIN that the export has rows for."""
+    if vins is not None and (vin := _normal_vin(vin)):
+        vins.add(vin)
+
+
+def own_rows(vins: set[str], vin: str) -> Callable[[str | None], bool]:
+    """Which rows of an export belong to the car ``vin``.
+
+    ``vins`` holds every VIN of the file. One authorisation can cover two cars.
+    A file with one VIN, or with none, is taken as this car's own, because XPENG
+    can mask the VIN; a serial number that is not this car's proves another car.
+    That, and several VINs without this one, raise ``ValueError``.
+    """
+    wanted = _normal_vin(vin)
+    if wanted in vins:
+        blank_is_own = len(vins) == 1
+        return lambda value: (
+            _normal_vin(value) == wanted or (blank_is_own and not _normal_vin(value))
+        )
+    if len(vins) > 1:
+        raise ValueError(
+            f"the export has data of {len(vins)} cars and this car is not one of "
+            "them; nothing was imported"
+        )
+    serials = [value[-6:] for value in vins if len(value) == 17]
+    if serials and serials[0].isdigit() and serials[0] != wanted[-6:]:
+        raise ValueError("the export is of another car; nothing was imported")
+    return lambda value: True
+
+
+def iter_power_samples(
+    source: zipfile.ZipFile, vins: set[str] | None = None
+) -> Iterator[PowerSample]:
     """
     Stream the power/energy dataset out of an export.
 
@@ -317,12 +365,12 @@ def iter_power_samples(source: zipfile.ZipFile) -> Iterator[PowerSample]:
     undated = 0
     for info in members:
         with source.open(info) as handle:
-            reader = csv.DictReader(io.TextIOWrapper(handle, "utf-8-sig", errors="replace"))
-            for row in reader:
+            for row in read_rows(handle):
                 ts = read_epoch(row.get("timer"))
                 if ts is None:
                     undated += 1
                     continue
+                note_vin(vins, row.get("vin"))
                 current = read_signal(row.get("bms_battcurr"))
                 if current is not None and abs(current) > CURRENT_ABS_MAX:
                     current = None
@@ -577,10 +625,13 @@ def find_charging_sessions(samples: Iterable[PowerSample]) -> list[ChargingSessi
     return sessions
 
 
-def parse_export(path: str) -> list[ChargingSession]:
-    """Read an export zip from disk and return its charging sessions."""
+def parse_export(path: str, vins: set[str] | None = None) -> list[ChargingSession]:
+    """Read an export zip from disk and return its charging sessions.
+
+    Every VIN of the power dataset is added to ``vins``.
+    """
     with zipfile.ZipFile(path) as source:
-        return find_charging_sessions(iter_power_samples(source))
+        return find_charging_sessions(iter_power_samples(source, vins))
 
 
 def parse_export_bytes(data: bytes) -> list[ChargingSession]:

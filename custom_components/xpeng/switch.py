@@ -23,13 +23,14 @@ from .command_policy import (
     GROUP_SECURING,
     default_policy,
 )
-from .const import DOMAIN
+from .const import COMMAND_NOT_SENT_MESSAGE, DOMAIN
 from .command_execution import VehicleCommandRejected, async_send_confirmed
 from .climate_commands import send_climate
 from .climate_modes import CLIMATE_MODES, mode_payload, mode_state
 from .vehicle_capabilities import from_coordinator
 from .charge_port import charge_cable_state, charging_state_label
 from .coordinator import XPengDataCoordinator
+from .energy_guard import charge_power_is_phantom
 from .entity import XPengEntity
 from .entity_layout import include_legacy_entity
 from .mqtt_client import XPengMQTTClient
@@ -137,40 +138,38 @@ class XPengSentinelSwitch(XPengEntity, SwitchEntity):
             return None
         return ext.get("soldier_camera_status") == 1
 
-    async def _send_and_refresh(self, msg_content: dict) -> None:
+    async def _send_and_refresh(self, msg_content: dict, armed: bool) -> None:
         """Send command then wake car to refresh state."""
-        await self.hass.async_add_executor_job(
+        if not await self.hass.async_add_executor_job(
             self._mqtt_client.send_command, self._vin, 8, msg_content,
-        )
+        ):
+            raise HomeAssistantError(COMMAND_NOT_SENT_MESSAGE)
+        self._optimistic_state = armed
+        self._optimistic_until = time.monotonic() + 30
+        self.async_write_ha_state()
         # Wait for car to process, then force state refresh
         await asyncio.sleep(5)
         await self.coordinator.force_upload("user")
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         self._guard(group=GROUP_SECURING)
-        self._optimistic_state = True
-        self._optimistic_until = time.monotonic() + 30
-        self.async_write_ha_state()
         await self._send_and_refresh({
             "action": 2,
             "settings": [
                 {"code": "SENTINEL_MODE_VIDEO", "value": 1},
                 {"code": "SENTINEL_MODE_SENSITIVITY", "value": 2},
             ],
-        })
+        }, True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         self._guard(group=GROUP_ACCESS)
-        self._optimistic_state = False
-        self._optimistic_until = time.monotonic() + 30
-        self.async_write_ha_state()
         await self._send_and_refresh({
             "action": 2,
             "settings": [
                 {"code": "SENTINEL_MODE_VIDEO", "value": 0},
                 {"code": "SENTINEL_MODE_SENSITIVITY", "value": 0},
             ],
-        })
+        }, False)
 
 
 class XPengTrunkPowerSwitch(XPengEntity, SwitchEntity):
@@ -205,27 +204,22 @@ class XPengTrunkPowerSwitch(XPengEntity, SwitchEntity):
         )
         return tp.get("powerSwitch") == 1 if tp else None
 
-    async def async_turn_on(self, **kwargs: Any) -> None:
-        self._guard()
-        self._optimistic_state = True
+    async def _send(self, msg_content: dict, powered: bool) -> None:
+        if not await self.hass.async_add_executor_job(
+            self._mqtt_client.send_command, self._vin, 13, msg_content,
+        ):
+            raise HomeAssistantError(COMMAND_NOT_SENT_MESSAGE)
+        self._optimistic_state = powered
         self._optimistic_until = time.monotonic() + 30
         self.async_write_ha_state()
-        await self.hass.async_add_executor_job(
-            self._mqtt_client.send_command,
-            self._vin, 13,
-            {"action": 2, "timeToPowerOffInMin": 60},
-        )
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        self._guard()
+        await self._send({"action": 2, "timeToPowerOffInMin": 60}, True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         self._guard()
-        self._optimistic_state = False
-        self._optimistic_until = time.monotonic() + 30
-        self.async_write_ha_state()
-        await self.hass.async_add_executor_job(
-            self._mqtt_client.send_command,
-            self._vin, 13,
-            {"action": 3, "timeToPowerOffInMin": 0},
-        )
+        await self._send({"action": 3, "timeToPowerOffInMin": 0}, False)
 
 
 class XPengDefrostSwitch(XPengEntity, SwitchEntity):
@@ -361,29 +355,23 @@ class XPengAutoUpgradeSwitch(XPengEntity, SwitchEntity):
 
     async def _set_auto_upgrade(self, enabled: bool) -> None:
         """Toggle auto-upgrade via REST API."""
-        from .__init__ import _load_api_context
+        from .services import async_call_rest
         from .xpeng_api import set_auto_upgrade
 
-        tokens, tenant = _load_api_context(self._entry)
-        if not tokens or not tenant:
-            _LOGGER.error("No API credentials for auto-upgrade toggle")
-            return
-        await self.hass.async_add_executor_job(
-            set_auto_upgrade, None, tenant, tokens, self._vin, enabled
+        await async_call_rest(
+            self.hass, self._entry, "Auto-upgrade", set_auto_upgrade,
+            self._vin, enabled,
         )
+        self._optimistic_state = enabled
+        self._optimistic_until = time.monotonic() + 30
+        self.async_write_ha_state()
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         self._guard()
-        self._optimistic_state = True
-        self._optimistic_until = time.monotonic() + 30
-        self.async_write_ha_state()
         await self._set_auto_upgrade(True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         self._guard()
-        self._optimistic_state = False
-        self._optimistic_until = time.monotonic() + 30
-        self.async_write_ha_state()
         await self._set_auto_upgrade(False)
 
 
@@ -459,20 +447,17 @@ class XPengHvacScheduleSwitch(XPengEntity, SwitchEntity):
     async def _update_validity(self, enabled: bool) -> None:
         sched = self._find_schedule()
         if not sched:
-            _LOGGER.warning("HVAC schedule %s no longer present", self._appointment_id)
-            return
-        from .__init__ import _load_api_context
+            raise HomeAssistantError(
+                f"HVAC schedule {self._appointment_id} is no longer present"
+            )
+        from .services import async_call_rest
         from .xpeng_api import update_aircondition_appointment
 
-        tokens, tenant = _load_api_context(self._entry)
-        if not tokens or not tenant:
-            _LOGGER.error("No API credentials for HVAC schedule toggle")
-            return
-        await self.hass.async_add_executor_job(
+        await async_call_rest(
+            self.hass,
+            self._entry,
+            "HVAC schedule",
             update_aircondition_appointment,
-            None,
-            tenant,
-            tokens,
             self._vin,
             self._appointment_id,
             sched.get("actionType") or "AIR_CONDITION_OPEN",
@@ -481,19 +466,16 @@ class XPengHvacScheduleSwitch(XPengEntity, SwitchEntity):
             int(sched.get("schedule") or 0),
             1 if enabled else 0,
         )
+        self._optimistic_state = enabled
+        self._optimistic_until = time.monotonic() + 30
+        self.async_write_ha_state()
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         self._guard()
-        self._optimistic_state = True
-        self._optimistic_until = time.monotonic() + 30
-        self.async_write_ha_state()
         await self._update_validity(True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         self._guard()
-        self._optimistic_state = False
-        self._optimistic_until = time.monotonic() + 30
-        self.async_write_ha_state()
         await self._update_validity(False)
 
 
@@ -519,7 +501,11 @@ class XPengChargingSwitch(XPengEntity, SwitchEntity):
             power = float(raw_power) if raw_power is not None else None
         except (TypeError, ValueError):
             power = None
-        if code == 2 or (power is not None and power > 0):
+        phantom = charge_power_is_phantom(
+            content.get("instant", {}).get("charge"),
+            content.get("interval", {}).get("charge"),
+        )
+        if code == 2 or (power is not None and power > 0 and not phantom):
             return True
         if code in (0, 1, 3, 4, 8, 15) or power == 0:
             return False

@@ -27,7 +27,6 @@ measurements that shape this module are:
 """
 
 import bisect
-import csv
 import io
 import logging
 import zipfile
@@ -42,6 +41,9 @@ from .parse import (
     SOC_INVALID,
     TEMP_INVALID,
     VOLT_INVALID,
+    note_vin,
+    own_rows,
+    read_rows,
     read_signal,
 )
 
@@ -177,7 +179,9 @@ def _iso(ts: int) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
 
 
-def iter_motion_samples(source: zipfile.ZipFile) -> Iterator[MotionSample]:
+def iter_motion_samples(
+    source: zipfile.ZipFile, vins: set[str] | None = None
+) -> Iterator[MotionSample]:
     """Stream the operation dataset, dropping speed sentinels."""
     members = [
         info
@@ -190,12 +194,12 @@ def iter_motion_samples(source: zipfile.ZipFile) -> Iterator[MotionSample]:
     undated = 0
     for info in members:
         with source.open(info) as handle:
-            reader = csv.DictReader(io.TextIOWrapper(handle, "utf-8-sig", errors="replace"))
-            for row in reader:
+            for row in read_rows(handle):
                 ts = read_epoch(row.get("timer"))
                 if ts is None:
                     undated += 1
                     continue
+                note_vin(vins, row.get("vin"))
                 speed = read_signal(row.get("esp_vehspd"), SPEED_INVALID)
                 if speed is None:
                     continue
@@ -344,8 +348,7 @@ def attach_energy(source: zipfile.ZipFile, trips: list[Trip]) -> list[Trip]:
     ]
     for info in members:
         with source.open(info) as handle:
-            reader = csv.DictReader(io.TextIOWrapper(handle, "utf-8-sig", errors="replace"))
-            for row in reader:
+            for row in read_rows(handle):
                 # An undatable row cannot match a trip window either, so it is
                 # dropped here without a second count — the window check below
                 # would have excluded it anyway.
@@ -427,10 +430,22 @@ def attach_energy(source: zipfile.ZipFile, trips: list[Trip]) -> list[Trip]:
     return trips
 
 
-def parse_trips(path: str) -> list[Trip]:
-    """Read an export zip from disk and return its trips, energy included."""
+def parse_trips(
+    path: str, vin: str | None = None, vins: set[str] | None = None
+) -> list[Trip]:
+    """Read an export zip from disk and return its trips, energy included.
+
+    With ``vin``, only the trips of that car. The other car's trips go before
+    ``attach_energy``, which gives a power row to the last trip that started.
+    ``vins`` holds the VINs of the power dataset, and gets the motion ones.
+    """
+    vins = set() if vins is None else vins
     with zipfile.ZipFile(path) as source:
-        return attach_energy(source, find_trips(iter_motion_samples(source)))
+        trips = find_trips(iter_motion_samples(source, vins))
+        if vin is not None:
+            own = own_rows(vins, vin)
+            trips = [trip for trip in trips if own(trip.vin)]
+        return attach_energy(source, trips)
 
 
 def parse_trips_bytes(data: bytes) -> list[Trip]:

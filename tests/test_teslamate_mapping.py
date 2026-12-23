@@ -55,6 +55,8 @@ def _load(name: str, path: pathlib.Path):
 
 
 _load("xpengtest.charge_current", PKG / "charge_current.py")
+_load("xpengtest.door_guard", PKG / "door_guard.py")
+_load("xpengtest.energy_guard", PKG / "energy_guard.py")
 mapping = _load("xpengtest.teslamate_mapping", PKG / "teslamate_mapping.py")
 charge_port = _load("xpengtest.charge_port", PKG / "charge_port.py")
 
@@ -318,8 +320,16 @@ class TestChargingState(unittest.TestCase):
     def test_power_alone_counts_as_charging(self):
         raw = json.loads(json.dumps(PARKED["msg_content"]))
         raw["instant"]["charge"].pop("charging_state")
-        raw["interval"]["charge"]["power"] = 3.0
+        raw["interval"]["charge"].update({"power": 3.0, "voltage": 230})
         self.assertTrue(mapping.is_charging(raw))
+
+    def test_power_without_cable_and_voltage_is_not_a_charge(self):
+        raw = json.loads(json.dumps(PARKED))
+        raw["msg_content"]["interval"]["charge"].update({"power": 1.6, "voltage": 0})
+        self.assertFalse(mapping.is_charging(raw))
+        charge = mapping.build_charge_state(telemetry(raw))
+        self.assertEqual(charge["charging_state"], "Disconnected")
+        self.assertIn(charge["charger_power"], (None, 0))
 
     def test_force_charging_keeps_a_session_across_a_code_blip(self):
         # The car alternates 2 <-> 15 mid-session while power keeps flowing.
@@ -333,23 +343,23 @@ class TestChargingState(unittest.TestCase):
 class TestVehicleState(unittest.TestCase):
     """online/asleep/offline only - TeslaMate has no fourth state."""
 
-    def test_driving_is_online_even_with_old_data(self):
-        self.assertEqual(
-            mapping.tesla_vehicle_state(
-                data_age_seconds=10_000, mqtt_connected=True,
-                charging=False, driving=True,
-            ),
-            "online",
-        )
-
-    def test_charging_is_online(self):
-        self.assertEqual(
-            mapping.tesla_vehicle_state(
-                data_age_seconds=10_000, mqtt_connected=True,
-                charging=True, driving=False,
-            ),
-            "online",
-        )
+    def test_driving_or_charging_is_online_until_the_data_is_too_old(self):
+        for activity in ({"charging": True, "driving": False},
+                         {"charging": False, "driving": True}):
+            for age, expected in (
+                (None, "online"),
+                (mapping.ACTIVE_STALE_SECONDS, "online"),
+                (mapping.ACTIVE_STALE_SECONDS + 1, "offline"),
+                (mapping.ASLEEP_SECONDS + 1, "offline"),
+            ):
+                for connected in (True, False):
+                    with self.subTest(activity=activity, age=age, connected=connected):
+                        self.assertEqual(
+                            mapping.tesla_vehicle_state(
+                                data_age_seconds=age, mqtt_connected=connected, **activity
+                            ),
+                            expected,
+                        )
 
     def test_quiet_socket_is_offline(self):
         self.assertEqual(
@@ -485,8 +495,24 @@ class TestVehicleDataShape(unittest.TestCase):
         state = self._data(PARKED)["vehicle_state"]
         self.assertIs(state["locked"], True)
         self.assertIs(state["sentry_mode"], False)
-        for key in ("df", "pf", "dr", "pr", "ft"):
+        for key in ("df", "pf", "dr", "pr", "ft", "rt"):
             self.assertIsInstance(state[key], int, key)
+
+    def test_the_boot_is_the_rear_trunk_and_the_bonnet_the_front_one(self):
+        # can_fall_asleep/2 reads ft/rt only when both are numbers.
+        def trunks(trunk, bonnet, tail=0):
+            raw = json.loads(json.dumps(PARKED))
+            raw["msg_content"]["instant"]["door"].update(
+                {"trunk_ajar_st_new": trunk, "bonnet_ajar_st": bonnet}
+            )
+            raw["msg_content"]["instant"]["tail"]["tail_status"] = tail
+            state = self._data(raw)["vehicle_state"]
+            return state["ft"], state["rt"]
+
+        self.assertEqual(trunks(5, 0), (0, 1))  # tail_status stays closed
+        self.assertEqual(trunks(1, 1), (1, 0))
+        self.assertEqual(trunks(-1, 0, tail=1), (0, 1))
+        self.assertEqual(trunks(2, None), (None, None))
 
     def test_climate_is_on_only_when_the_car_says_on(self):
         # The REST widget's "no reading" placeholder is -1; bool(-1) is True.
@@ -635,6 +661,7 @@ class TestCoordinatorAdapter(unittest.TestCase):
         "data",
         "last_data_timestamp",
         "poll_status",
+        "widget_awake_at",
         "weather",
         "vehicle_appearance",
         "usable_battery_kwh",
@@ -686,6 +713,12 @@ class TestCoordinatorAdapter(unittest.TestCase):
         self.assertIs(snapshot.raw, payload["msg_content"])
         self.assertEqual(snapshot.data_age_seconds, 42.0)
         self.assertTrue(snapshot.mqtt_connected)
+
+        # A car that pushes nothing while it drives: only the widget is fresh.
+        coordinator.poll_status["meaningful_silence_seconds"] = 5000.0
+        coordinator.widget_awake_at = now.timestamp() - 300
+        age = mapping.snapshot_from_coordinator(coordinator).data_age_seconds
+        self.assertAlmostEqual(age, 300, delta=5)
         self.assertTrue(snapshot.has_data)
         self.assertEqual(snapshot.usable_kwh, 80.0)
         self.assertEqual(snapshot.car_version, "XOS 5.6.0")

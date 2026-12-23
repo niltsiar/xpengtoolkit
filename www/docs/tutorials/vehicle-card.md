@@ -223,10 +223,10 @@ will not work for the server-side lookup.
 
 ## 5. Renamed entities and hiding controls
 
-The card resolves the standard entity names from its image entity or prefix. If
-you renamed entities and the registry no longer lets it resolve them, override
-individual roles in YAML with the `entities` map. Set a role to `false` to hide
-it:
+With a **Vehicle image** set, the card finds the entities of that vehicle also
+after you rename them. With only an entity prefix it uses the standard entity
+names. To use another entity, override individual roles in YAML with the
+`entities` map. Set a role to `false` to hide it:
 
 ```yaml
 type: custom:xpeng-vehicle-card

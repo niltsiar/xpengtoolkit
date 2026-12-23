@@ -132,7 +132,8 @@ try {
   );
 }
 
-// Chromium refuses to start its sandbox as root, and a container's /dev/shm is
+// Docker's default seccomp profile blocks Chromium's sandbox for every user ("No
+// usable sandbox!"), and a container's /dev/shm is
 // normally too small for it: without the first two flags the launch dies before
 // the SDK ever loads. Inside the renewal add-on that surfaced as "could not
 // launch chromium: Target page, context or browser has been closed", after the

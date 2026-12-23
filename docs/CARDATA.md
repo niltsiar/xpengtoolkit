@@ -52,7 +52,9 @@ segmentation fix repairs history instead of needing a migration.
   otherwise the sampled speed.
 * **A charge** is a run of charging samples, merged across gaps up to fifteen
   minutes. A session under 0.3 kWh is a top-up blip, not a charge. Above 20 kW
-  peak it is marked DC.
+  peak it is marked DC. A parked car whose battery reading rises also counts,
+  because a car read over REST does not send its charge flag. Without a cable the
+  rise must be more than 1 %, which the reading can wobble by itself.
 * **Days** are the household's local days (`hass.config.time_zone`), never UTC: a
   07:00 Sydney commute must not land on the previous day's chart.
 
@@ -135,7 +137,9 @@ the ZIP you already have.
    scanned at startup and every 15 minutes, and a **Scan now** button forces it.
    When neither `/share` nor the folder itself is a mount point (a Container
    install without such a volume), the default is `/config/xpeng-cardata/imports/` instead, so the files
-   stay in the config backup. A folder you set yourself is always kept.
+   stay in the config backup. A folder you set yourself is always kept:
+   when it cannot be used yet, for example because its network share is not
+   mounted, the panel shows the error and the importer tries again every minute.
 
 For a Google Drive archive, sync that folder into the watched path with any tool
 you already run, for example:
@@ -162,6 +166,14 @@ just a path: rclone, a desktop sync client, Samba or `scp` all work.
 * **Charging sessions**, with cell energy, charger input energy, state of
   charge, peak/mean power, pack voltage range, pack temperatures, curve,
   coverage and the capacity it implies.
+
+One export can hold several cars of the same account. Only the rows with the VIN
+of this car are imported. If the file has several VINs and none is this car's,
+the import fails with a message and stores nothing. The same happens when the only
+VIN has the serial number of another car. A file with one masked VIN, or with none,
+is taken as this car's. When two cars watch the same folder, a file stays there
+until both have tried it. A ZIP that unpacks to more than 40 GB, about five years of
+data, is refused.
 
 The parse rules are the same measured rules
 the EVConduit pipeline uses (current is negative into the pack, charging is
@@ -199,7 +211,12 @@ windows already recorded (including the newest day) and windows after the start
 of local recording that hold no live charge to replace, downloads the rest through the returned signed URL,
 imports them and deletes each downloaded ZIP after a successful import. A ZIP
 whose import fails stays in the `failed/` folder, like a failed folder import.
-An export that fails to download or to import is tried again on the next pull.
+An export that fails to download or to import is tried again on the next pull. If
+its file cannot be read a second time, the panel says so and it is not fetched
+again; `failed/` holds one copy of it. Move that file back to the folder to retry.
+The base URL must be `https://`, because each listing carries the key. Plain
+`http://` is only for a local server: a private address, or a name without a dot
+or under `.local`, `.lan`, `.internal` or `.home.arpa`.
 Only that read-only listing is called; the signed download needs no key, and the
 key is not sent on to a redirect target. The key is stored in the config entry
 and can be removed from the panel.

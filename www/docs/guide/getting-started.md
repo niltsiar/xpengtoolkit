@@ -184,7 +184,7 @@ changed at any time under **Configure**. See
 The renewal app renews on its own timer, so no automation is needed. If you would
 rather Home Assistant drove it — for a last-run helper you can put on a dashboard,
 or to trigger renewals yourself — set **`renew_interval: 0`** on the app first, so
-the two are not both renewing, and use the
+the two are not both renewing, set a **`renew_token`**, and use the
 [optional automation](./unattended-renewal#home-assistant-side-optional).
 
 ## Use a dedicated account

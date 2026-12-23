@@ -30,6 +30,7 @@ import os
 import queue
 import re
 import shutil
+import sqlite3
 import threading
 import time
 import zipfile
@@ -45,6 +46,7 @@ from . import (
 )
 from .cardata_export import parse_archive, parse_export, parse_trips
 from .cardata_export.isotime import parse_iso
+from .cardata_export.parse import own_rows
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -55,9 +57,14 @@ SCAN_INTERVAL_SECONDS = 900
 #: so a few hours is responsive without spending the per-key rate limit.
 EVCONDUIT_INTERVAL_SECONDS = 6 * 3600
 
+#: How often a folder that could not be used is tried again.
+DIRECTORY_RETRY_SECONDS = 60
+
 #: Meta keys in the store.
 _WATERMARK_KEY = "evconduit_watermark"
 _SEEN_KEY = "evconduit_seen"
+#: Ids of exports that could not be read once. The second time is the last.
+_UNREADABLE_KEY = "evconduit_unreadable"
 
 #: Two export sessions that start within this of each other are the same event
 #: seen in two overlapping rolling-window exports.
@@ -70,6 +77,10 @@ MIN_IMPORT_CHARGE_KWH = 0.3
 #: A hard cap on an uploaded file. The measured archive is ~23 MB; this leaves
 #: room for several months without letting a stray upload fill the disk.
 MAX_UPLOAD_BYTES = 250 * 1024 * 1024
+
+#: A cap on the unpacked size of one ZIP. A measured month is up to 624 MB of
+#: CSV, so this is about five years of one car.
+MAX_UNPACKED_BYTES = 40 * 1024**3
 
 STATUS_IDLE = "idle"
 STATUS_PARSING = "parsing"
@@ -277,11 +288,16 @@ def import_zip(
                 result["seconds"] = round(time.time() - started, 2)
                 result["duplicate_of"] = filename
                 return result
-        trips = parse_trips(path)
-        charges = parse_export(path)
+        _check_unpacked_size(path)
+        vins: set[str] = set()
+        charges = parse_export(path, vins)
+        trips = parse_trips(path, vin, vins)
+        own = own_rows(vins, vin)
+        charges = [charge for charge in charges if own(charge.vin)]
     except Exception as err:  # noqa: BLE001 - a bad file is a recorded failure
         result["error"] = f"{type(err).__name__}: {err}"
         result["error_type"] = type(err).__name__
+        result["unreadable"] = _is_unreadable(err)
         result["seconds"] = round(time.time() - started, 2)
         with cardata_store.opened(store_path) as conn:
             cardata_store.record_import(
@@ -343,7 +359,7 @@ def import_zip(
         # CSV row, so no field is lost to a schema decision made today.
         archive = 0
         batch: list[tuple[str, int, str, str]] = []
-        archive_stream = parse_archive(path, cutoff=live_since)
+        archive_stream = parse_archive(path, cutoff=live_since, own=own)
         while True:
             try:
                 dataset, ts, row = next(archive_stream)
@@ -351,6 +367,7 @@ def import_zip(
                 break
             except Exception as err:  # noqa: BLE001 - a replaced/truncated file
                 result["archive_error"] = f"{type(err).__name__}: {err}"
+                result["unreadable"] = _is_unreadable(err)
                 break
             batch.append((
                 vin, ts, dataset,
@@ -382,6 +399,35 @@ def import_zip(
     return result
 
 
+def _is_unreadable(err: Exception) -> bool:
+    """Whether the file caused *err*, not the store, the disk or the memory."""
+    return not isinstance(err, (sqlite3.Error, OSError, MemoryError))
+
+
+def _check_unpacked_size(path: str) -> None:
+    """Refuse a ZIP that unpacks to more than any real export.
+
+    The sizes in the headers are a true limit: ``zipfile`` never reads a member
+    past its stated size, and a member that is longer fails its checksum.
+    """
+    with zipfile.ZipFile(path) as source:
+        size = sum(info.file_size for info in source.infolist())
+    if size > MAX_UNPACKED_BYTES:
+        raise ValueError(
+            f"the ZIP unpacks to {size / 1024**3:.0f} GB, over the limit of "
+            f"{MAX_UNPACKED_BYTES // 1024**3} GB; nothing was imported"
+        )
+
+
+def _file_key(path: str) -> tuple[str, int, int]:
+    """This content of *path*: a file that changes gets another key."""
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return path, 0, 0
+    return path, stat.st_size, stat.st_mtime_ns
+
+
 def _digest(path: str) -> str:
     hasher = hashlib.sha256()
     with open(path, "rb") as handle:
@@ -391,6 +437,13 @@ def _digest(path: str) -> str:
 
 
 # ── the folder watcher ──────────────────────────────────────
+
+#: The running importers by VIN, and the result of each for a file that another
+#: one still has to try. Two cars share the default folder, and one export can
+#: hold both of them.
+_RUNNING: dict[str, CardataImporter] = {}
+_RESULTS: dict[tuple[str, int, int], dict[str, str]] = {}
+_SHARED_LOCK = threading.Lock()
 
 
 class CardataImporter:
@@ -430,6 +483,9 @@ class CardataImporter:
         self.evconduit_key = (evconduit_key or "").strip() or None
         self.user_agent = user_agent or cardata_evconduit.DEFAULT_USER_AGENT
         self._evconduit_last: dict[str, Any] | None = None
+        self._directory_ready = False
+        #: Whether the last file failed because of its own content.
+        self._last_unreadable = False
         self._queue: queue.Queue[str | None] = queue.Queue()
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -454,16 +510,39 @@ class CardataImporter:
             # container running as root creates them in its own layer, outside
             # the config backup and gone with the next image.
             self.directory = beside_database
+        if self.directory_is_default:
+            try:
+                os.makedirs(self.directory, exist_ok=True)
+            except OSError:
+                # A Container install has no /share. Keep the feature working by
+                # falling back beside the database, which is always writable.
+                self.directory = beside_database
+        self._prepare_directory()
+        with _SHARED_LOCK:
+            _RUNNING[self.vin] = self
+        self._thread = threading.Thread(
+            target=self._run, name=f"xpeng-cardata-import-{self.vin}", daemon=True
+        )
+        self._thread.start()
+
+    def _prepare_directory(self) -> None:
+        """Make the watched folder ready, or report why it is not.
+
+        A folder that the owner set can be a network share that is mounted
+        later. It is never replaced: each scan tries again until it is there.
+        """
         try:
-            os.makedirs(self.directory, exist_ok=True)
-        except OSError:
-            # A Container install has no /share. Keep the feature working by
-            # falling back beside the database, which is always writable.
-            self.directory = beside_database
-            os.makedirs(self.directory, exist_ok=True)
-        os.makedirs(os.path.join(self.directory, "imported"), exist_ok=True)
-        os.makedirs(os.path.join(self.directory, "failed"), exist_ok=True)
-        os.makedirs(os.path.join(self.directory, "covered"), exist_ok=True)
+            for name in ("imported", "failed", "covered"):
+                os.makedirs(os.path.join(self.directory, name), exist_ok=True)
+        except OSError as err:
+            message = f"The import folder {self.directory} cannot be used: {err}"
+            if message != self._last_error:
+                _LOGGER.warning("XPENG cardata: %s", message)
+            self._last_error = message
+            return
+        if self._last_error and not self._directory_ready:
+            self._last_error = None
+        self._directory_ready = True
         # Part files of uploads and pulls cut off by a restart. Another entry
         # that watches the same folder can be mid-upload, so only idle files go.
         incoming = os.path.join(self.directory, ".uploads")
@@ -495,13 +574,12 @@ class CardataImporter:
                     os.unlink(path)
             except OSError:
                 continue
-        self._thread = threading.Thread(
-            target=self._run, name=f"xpeng-cardata-import-{self.vin}", daemon=True
-        )
-        self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
+        with _SHARED_LOCK:
+            if _RUNNING.get(self.vin) is self:
+                del _RUNNING[self.vin]
         self._queue.put(None)
         if self._thread is not None:
             self._thread.join(timeout=10)
@@ -544,11 +622,18 @@ class CardataImporter:
         result: dict[str, Any] = {
             "checked": 0, "downloaded": 0, "skipped": 0, "error": None,
         }
-        base = cardata_evconduit.normalize_base(self.evconduit_url)
+        try:
+            base = cardata_evconduit.normalize_base(self.evconduit_url)
+        except cardata_evconduit.EvconduitError as err:
+            result.update(error=str(err), at=int(time.time()))
+            self._evconduit_last = result
+            _LOGGER.warning("XPENG cardata EVConduit pull: %s", err)
+            return result
         try:
             with cardata_store.opened(self.store_path) as conn:
                 watermark = cardata_store.get_meta(conn, _WATERMARK_KEY)
                 raw_seen = cardata_store.get_meta(conn, _SEEN_KEY) or "[]"
+                raw_unreadable = cardata_store.get_meta(conn, _UNREADABLE_KEY) or "[]"
             if not watermark:
                 start = datetime.now(tz=timezone.utc) - timedelta(
                     days=cardata_evconduit.INITIAL_LOOKBACK_DAYS
@@ -559,6 +644,10 @@ class CardataImporter:
                 seen = dict.fromkeys(json.loads(raw_seen))
             except (TypeError, ValueError):
                 seen = {}
+            try:
+                unreadable = dict.fromkeys(json.loads(raw_unreadable))
+            except (TypeError, ValueError):
+                unreadable = {}
         except Exception as err:  # noqa: BLE001 - store trouble is reported
             result["error"] = f"{type(err).__name__}: {err}"
             self._evconduit_last = {**result, "at": int(time.time())}
@@ -635,8 +724,24 @@ class CardataImporter:
                 # The normal import path, with GPS. EVConduit keeps the source.
                 if not self._process(final, keep_imported=False):
                     result["error"] = self._last_error or f"Import of {item.id} failed"
-                    failed.append(item)
+                    if not self._last_unreadable:
+                        failed.append(item)
+                    elif item.id not in unreadable:
+                        unreadable[item.id] = None
+                        failed.append(item)
+                    else:
+                        del unreadable[item.id]
+                        seen[item.id] = None
+                        # A damaged ZIP can still wait in the folder for a retry.
+                        if self._held_failures.pop(final, None):
+                            self._move(final, "failed")
+                        result["error"] = (
+                            f"Export {item.id} could not be read twice and is not "
+                            f"fetched again. The file is in {self.directory}/failed. "
+                            f"Last error: {self._last_error}"
+                        )
                     continue
+                unreadable.pop(item.id, None)
                 seen[item.id] = None
                 result["downloaded"] += 1
 
@@ -660,6 +765,9 @@ class CardataImporter:
                     cardata_store.set_meta(conn, _WATERMARK_KEY, new_watermark)
                 cardata_store.set_meta(
                     conn, _SEEN_KEY, json.dumps(list(seen)[-500:])
+                )
+                cardata_store.set_meta(
+                    conn, _UNREADABLE_KEY, json.dumps(list(unreadable)[-500:])
                 )
         except Exception as err:  # noqa: BLE001
             result["error"] = result["error"] or f"{type(err).__name__}: {err}"
@@ -708,6 +816,10 @@ class CardataImporter:
             imported_trips, imported_charges, archive_samples = 0, 0, 0
             gps_tracks = 0
         try:
+            evconduit_url = cardata_evconduit.normalize_base(self.evconduit_url)
+        except cardata_evconduit.EvconduitError:
+            evconduit_url = self.evconduit_url
+        try:
             pending = len(self._pending_files())
         except OSError:
             pending = 0
@@ -730,7 +842,7 @@ class CardataImporter:
             "evconduit": {
                 "enabled": self.evconduit_enabled,
                 "configured": bool(self.evconduit_key),
-                "url": cardata_evconduit.normalize_base(self.evconduit_url),
+                "url": evconduit_url,
                 "last": self._evconduit_last,
             },
             "last_error": self._last_error,
@@ -751,6 +863,7 @@ class CardataImporter:
             for name in names
             if name.lower().endswith(".zip")
             and os.path.isfile(os.path.join(self.directory, name))
+            and not self._waits_for_another_car(os.path.join(self.directory, name))
         ]
         # Newest first: the newest rolling export covers the last 30 days, and
         # every older download is then either a subset (skipped) or the next
@@ -767,6 +880,11 @@ class CardataImporter:
         next_evconduit = 0.0
         next_scan = 0.0
         while not self._stop.is_set():
+            if not self._directory_ready:
+                self._prepare_directory()
+                if not self._directory_ready:
+                    self._stop.wait(DIRECTORY_RETRY_SECONDS)
+                    continue
             now = time.time()
             if (
                 self.evconduit_enabled
@@ -825,7 +943,7 @@ class CardataImporter:
                         "XPENG cardata: %s is already covered, skipping archive",
                         os.path.basename(path),
                     )
-                    self._move(path, "covered")
+                    self._finish(path, "covered")
         except Exception:  # noqa: BLE001 - a status problem must not stop the watcher
             _LOGGER.debug("XPENG cardata coverage check failed", exc_info=True)
             if pending:
@@ -864,6 +982,7 @@ class CardataImporter:
 
     def _process(self, path: str, *, keep_imported: bool = True) -> bool:
         """Import one file; True when it is imported (a duplicate counts)."""
+        self._last_unreadable = False
         if not os.path.isfile(path):
             return False
         try:
@@ -878,8 +997,7 @@ class CardataImporter:
             if fresh:
                 return False
             del self._held_failures[path]
-            self._move(path, "failed")
-            self._scan_requested = True
+            self._scan_requested = self._finish(path, "failed")
             return False
         self._held_failures.pop(path, None)
         if size == 0 or not zipfile.is_zipfile(path):
@@ -894,8 +1012,7 @@ class CardataImporter:
                 # a self-scheduled rescan would spin on the same partial file.
                 return False
             self._last_error = f"{os.path.basename(path)} is not a readable zip"
-            self._move(path, "failed")
-            self._scan_requested = True
+            self._scan_requested = self._finish(path, "failed")
             return False
         imported = False
         self._status = STATUS_PARSING
@@ -906,6 +1023,7 @@ class CardataImporter:
             )
             if result.get("error") or result.get("archive_error"):
                 self._last_error = result.get("error") or result.get("archive_error")
+                self._last_unreadable = bool(result.get("unreadable"))
                 if fresh and result.get("error_type") in (
                     "EOFError", "BadZipFile", "LargeZipFile"
                 ):
@@ -917,8 +1035,7 @@ class CardataImporter:
                 if fresh and result.get("archive_error"):
                     self._held_failures[path] = signature
                     return False
-                self._move(path, "failed")
-                self._scan_requested = True
+                self._scan_requested = self._finish(path, "failed")
             else:
                 imported = True
                 self._imported += 1
@@ -928,13 +1045,14 @@ class CardataImporter:
                         "XPENG cardata: %s was already imported, skipping",
                         result["filename"],
                     )
+                finished = True
                 if keep_imported:
-                    self._move(path, "imported")
+                    finished = self._finish(path, "imported")
                 else:
                     os.unlink(path)
                 self.attach_gps()
                 # Coverage changed (or the file was a duplicate): look again.
-                self._scan_requested = True
+                self._scan_requested = finished
             _LOGGER.info(
                 "XPENG cardata import %s: %s trips, %s charges, %s skipped",
                 result["filename"], result["trips"], result["charges"], result["skipped"],
@@ -942,20 +1060,64 @@ class CardataImporter:
         except Exception as err:  # noqa: BLE001 - the watcher must never die
             self._last_error = f"{type(err).__name__}: {err}"
             _LOGGER.warning("XPENG cardata import failed for %s: %s", path, err)
-            self._move(path, "failed")
+            self._finish(path, "failed")
         finally:
             self._status = STATUS_IDLE
             self._current = None
         return imported
 
-    def _move(self, path: str, folder: str) -> None:
+    def _others(self, results: dict[str, str]) -> list[CardataImporter]:
+        """The importers of this folder that have no result for a file yet."""
+        return [
+            other for vin, other in _RUNNING.items()
+            if vin not in results and other.directory == self.directory
+        ]
+
+    def _waits_for_another_car(self, path: str) -> bool:
+        with _SHARED_LOCK:
+            results = _RESULTS.get(_file_key(path), {})
+            return self.vin in results and bool(self._others(results))
+
+    def _finish(self, path: str, folder: str) -> bool:
+        """Move a file once each car that watches the folder has tried it.
+
+        The best result names the folder. False when the file is still there.
+        """
+        key = _file_key(path)
+        with _SHARED_LOCK:
+            results = _RESULTS.setdefault(key, {})
+            results[self.vin] = folder
+            others = self._others(results)
+            if not others:
+                del _RESULTS[key]
+        for other in others:
+            other.request_scan()
+        if others:
+            return False
+        return self._move(
+            path,
+            next(
+                name for name in ("imported", "covered", "failed")
+                if name in results.values()
+            ),
+        )
+
+    def _move(self, path: str, folder: str) -> bool:
         target_dir = os.path.join(self.directory, folder)
         try:
             os.makedirs(target_dir, exist_ok=True)
-            target = os.path.join(target_dir, os.path.basename(path))
+            name = os.path.basename(path)
+            target = os.path.join(target_dir, name)
+            if folder == "failed" and name.startswith("evconduit-"):
+                # The same export again: keep only this copy.
+                copies = re.compile(rf"(\d{{8}}-\d{{6}}-)?{re.escape(name)}")
+                for old in filter(copies.fullmatch, os.listdir(target_dir)):
+                    os.unlink(os.path.join(target_dir, old))
             if os.path.exists(target):
                 stamp = datetime.now(tz=self.tz).strftime("%Y%m%d-%H%M%S")
                 target = os.path.join(target_dir, f"{stamp}-{os.path.basename(path)}")
             shutil.move(path, target)
         except OSError as err:
             _LOGGER.warning("Could not move imported file %s: %s", path, err)
+            return False
+        return True

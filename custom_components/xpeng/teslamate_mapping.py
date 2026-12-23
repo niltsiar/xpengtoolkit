@@ -34,6 +34,8 @@ from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
 
 from .charge_current import current_limit_amperes
+from .door_guard import trunk_open
+from .energy_guard import charge_power_is_phantom
 
 #: TeslaMate converts miles->km with 1.60934; use the same factor so the stored
 #: km values round-trip to what the car reported.
@@ -104,6 +106,11 @@ CHARGE_PORT_CONNECTED = 2
 #: that carries no data, so "no real data for two hours" is the point where
 #: TeslaMate should stop asking for ``vehicle_data`` and let the car sleep.
 ASLEEP_SECONDS = 2 * 60 * 60
+
+#: A driving or charging car with no new data for this long is offline. While it
+#: charges, the car can take 10 minutes to answer, and a car that pushes nothing
+#: while it drives has only the REST widget, read every 5 minutes.
+ACTIVE_STALE_SECONDS = 15 * 60
 
 #: Below this charger power a session is not plausible, matching the
 #: ``binary_sensor.charging`` rule (code 2 or interval power > 0).
@@ -265,7 +272,11 @@ def is_driving(raw: Any) -> bool:
 
 
 def charge_power_kw(raw: Any) -> float | None:
-    """Charger power the car is drawing, in kW."""
+    """Charger power the car is drawing, in kW; None when it cannot be a charge."""
+    if charge_power_is_phantom(
+        dig(raw, "instant", "charge"), dig(raw, "interval", "charge")
+    ):
+        return None
     return as_float(dig(raw, "interval", "charge", "power"))
 
 
@@ -328,12 +339,16 @@ def tesla_vehicle_state(
     because the integration's passive query cadence is minutes-to-an-hour and a
     sleeping car answers with a stub.
 
-    * a driving or charging car is online, whatever the age of the last frame;
+    * a driving or charging car is online, until no source has given newer data
+      for ``ACTIVE_STALE_SECONDS``: then it is ``offline``. TeslaMate goes on with
+      the drive if the car is back within another 15 minutes, and keeps a charge
+      open until the car is back;
     * a disconnected cloud socket is ``offline`` (nothing can be learned);
     * a parked car with no real data for ``ASLEEP_SECONDS`` is ``asleep``.
     """
     if charging or driving:
-        return "online"
+        stale = data_age_seconds is not None and data_age_seconds > ACTIVE_STALE_SECONDS
+        return "offline" if stale else "online"
     if not mqtt_connected:
         return "offline"
     if data_age_seconds is not None and data_age_seconds > ASLEEP_SECONDS:
@@ -624,11 +639,12 @@ def build_vehicle_state(snapshot: Telemetry) -> dict[str, Any]:
 
     ``can_fall_asleep`` treats any open door/trunk or a positive drive power as
     "still in use", so the door flags map straight from the car's ajar fields.
+    ``ft`` is the front trunk (the bonnet) and ``rt`` the rear one; the trunk
+    check runs only when both are numbers.
     """
     door = dig(snapshot.raw, "instant", "door", default={})
     door = door if isinstance(door, Mapping) else {}
-    tail = dig(snapshot.raw, "instant", "tail", default={})
-    tail = tail if isinstance(tail, Mapping) else {}
+    trunk = trunk_open(dig(snapshot.raw, "instant"))
     tpms = dig(snapshot.raw, "instant", "tpms", default={})
     tpms = tpms if isinstance(tpms, Mapping) else {}
     odometer_km = as_float(dig(snapshot.raw, "instant", "odometer", "total_mileage"))
@@ -643,9 +659,8 @@ def build_vehicle_state(snapshot: Telemetry) -> dict[str, Any]:
         "pf": as_int(door.get("passenger_door_ajar_st")),
         "dr": as_int(door.get("rear_left_door_ajar_st")),
         "pr": as_int(door.get("rear_right_door_ajar_st")),
-        "ft": as_int(tail.get("tail_status")),
-        "rt": None,
-        "fr": as_int(door.get("bonnet_ajar_st")),
+        "ft": {0: 0, 1: 1}.get(as_int(door.get("bonnet_ajar_st"))),
+        "rt": None if trunk is None else int(trunk),
         "tpms_pressure_fl": kpa_to_bar(as_float(tpms.get("tpms_pressure_fl"))),
         "tpms_pressure_fr": kpa_to_bar(as_float(tpms.get("tpms_pressure_fr"))),
         "tpms_pressure_rl": kpa_to_bar(as_float(tpms.get("tpms_pressure_rl"))),
@@ -797,7 +812,9 @@ def snapshot_from_coordinator(coordinator: Any) -> Telemetry:
 
     ``data_age_seconds`` is the same "meaningful silence" the integration's
     watchdog measures: time since a message actually carried data, not since the
-    topic last said anything, so a sleeping car's stub does not look healthy.
+    topic last said anything, so a sleeping car's stub does not look healthy. A
+    widget read that proved the car awake counts too: some cars push nothing
+    while they drive.
     """
     now = time.time()
     poll = getattr(coordinator, "poll_status", None) or {}
@@ -808,6 +825,9 @@ def snapshot_from_coordinator(coordinator: Any) -> Telemetry:
     silence = poll.get("meaningful_silence_seconds")
     if silence is None and last_epoch is not None:
         silence = now - last_epoch
+    widget_awake_at = getattr(coordinator, "widget_awake_at", None)
+    if silence is not None and widget_awake_at:
+        silence = min(silence, max(0.0, now - widget_awake_at))
     weather = getattr(coordinator, "weather", None) or {}
     appearance = getattr(coordinator, "vehicle_appearance", None) or {}
     payload = getattr(coordinator, "data", None) or {}

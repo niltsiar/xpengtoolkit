@@ -195,7 +195,7 @@ repo:
 > credentials from two different runs make every API call fail with `12010104
 > Login status expired` — which looks exactly like an expired login but is not.
 
-`--mqtt` also mints the initial MQTT credentials into the token file, and
+`--mqtt` also mints an MQTT credential as a check of the pair. It is not saved, and it
 requires `--save` (the MQTT account must use the same tenant as the login).
 
 ---

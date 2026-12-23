@@ -758,7 +758,7 @@ add-ons to **apps** in 2026.2; older releases call the same screen the Add-on
 Store.)
 
 A **second car on its own XPENG account** installs the second slot from the same
-repository, **XPENG credential renewal (2nd car)** - the same worker and the same
+repository, **XPENG credential renewal (2nd car)** - the same worker, as the
 published image, with host port `8091` and `pair_dir` `/config/xpeng-secrets-2` as
 its defaults. Give it the second account's `email` and `password` and leave
 `entry_id` empty; the pair's VIN picks its own config entry, so the two renewals
@@ -769,8 +769,8 @@ Then configure the renewal app:
 | Option | Value |
 |---|---|
 | `email` / `password` | the dedicated account - never the one signed into the phone app |
-| `renew_token` | any secret. **Set it** - the worker holds your password, and this is what the automation presents |
-| `notify_on_success` | send a persistent notification after each successful renewal. Default `true`; failures still notify after two consecutive attempts |
+| `renew_token` | any secret, which the automation presents to `POST /renew`. While it is empty, the app refuses every `POST /renew`; its own timer needs no token |
+| `notify_on_success` | send a persistent notification after each successful renewal. Default `true`; failures still notify after two consecutive attempts, and a login that XPENG refuses notifies at once |
 | `solver_url` | the default if the solver came from the store; otherwise see the [solver_url table](docs/UNATTENDED_RENEWAL.md#if-solver_url-does-not-resolve) |
 | `solver_token` | the solver's token, if you set one |
 | `device_id` | leave blank and the first renewal pins it, or set it yourself. Do not change it afterwards - [it is the stale-client trap](#most-entities-are-unknown) |
@@ -799,7 +799,8 @@ docker compose up -d
 
 Building from source is still supported: clone both repositories and
 `docker build -t xpeng-slider-solver ./slider-solver/slider_solver` /
-`docker build -t xpeng-renew ./xpengtoolkit/xpeng_renew`.
+`docker build -t xpeng-renew ./xpengtoolkit/xpeng_renew`. Do that also when the checkout
+is newer than the published image, and set the `image:` of the service to `xpeng-renew`.
 
 The app's options become upper-case environment variables. Two of them replace
 Supervisor plumbing: `CORE_API` (default `http://supervisor/core/api`) points at the
@@ -866,8 +867,8 @@ If nothing appears, the run log says why. The usual cause is a `solver_url` that
 not resolve - see [the table](docs/UNATTENDED_RENEWAL.md#if-solver_url-does-not-resolve).
 
 If you would rather Home Assistant drove renewals - for a last-run helper you can put
-on a dashboard, or to trigger them yourself - set **`renew_interval: 0`** on the app and
-use the [optional automation](docs/UNATTENDED_RENEWAL.md#3-home-assistant-side-optional).
+on a dashboard, or to trigger them yourself - set **`renew_interval: 0`** and a
+**`renew_token`** on the app and use the [optional automation](docs/UNATTENDED_RENEWAL.md#3-home-assistant-side-optional).
 
 ### If you are asked to re-authenticate later
 
@@ -1137,7 +1138,7 @@ sensor from alternating between the two standards (issue [#28](https://github.co
   every run. It is the first place to look, and it describes the account's login
   attempts, so treat it as sensitive.
 - **`GET http://<your-ha-host>:8090/healthz`** reports renewals, failures and the
-  last outcome, including what `xpeng.import_credentials` returned.
+  last error, without the account's data.
 - **The Home Assistant log** shows `homeassistant.components.rest_command` errors,
   which name the status the renewal app answered with.
 
@@ -1252,10 +1253,12 @@ lists which services and entities fall in each - the table there is generated fr
 code and a test fails if the two disagree.
 
 **Allow wake** is a separate toggle. Waking a sleeping car costs a little of its 12V
-battery and is only used to pull a fresh full state; with it off the integration is
-strictly passive and sends queries only, at the price of staler sensors. The internal
-watchdog honours it too, degrading to a passive query instead of a force-upload, and
-a lock schedules no `parked_lock` force-upload and no query for it.
+battery and is only used to pull a fresh full state; with it off the integration never
+wakes a parked car by itself, at the price of staler sensors. It still asks a car that
+charges or drives, and refreshes the state once after a lock or X-Guard command that
+you send from the entity. The internal watchdog honours the toggle too, degrading to a
+passive query instead of a force-upload, and a lock schedules no `parked_lock`
+force-upload and no query for it.
 
 **Window and charge-port controls are separate.** Window opening vents. The
 0.6.26 release uses the official app's service-12 close command. A P7+ owner
@@ -1298,7 +1301,7 @@ on rather than discovered later. The event fields and a ready-made automation ar
   integration's `certs/` folder)
 - **Command permissions** - the presets (Safe Plus by default for a new entry, Full
   access for an entry that predates the option) or the per-group matrix described above
-- **Allow wake** - whether the integration may wake a sleeping car
+- **Allow wake** - whether the integration may wake a sleeping car by itself
 - **Motorized charge-port controls** - on by default. Turn it off for a car with a
   manual charge flap: the open/close charge-port buttons and services are then not
   offered, because the car cannot act on them; the charge-port state sensor is

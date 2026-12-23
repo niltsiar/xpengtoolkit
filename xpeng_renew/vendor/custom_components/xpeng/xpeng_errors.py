@@ -76,6 +76,26 @@ def is_token_expired_response(data: object) -> bool:
     return data.get("code") in TOKEN_EXPIRED_CODES
 
 
+def rest_error_code(body: object) -> object | None:
+    """The code of an answer that is an error and no data, else None.
+
+    The client returns the whole body when it has no ``data``. That is normal for
+    code 200 (nothing new) and for the endpoints that answer 0 or no code.
+    """
+    if not isinstance(body, dict) or body.get("data") is not None:
+        return None
+    code = body.get("code")
+    return None if code in (None, 0, 200, "0", "200") else code
+
+
+class XPengUnreachableError(ConnectionError):
+    """The request got no answer at all: no connection, or a timeout."""
+
+
+class XPengRefusedError(ConnectionError):
+    """XPENG answered the request, and the answer is a refusal."""
+
+
 class LoginExpiredError(Exception):
     """The OAuth login token is no longer valid.
 

@@ -5,7 +5,6 @@ import asyncio
 import functools
 import logging
 import os
-import threading
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -25,6 +24,7 @@ from .capture import open_recorder
 from .command_gate import policy_for_entry
 from .door_guard import lock_is_locked
 from .energy_guard import soc_of
+from .login_state import forget_login_state, login_state
 from .replay_guard import is_replay, odometer_from_state
 from .sentinel_guard import with_previous_unreported
 from .vehicle_capabilities import from_coordinator
@@ -115,7 +115,11 @@ from .const import (
 from .coordinator import XPengDataCoordinator
 from .mqtt_client import XPengMQTTClient
 from .services import async_setup_services, async_unload_services
-from .xpeng_errors import is_token_expired_response
+from .xpeng_errors import (
+    LoginExpiredError,
+    is_token_expired_response,
+    rest_error_code,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -134,9 +138,9 @@ AUTH_FAILURE_REAUTH_THRESHOLD = 5  # trigger reauth UI after this many consecuti
 #: user saw. Ten minutes lets the renewal win the race it should win.
 REAUTH_MIN_FAILING_SECONDS = 600
 
-# Stable id for the persistent Repairs card raised when the credentials can no
-# longer be renewed. One per domain is enough: it names the affected entry in
-# its placeholders, and HA shows a single card per (domain, issue_id).
+# Prefix of the persistent Repairs card raised when the credentials can no
+# longer be renewed. Bare, it is the id that all entries shared before each one
+# had its own card; setup removes a card that is still filed under it.
 _REAUTH_ISSUE_ID = "reauth_required"
 
 #: Version of the small store that carries the watchdog's escalation clock and
@@ -149,6 +153,11 @@ _WATCHDOG_STORE_VERSION = 1
 #: ``XPengDataCoordinator.motion_suspected``). The all-day cadence stays
 #: ``rest_scan_interval``: 60 s all day would be 1440 reads a car.
 WIDGET_FAST_POLL_SECONDS = 60
+
+def _reauth_issue_id(entry: ConfigEntry) -> str:
+    """The id of this entry's own Repairs card."""
+    return f"{_REAUTH_ISSUE_ID}_{entry.entry_id}"
+
 
 def _masked_vin(entry: ConfigEntry) -> str:
     """This entry's VIN with its uniquely-identifying tail hidden.
@@ -200,7 +209,7 @@ def _raise_reauth_repair(
         ir.async_create_issue(
             hass,
             DOMAIN,
-            _REAUTH_ISSUE_ID,
+            _reauth_issue_id(entry),
             is_fixable=True,
             is_persistent=True,
             severity=ir.IssueSeverity.ERROR,
@@ -219,7 +228,7 @@ def _raise_reauth_repair(
         )
         _LOGGER.info(
             "Raised repair issue %r: credentials for %s need re-onboarding",
-            _REAUTH_ISSUE_ID,
+            _reauth_issue_id(entry),
             entry.title or entry.entry_id,
         )
     except Exception:
@@ -258,6 +267,13 @@ def _ha_reauth_issue_id(entry: ConfigEntry) -> str:
 _HA_ISSUE_DOMAIN = "homeassistant"
 
 
+def _drop_shared_reauth_card(hass: HomeAssistant) -> None:
+    """Remove a card filed under the id that all entries once shared."""
+    from homeassistant.helpers import issue_registry as ir
+
+    ir.async_delete_issue(hass, DOMAIN, _REAUTH_ISSUE_ID)
+
+
 def _clear_reauth_repair(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Remove the Repairs cards once credentials work again.
 
@@ -272,7 +288,7 @@ def _clear_reauth_repair(hass: HomeAssistant, entry: ConfigEntry) -> None:
     except Exception:  # pragma: no cover
         return
     for domain, issue_id in (
-        (DOMAIN, _REAUTH_ISSUE_ID),
+        (DOMAIN, _reauth_issue_id(entry)),
         (_HA_ISSUE_DOMAIN, _ha_reauth_issue_id(entry)),
     ):
         try:
@@ -281,6 +297,23 @@ def _clear_reauth_repair(hass: HomeAssistant, entry: ConfigEntry) -> None:
             _LOGGER.debug(
                 "could not delete repair issue %s/%s", domain, issue_id, exc_info=True
             )
+
+def _record_login_works(
+    hass: HomeAssistant, entry: ConfigEntry, refresh_state: dict[str, Any]
+) -> None:
+    """XPENG accepted the login: drop the cards and any refusal clock (loop)."""
+    refresh_state["login_refused_at"] = 0.0
+    _clear_reauth_repair(hass, entry)
+
+def _refused_past_grace(refresh_state: dict[str, Any]) -> bool:
+    """Whether XPENG still refuses the login after REAUTH_MIN_FAILING_SECONDS.
+
+    The first refusal only starts the clock, so an unattended renewal gets the
+    same time here as in ``_handle_auth_failure``.
+    """
+    now = time.time()
+    refresh_state["login_refused_at"] = refresh_state.get("login_refused_at") or now
+    return now - refresh_state["login_refused_at"] >= REAUTH_MIN_FAILING_SECONDS
 
 def _record_credential_success(refresh_state: dict | None) -> None:
     """Mark the credential loop healthy, for the credentials-valid sensor.
@@ -347,8 +380,10 @@ def _load_api_context(entry: ConfigEntry) -> tuple[dict | None, dict | None]:
       1. Config entry data (from in-HA login)
       2. Token file + tenant file (from CLI login)
 
-    Returns (tokens, tenant) or (None, None).
+    Returns (tokens, tenant) or (None, None). Tokens that were renewed but are
+    not in their source yet win over the source.
     """
+    newest = login_state(entry.entry_id).newest
     # Source 1: config entry stored tokens
     entry_tokens = entry.data.get(CONF_LOGIN_TOKENS)
     entry_tenant_raw = entry.data.get(CONF_TENANT_DATA)
@@ -357,15 +392,15 @@ def _load_api_context(entry: ConfigEntry) -> tuple[dict | None, dict | None]:
 
         try:
             tenant = deserialize_tenant(entry_tenant_raw)
-            return entry_tokens, tenant
+            return newest(entry_tokens), tenant
         except Exception as err:
             _LOGGER.warning("Failed to deserialize config entry tenant: %s", err)
 
     # Source 2: token file + tenant file
     token_file = entry.options.get(CONF_TOKEN_FILE, "").strip()
-    tenant_file = entry.options.get(
-        CONF_TENANT_FILE, DEFAULT_TENANT_FILE
-    ).strip()
+    tenant_file = (
+        entry.options.get(CONF_TENANT_FILE, "").strip() or DEFAULT_TENANT_FILE
+    )
     if token_file and os.path.isfile(token_file):
         from .xpeng_api import load_login_tokens, load_tenant_cache, fetch_tenant, save_tenant_cache
 
@@ -377,11 +412,25 @@ def _load_api_context(entry: ConfigEntry) -> tuple[dict | None, dict | None]:
                 _LOGGER.info("Fetching fresh tenant data for file-based tokens")
                 tenant = fetch_tenant(None)
                 save_tenant_cache(tenant_file, tenant)
-            return tokens, tenant
+            return newest(tokens), tenant
         except Exception as err:
             _LOGGER.warning("Failed to load token/tenant files: %s", err)
 
     return None, None
+
+def _usable_imported_account(entry: ConfigEntry) -> dict[str, Any] | None:
+    """The MQTT account that the import of this entry minted, while it is good."""
+    from .mqtt_client import CREDENTIAL_EXPIRY_MARGIN, expires_at_from_account
+
+    account = (entry.data.get(CONF_LOGIN_TOKENS) or {}).get("mqttAccount")
+    if (
+        isinstance(account, dict)
+        and account.get("tested")
+        and account.get("password") == entry.data.get(CONF_PASSWORD)
+        and time.time() < expires_at_from_account(account) - CREDENTIAL_EXPIRY_MARGIN
+    ):
+        return account
+    return None
 
 def _available_tenants(
     entry: ConfigEntry, tenant_file: str
@@ -623,8 +672,9 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
     (credential_import reads helpers from this module).
     """
     from homeassistant.core import ServiceCall, SupportsResponse
-    from homeassistant.exceptions import HomeAssistantError
+    from homeassistant.exceptions import HomeAssistantError, Unauthorized
 
+    from .command_gate import async_verify_caller_control
     from .config_flow import _TokenImportError
     from .credential_import import (
         IMPORT_CREDENTIALS_SCHEMA,
@@ -641,7 +691,8 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
 
     def _entry_for_import(entry_id: str | None) -> ConfigEntry | None:
         if entry_id:
-            return hass.config_entries.async_get_entry(entry_id)
+            entry = hass.config_entries.async_get_entry(entry_id)
+            return entry if entry is not None and entry.domain == DOMAIN else None
         entries = hass.config_entries.async_entries(DOMAIN)
         return entries[0] if entries else None
 
@@ -650,7 +701,18 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
         if entry is None:
             raise HomeAssistantError("No XPENG config entry to import credentials into")
         try:
-            return await async_import_credentials(
+            await async_verify_caller_control(hass, call, entry_id=entry.entry_id)
+        except Unauthorized as err:
+            # Over HTTP an Unauthorized becomes a 401, which counts toward the IP
+            # ban of the address the renewal app shares with its user.
+            raise HomeAssistantError(
+                "This user may not control the car of that config entry"
+            ) from err
+        user_id = call.context.user_id
+        user = await hass.auth.async_get_user(user_id) if user_id else None
+        admin = user is None or user.is_admin
+        try:
+            imported = await async_import_credentials(
                 hass,
                 entry,
                 tokens_json=call.data.get("tokens_json", ""),
@@ -658,6 +720,7 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
                 tenant_json=call.data.get("tenant_json", ""),
                 tenant_path=call.data.get("tenant_path", ""),
                 vin=call.data.get("vin", ""),
+                renewal_only=not admin,
             )
         except _TokenImportError as err:
             # The key names the failure ("invalid_tokens", "invalid_tenant", ...);
@@ -669,6 +732,9 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
             raise HomeAssistantError(
                 f"Credential import failed: {type(err).__name__}"
             ) from err
+        if not admin:
+            return {"entry_id": entry.entry_id, "renewed": True}
+        return imported
 
     hass.services.async_register(
         DOMAIN,
@@ -686,6 +752,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     from .frontend import async_setup_card
 
     await async_setup_card(hass)
+    _drop_shared_reauth_card(hass)
     client_id = entry.data[CONF_CLIENT_ID]
     password = entry.data[CONF_PASSWORD]
     server = entry.data.get(CONF_SERVER, DEFAULT_SERVER)
@@ -702,7 +769,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         CONF_PARKED_SCAN_INTERVAL, DEFAULT_PARKED_SCAN_INTERVAL
     )
     token_file = entry.options.get(CONF_TOKEN_FILE, "").strip()
-    tenant_file = entry.options.get(CONF_TENANT_FILE, DEFAULT_TENANT_FILE).strip()
+    tenant_file = (
+        entry.options.get(CONF_TENANT_FILE, "").strip() or DEFAULT_TENANT_FILE
+    )
     # The stored option wins only while it still holds the files. A default written when
     # the certificates lived somewhere else outlives the move, and the failure is a
     # FileNotFoundError deep inside the TLS context with no entities to show for it.
@@ -757,7 +826,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # back to the email an in-HA login stored on the entry. Absent on entries
     # imported before the tool recorded it - the sensor then reports the uid.
     try:
-        _identity_tokens, _ = _load_api_context(entry)
+        _identity_tokens, _ = await hass.async_add_executor_job(
+            _load_api_context, entry
+        )
     except Exception:
         _identity_tokens = None
     # The ENTRY is the durable home for this: entry data lives in HA's own
@@ -814,6 +885,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "first_failure_at": 0.0,
     }
 
+    def _save_renewed_tokens(renewed: dict[str, Any]) -> None:
+        """Put renewed login tokens into the entry, whoever renewed them (loop)."""
+        if hass.config_entries.async_get_entry(entry.entry_id) is None:
+            return
+        _write_minted_to_entry(
+            hass, entry, refresh_state, {"_refreshed_tokens": renewed}
+        )
+        _record_login_works(hass, entry, refresh_state)
+
+    login_state(entry.entry_id).save = functools.partial(
+        hass.loop.call_soon_threadsafe, _save_renewed_tokens
+    )
+
     # 1b. Mint a FRESH MQTT credential before the first connect.
     #
     # Its expiry rides into the client, so the first connect does not mint again
@@ -832,9 +916,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # The periodic refresh below already mints-and-stages correctly; this is the
     # same step, moved to the front of setup where the first connect needs it.
     try:
-        _fresh = await hass.async_add_executor_job(
-            _refresh_creds_sync, entry, refresh_state
-        )
+        _fresh = _usable_imported_account(entry)
+        if _fresh:
+            _record_credential_success(refresh_state)
+        else:
+            _fresh = await hass.async_add_executor_job(
+                _refresh_creds_sync, entry, refresh_state
+            )
         if _fresh:
             # No update listener exists yet, so there is no reload to skip.
             _write_minted_to_entry(
@@ -843,6 +931,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if _fresh and _fresh.get("password"):
             from .mqtt_client import expires_at_from_account
 
+            _record_login_works(hass, entry, refresh_state)
             initial_expires_at = expires_at_from_account(_fresh)
             client_id_new = _fresh.get("clientId") or ""
             if client_id_new:
@@ -919,17 +1008,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # broker to see a superseded password, what keeps the refusals away.
     #
     # The provider runs on the thread that is about to connect (an executor or a
-    # timer thread), so it may block; the lock keeps it from racing the timer.
-    _mint_lock = threading.Lock()
-
+    # timer thread), so it may block; the entry's login lock, which
+    # `_refresh_creds_sync` takes, keeps it from racing the timer.
     def _mint_with_lock() -> dict[str, Any] | None:
-        with _mint_lock:
-            return _refresh_creds_sync(entry, refresh_state)
+        return _refresh_creds_sync(entry, refresh_state)
 
     def _persist_minted_credentials(minted: dict[str, Any]) -> None:
         """Write a minted credential and renewed login tokens, stamp the sensor (loop)."""
         if minted.get("password"):
             coordinator.set_credential_timestamp()
+            _record_login_works(hass, entry, refresh_state)
         _write_minted_to_entry(hass, entry, refresh_state, minted)
 
     def _mint_for_connect() -> dict[str, Any] | None:
@@ -1262,7 +1350,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         capture_topics = parse_listener_topics(
             entry.options.get(CONF_CAPTURE_TOPICS, "")
         ) or list(MQTT_DISCOVERY_CANDIDATES)
-        preferred = entry.options.get(CONF_CAPTURE_PATH, DEFAULT_CAPTURE_PATH)
+        preferred = (
+            entry.options.get(CONF_CAPTURE_PATH, "").strip() or DEFAULT_CAPTURE_PATH
+        )
         try:
             capture_recorder, capture_dir = await hass.async_add_executor_job(
                 functools.partial(
@@ -1826,9 +1916,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                             expires_at=expires_at_from_account(new_creds),
                         )
                         _LOGGER.debug(
-                            "API refresh: staged new credentials (pw=%s..., clientId=%s, cid_changed=%s) "
-                            "— existing MQTT session kept alive",
-                            new_pw[:8],
+                            "API refresh: staged new credentials (clientId=%s, cid_changed=%s), "
+                            "existing MQTT session kept alive",
                             new_cid[:30] if new_cid else "unchanged",
                             cid_changed,
                         )
@@ -1961,7 +2050,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             "REST data polling enabled: interval=%ds parked=%ds",
             rest_scan_interval, parked_scan_interval,
         )
-        rest_timer_state: dict[str, Any] = {"cancel": None}
+        rest_timer_state: dict[str, Any] = {"cancel": None, "stopped": False}
 
         def _get_rest_interval() -> int:
             """Return REST poll interval based on parked state."""
@@ -1977,19 +2066,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     coordinator.latitude, coordinator.longitude,
                     widget_raw_sink,
                 )
+                if rest_timer_state["stopped"]:
+                    return
                 if rest_data and rest_data.get("_token_expired"):
-                    _LOGGER.warning("REST poll detected expired tokens — triggering reauth")
-                    _start_reauth_if_idle(hass, entry)
+                    if _refused_past_grace(refresh_state):
+                        _LOGGER.warning("XPENG still refuses the login, asking for a new one")
+                        _start_reauth_if_idle(hass, entry)
                 elif rest_data:
-                    # Persist refreshed login tokens to config entry
-                    refreshed_tokens = rest_data.pop("_refreshed_tokens", None)
-                    if refreshed_tokens:
-                        refresh_state["skip_reload"] = True
-                        hass.config_entries.async_update_entry(
-                            entry,
-                            data={**entry.data, CONF_LOGIN_TOKENS: refreshed_tokens},
-                        )
-                        _LOGGER.info("Persisted refreshed login tokens to config entry")
+                    _record_login_works(hass, entry, refresh_state)
                     coordinator.set_rest_data(rest_data)
                     from .capability_registry import sync_capability_entities
 
@@ -2001,8 +2085,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     _LOGGER.warning("REST poll returned no data")
             except Exception:
                 _LOGGER.warning("REST data poll failed", exc_info=True)
+            if rest_timer_state["stopped"]:
+                return
             # Reschedule with dynamic interval
             interval = _get_rest_interval()
+            if refresh_state.get("login_refused_at") and not _refused_past_grace(
+                refresh_state
+            ):
+                # Know at the end of the grace whether the card is needed.
+                interval = min(interval, REAUTH_MIN_FAILING_SECONDS)
             rest_timer_state["cancel"] = async_call_later(
                 hass, interval, _poll_rest_data
             )
@@ -2013,6 +2104,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
 
         def cancel_rest_timer_fn() -> None:
+            rest_timer_state["stopped"] = True
             if rest_timer_state["cancel"]:
                 rest_timer_state["cancel"]()
                 rest_timer_state["cancel"] = None
@@ -2989,6 +3081,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     from .capability_registry import sync_capability_entities
 
     sync_capability_entities(hass, entry, coordinator)
+    # A flag set before the listener exists has no reload to skip.
+    refresh_state.pop("skip_reload", None)
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
 
     # 9. Register vehicle command services
@@ -3101,13 +3195,29 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
     return True
 
+def _one_login_at_a_time(function):
+    """Hold the entry's login lock around a blocking token refresh or mint."""
+
+    @functools.wraps(function)
+    def locked(entry: ConfigEntry, *args: Any) -> Any:
+        with login_state(entry.entry_id).lock:
+            return function(entry, *args)
+
+    return locked
+
+
+@_one_login_at_a_time
 def _refresh_login_tokens_sync(
     entry: ConfigEntry,
     tokens: dict | None,
     tenant: dict | None,
     refresh_state: dict | None = None,
 ) -> dict | None:
-    """Renew the OAuth login tokens and persist them. Returns them, or None.
+    """Renew the OAuth login tokens and persist them.
+
+    Returns them, or None when XPENG refuses the login for good. A failure that
+    says nothing about the login (a timeout, a server error) raises. When
+    another thread renewed *tokens* first, its result is returned.
 
     The REST path has always done this for itself when it sees 12010101; the MQTT
     credential path did not, and that omission is a total outage: the access token
@@ -3126,36 +3236,36 @@ def _refresh_login_tokens_sync(
     — the caller still has to mint an MQTT password with the new tokens, and
     marking success here would show a green sensor while that mint kept failing.
     """
-    from .xpeng_api import refresh_login_tokens
+    from .xpeng_api import refresh_login_tokens, save_private_json
 
-    if not tokens or not tenant:
+    if not tokens or not tenant or not tokens.get("refreshToken"):
         _record_credential_failure(
             refresh_state, "no login tokens or tenant to refresh with"
         )
         return None
+    current, _ = _load_api_context(entry)
+    if current and current.get("accessToken") != tokens.get("accessToken"):
+        return current
     try:
         new_tokens = refresh_login_tokens(None, tenant, tokens)
-    except Exception as err:  # noqa: BLE001 - a refresh failure must not kill setup
+    except Exception as err:
         _LOGGER.warning("Login token refresh failed: %s", err)
         _record_credential_failure(refresh_state, f"login token refresh failed: {err}")
-        return None
-    if not new_tokens or not new_tokens.get("accessToken"):
-        _LOGGER.warning("Login token refresh returned no access token")
-        _record_credential_failure(
-            refresh_state, "login token refresh returned no access token"
-        )
-        return None
+        if isinstance(err, LoginExpiredError):
+            return None
+        raise
 
+    state = login_state(entry.entry_id)
+    state.replace(tokens, new_tokens)
+    if state.save:
+        state.save(new_tokens)
     token_file = entry.options.get(CONF_TOKEN_FILE, "").strip()
     if token_file:
         try:
-            import json as _json
-
-            with open(token_file, "w") as f:
-                _json.dump({"json": new_tokens}, f, indent=2)
+            save_private_json(token_file, {"json": new_tokens})
             _LOGGER.info("Refreshed login tokens saved to %s", token_file)
-        except Exception:  # noqa: BLE001
-            _LOGGER.debug("Could not persist refreshed tokens", exc_info=True)
+        except Exception as err:  # noqa: BLE001 - the renewed tokens still work
+            _LOGGER.warning("Could not save refreshed tokens to %s: %s", token_file, err)
     _LOGGER.info("Login tokens refreshed successfully via refresh_token")
     return new_tokens
 
@@ -3179,21 +3289,30 @@ def _write_minted_to_entry(
     outlive it and swallow the next real reload.
     """
     data = {**entry.data}
+    held = data.get(CONF_LOGIN_TOKENS)
+    renewed = minted.get("_refreshed_tokens")
+    if held and renewed:
+        # Only tokens that replaced the ones the entry holds: a pair imported in
+        # the meantime is newer than both.
+        newest = login_state(entry.entry_id).newest(held)
+        if newest.get("accessToken") != renewed.get("accessToken"):
+            renewed = None
     if minted.get("password"):
         data[CONF_PASSWORD] = str(minted["password"])
         if minted.get("clientId"):
             data[CONF_CLIENT_ID] = str(minted["clientId"])
-    if minted.get("_refreshed_tokens"):
-        data[CONF_LOGIN_TOKENS] = minted["_refreshed_tokens"]
+    if renewed:
+        data[CONF_LOGIN_TOKENS] = renewed
     if data == dict(entry.data):
         return
     if skip_reload:
         refresh_state["skip_reload"] = True
     hass.config_entries.async_update_entry(entry, data=data)
-    if minted.get("_refreshed_tokens"):
+    if renewed and renewed != held:
         async_dispatcher_send(hass, tokens_updated_signal(entry.entry_id))
 
 
+@_one_login_at_a_time
 def _refresh_creds_sync(
     entry: ConfigEntry, refresh_state: dict | None = None
 ) -> dict[str, Any] | None:
@@ -3201,8 +3320,7 @@ def _refresh_creds_sync(
 
     Returns the credential dict, plus `_refreshed_tokens` when the login tokens
     had to be renewed on the way - the async caller persists those to the config
-    entry, because `_load_api_context` prefers the entry's copy and would
-    otherwise keep handing back the stale one.
+    entry together with the credential.
 
     This is the credential loop's single success point, so it is where the
     credentials-valid diagnostic is told the loop is working — not the caller,
@@ -3241,12 +3359,13 @@ def _refresh_creds_sync(
         try:
             import json as _json
 
+            from .xpeng_api import save_private_json
+
             with open(token_file, "r") as f:
                 file_data = _json.load(f)
             file_tokens = file_data.get("json", file_data)
             file_tokens["mqttAccount"] = account
-            with open(token_file, "w") as f:
-                _json.dump({"json": file_tokens}, f, indent=2)
+            save_private_json(token_file, {"json": file_tokens})
         except Exception:
             pass  # Non-critical — token file update is best-effort
 
@@ -3297,6 +3416,10 @@ def _fetch_widget_state_sync(
         return None
     state = get_vehicle_state(None, tenant, tokens, vin, vehicle_type_code or "",
                               raw_body_sink=raw_body_sink)
+    code = rest_error_code(state)
+    if code is not None and not is_token_expired_response(state):
+        _LOGGER.debug("Widget state answered with error code %s", code)
+        return None
     return state if isinstance(state, dict) else None
 
 def _fetch_rest_data_sync(
@@ -3311,7 +3434,6 @@ def _fetch_rest_data_sync(
         get_vehicles, get_ota_status, get_vehicle_state,
         get_maintenance_reminder, get_xcombos, get_xcombo_agg_data,
         get_energy_report, get_weather,
-        refresh_login_tokens,
         get_remote_capabilities,
         get_authenticated_data,
         get_ota_upgrade_info, get_auto_upgrade_status, get_ota_version,
@@ -3319,6 +3441,8 @@ def _fetch_rest_data_sync(
         get_left_comfort_preon_time,
         list_aircondition_appointments,
     )
+
+    from .xpeng_errors import XPengUnreachableError, rest_error_code
 
     tokens, tenant = _load_api_context(entry)
     if not tokens or not tenant:
@@ -3340,45 +3464,54 @@ def _fetch_rest_data_sync(
         return is_token_expired_response(data)
 
     def _try_refresh_tokens() -> bool:
-        """Attempt to refresh login tokens. Returns True if successful."""
-        nonlocal tokens
+        """Refresh the login tokens. False means XPENG refuses the login."""
+        nonlocal tokens, tenant
+        if not _refresh_login_tokens_sync(entry, tokens, tenant):
+            return False
+        tokens, tenant = _load_api_context(entry)
+        return True
+
+    unanswered = 0
+
+    def _ask(call: Any, *args: Any, **kwargs: Any) -> Any:
+        """Ask one endpoint; an error answer gives None, so the last value stays.
+
+        One endpoint can be down on its own. After two in a row without an answer
+        the connection is gone, and each further call would wait for a timeout.
+        """
+        nonlocal unanswered
+        if unanswered >= 2:
+            raise XPengUnreachableError("skipped, XPENG does not answer")
         try:
-            new_tokens = refresh_login_tokens(None, tenant, tokens)
-            if new_tokens and new_tokens.get("accessToken"):
-                tokens = new_tokens
-                # Signal to async caller to persist to config entry
-                result["_refreshed_tokens"] = new_tokens
-                # Also persist to token file (best-effort)
-                import json as _json
-                token_file = entry.options.get("token_file", "").strip()
-                if token_file:
-                    try:
-                        with open(token_file, "w") as f:
-                            _json.dump({"json": tokens}, f, indent=2)
-                        _LOGGER.info("Refreshed tokens saved to %s", token_file)
-                    except Exception:
-                        pass
-                _LOGGER.info("Login tokens refreshed successfully via refresh_token")
-                return True
-        except Exception as err:
-            _LOGGER.warning("Token refresh failed: %s", err)
-        return False
+            data = call(None, tenant, tokens, *args, **kwargs)
+        except XPengUnreachableError:
+            unanswered += 1
+            raise
+        unanswered = 0
+        code = rest_error_code(data)
+        if code is not None:
+            _LOGGER.debug("%s answered with error code %s", call.__name__, code)
+            return None
+        return data
 
     # 1. Vehicle list — get image URL and vehicle type code
     try:
         vehicles_data = get_vehicles(None, tenant, tokens)
-        _LOGGER.info("get_vehicles response type=%s: %s",
-                      type(vehicles_data).__name__,
-                      str(vehicles_data)[:500] if vehicles_data else "None")
+        _LOGGER.debug("get_vehicles response type=%s", type(vehicles_data).__name__)
         if _is_token_expired(vehicles_data):
             _LOGGER.info("Login tokens expired — attempting refresh")
-            if _try_refresh_tokens():
+            try:
+                refreshed = _try_refresh_tokens()
+            except Exception:  # noqa: BLE001 - logged where it happened
+                # No answer about the login, and every call below needs one.
+                return None
+            if refreshed:
                 vehicles_data = get_vehicles(None, tenant, tokens)
                 if _is_token_expired(vehicles_data):
-                    _LOGGER.warning("Tokens still expired after refresh — triggering reauth")
+                    _LOGGER.warning("Tokens still expired after refresh")
                     return {"_token_expired": True}
             else:
-                _LOGGER.warning("Token refresh failed — triggering reauth")
+                _LOGGER.warning("XPENG refused to refresh the login tokens")
                 return {"_token_expired": True}
         def _extract_from_vehicle(v: dict) -> None:
             from .vehicle_capabilities import HARDWARE_KEYS, normalize_flags
@@ -3435,12 +3568,15 @@ def _fetch_rest_data_sync(
                     if v.get("vin") == vin:
                         _extract_from_vehicle(v)
                         break
+    except XPengUnreachableError as err:
+        _LOGGER.warning("get_vehicles failed: %s", err)
+        return None
     except Exception as err:
         _LOGGER.warning("get_vehicles failed: %s", err)
 
     # 2. OTA status — get XOS version
     try:
-        ota_data = get_ota_status(None, tenant, tokens, vin)
+        ota_data = _ask(get_ota_status, vin)
         if isinstance(ota_data, dict):
             version = (
                 ota_data.get("osVersion")
@@ -3458,8 +3594,8 @@ def _fetch_rest_data_sync(
     vtc = result.get("vehicle_type_code") or ""
     if vtc:
         try:
-            state_data = get_vehicle_state(
-                None, tenant, tokens, vin, vtc, raw_body_sink=widget_raw_sink
+            state_data = _ask(
+                get_vehicle_state, vin, vtc, raw_body_sink=widget_raw_sink
             )
             if isinstance(state_data, dict):
                 result["widget_state"] = state_data
@@ -3468,7 +3604,7 @@ def _fetch_rest_data_sync(
 
     # 4. Maintenance reminder
     try:
-        maint = get_maintenance_reminder(None, tenant, tokens, vin)
+        maint = _ask(get_maintenance_reminder, vin)
         if isinstance(maint, dict) and "nextMaintenanceDays" in maint:
             result["maintenance"] = maint
     except Exception as err:
@@ -3476,7 +3612,7 @@ def _fetch_rest_data_sync(
 
     # 5. X-Combo scenes
     try:
-        scenes = get_xcombos(None, tenant, tokens, vin, vehicle_type=vtc)
+        scenes = _ask(get_xcombos, vin, vehicle_type=vtc)
         if isinstance(scenes, list):
             result["xcombos"] = scenes
             _LOGGER.info("X-Combo scenes: count=%d names=%s",
@@ -3486,7 +3622,7 @@ def _fetch_rest_data_sync(
 
     # 5b. X-Combo aggregate data (debug — discover additional scene info)
     try:
-        agg = get_xcombo_agg_data(None, tenant, tokens, vin, vehicle_type=vtc)
+        agg = _ask(get_xcombo_agg_data, vin, vehicle_type=vtc)
         _LOGGER.info("X-Combo agg_data: type=%s data=%s",
                      type(agg).__name__, str(agg)[:500])
     except Exception as err:
@@ -3495,7 +3631,7 @@ def _fetch_rest_data_sync(
     # 6. Energy report (needs vehicle type code)
     if vtc:
         try:
-            energy = get_energy_report(None, tenant, tokens, vin, vtc)
+            energy = _ask(get_energy_report, vin, vtc)
             if isinstance(energy, dict) and "vin" in energy:
                 result["energy_report"] = energy
         except Exception as err:
@@ -3513,7 +3649,7 @@ def _fetch_rest_data_sync(
     # 6b. Weather at vehicle location (assistant service; needs GPS)
     if latitude is not None and longitude is not None:
         try:
-            weather = get_weather(None, tenant, tokens, latitude, longitude)
+            weather = _ask(get_weather, latitude, longitude)
             if isinstance(weather, dict) and weather.get("realtimeTemperature") is not None:
                 result["weather"] = weather
         except Exception as err:
@@ -3521,7 +3657,7 @@ def _fetch_rest_data_sync(
 
     # 7. Remote capabilities (what commands the car supports)
     try:
-        caps = get_remote_capabilities(None, tenant, tokens, vin)
+        caps = _ask(get_remote_capabilities, vin)
         if caps:
             result["remote_capabilities"] = caps
     except Exception as err:
@@ -3540,8 +3676,8 @@ def _fetch_rest_data_sync(
                 "vehicleTypeCode": result["vehicle_type_code"],
                 "vehicleTypeName": result.get("vehicle_type_name", ""),
             }, separators=(",", ":"))
-            local = get_authenticated_data(
-                None, tenant, tokens, "/ocm/app/config/get", "POST", body,
+            local = _ask(
+                get_authenticated_data, "/ocm/app/config/get", "POST", body,
             )
             local = normalize_flags(local, LOCAL_KEYS)
             if local:
@@ -3551,7 +3687,7 @@ def _fetch_rest_data_sync(
 
     # 8. OTA upgrade info (available updates)
     try:
-        ota_info = get_ota_upgrade_info(None, tenant, tokens, vin, upgrade_id=0)
+        ota_info = _ask(get_ota_upgrade_info, vin, upgrade_id=0)
         if isinstance(ota_info, dict):
             result["ota_upgrade_info"] = ota_info
     except Exception as err:
@@ -3559,7 +3695,7 @@ def _fetch_rest_data_sync(
 
     # 9. OTA auto-upgrade status
     try:
-        auto_status = get_auto_upgrade_status(None, tenant, tokens, vin)
+        auto_status = _ask(get_auto_upgrade_status, vin)
         if isinstance(auto_status, dict):
             result["ota_auto_upgrade_status"] = auto_status
     except Exception as err:
@@ -3567,7 +3703,7 @@ def _fetch_rest_data_sync(
 
     # 10. OTA version info (current OS version via remote v1)
     try:
-        ver_info = get_ota_version(None, tenant, tokens, vin)
+        ver_info = _ask(get_ota_version, vin)
         if isinstance(ver_info, dict):
             result["ota_version_info"] = ver_info
     except Exception as err:
@@ -3575,7 +3711,7 @@ def _fetch_rest_data_sync(
 
     # 11. Beta popup data
     try:
-        beta = get_beta_popup(None, tenant, tokens)
+        beta = _ask(get_beta_popup)
         if isinstance(beta, dict):
             result["beta_popup"] = beta
     except Exception as err:
@@ -3583,7 +3719,7 @@ def _fetch_rest_data_sync(
 
     # 12. Vehicle extension messages (alerts, notifications)
     try:
-        ext = get_vehicle_extension(None, tenant, tokens, vin)
+        ext = _ask(get_vehicle_extension, vin)
         if ext is not None:
             result["vehicle_extension"] = ext
     except Exception as err:
@@ -3591,7 +3727,7 @@ def _fetch_rest_data_sync(
 
     # 13. Left-comfort preon countdown (seconds remaining)
     try:
-        preon = get_left_comfort_preon_time(None, tenant, tokens, vin)
+        preon = _ask(get_left_comfort_preon_time, vin)
         if isinstance(preon, (int, float)):
             secs = int(preon)
         elif isinstance(preon, str) and preon.lstrip("-").isdigit():
@@ -3609,7 +3745,7 @@ def _fetch_rest_data_sync(
 
     # 14. HVAC scheduled appointments
     try:
-        sched = list_aircondition_appointments(None, tenant, tokens, vin)
+        sched = _ask(list_aircondition_appointments, vin)
         if isinstance(sched, dict):
             items = sched.get("list") or []
             if isinstance(items, list):
@@ -3637,10 +3773,12 @@ async def _handle_auth_failure(
     """
     import time
 
-    # Credentials live on the entry (the import step stores them there), so this
-    # is the only source: the local Mac/iPhone extraction rig this used to fall
-    # back to has been removed.
-    has_api = bool(entry.data.get(CONF_LOGIN_TOKENS))
+    # Credentials live on the entry (the import step stores them there) or in the
+    # configured token file.
+    has_api = bool(
+        entry.data.get(CONF_LOGIN_TOKENS)
+        or entry.options.get(CONF_TOKEN_FILE, "").strip()
+    )
     method = "API" if has_api else "no credentials"
 
     now = time.monotonic()
@@ -3687,6 +3825,8 @@ async def _handle_auth_failure(
     try:
         # Try API first (config entry tokens or file tokens)
         new_creds = None
+        # Whether the attempt failed without an answer about the login.
+        unanswered = False
         if has_api:
             try:
                 new_creds = await hass.async_add_executor_job(
@@ -3697,15 +3837,15 @@ async def _handle_auth_failure(
                     # mint itself failed, or _load_api_context keeps preferring
                     # the entry's stale copy and every cycle repeats the refresh.
                     _write_minted_to_entry(hass, entry, refresh_state, new_creds)
-            except Exception:
+            except Exception as err:
+                unanswered = not isinstance(err, LoginExpiredError)
                 _LOGGER.debug("API credential refresh failed", exc_info=True)
 
         if new_creds and new_creds.get("password"):
             new_password = new_creds["password"]
             new_client_id = new_creds.get("clientId", "")
             _LOGGER.info(
-                "Got fresh credentials (pw=%s..., clientId=%s), reconnecting",
-                new_password[:8],
+                "Got fresh credentials (clientId=%s), reconnecting",
                 new_client_id[:30] if new_client_id else "unchanged",
             )
 
@@ -3714,7 +3854,7 @@ async def _handle_auth_failure(
             refresh_state["first_failure_at"] = 0.0
 
             # Credentials work again, so any Repairs card about them is stale.
-            _clear_reauth_repair(hass, entry)
+            _record_login_works(hass, entry, refresh_state)
 
             # And so is any recorded reason for the credentials-valid sensor —
             # this is the one path that both mints a password AND reconnects
@@ -3772,6 +3912,7 @@ async def _handle_auth_failure(
             if (
                 failures >= AUTH_FAILURE_REAUTH_THRESHOLD
                 and failing_for >= REAUTH_MIN_FAILING_SECONDS
+                and not unanswered
             ):
                 _LOGGER.warning(
                     "Auth failed %d times over %.0f min — triggering "
@@ -3893,4 +4034,6 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Clean up the shared opt-in card after the last owning vehicle is removed."""
     from .frontend import async_remove_card
 
+    _clear_reauth_repair(hass, entry)
+    forget_login_state(entry.entry_id)
     await async_remove_card(hass, entry.entry_id)

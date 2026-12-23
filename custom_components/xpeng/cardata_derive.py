@@ -38,6 +38,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Sequence
 
+from .energy_guard import SOC_ROUNDING_TOLERANCE_PCT, charge_power_is_phantom
+
 #: Speed at or above this counts as moving. Below it the car may still be
 #: rolling in traffic, but at 30 s sampling a lower floor turns every creep into
 #: a trip start.
@@ -249,6 +251,8 @@ def normalize_sample(
     if power_fresh is None:
         power_fresh = drive_fresh
     power = _number(interval_charge.get("power")) if power_fresh else None
+    if charge_power_is_phantom(charge, interval_charge):
+        power = None
     charging_state = _number(charge.get("charging_state"))
 
     charging = (
@@ -935,8 +939,9 @@ def segment_charges(
     """Split ordered samples into charging sessions, with a taper curve each.
 
     A sample counts as charging if the car says so, or if it is parked and the
-    SoC/range rose since the previous sample. The higher-rate bulk of a charge
-    can arrive over REST, where only the state of charge is present.
+    SoC/range rose since the previous sample. Without a cable or a charge flag,
+    the whole session must gain more than the rounding of the SoC. The higher-rate
+    bulk of a charge can arrive over REST, where only the state of charge is present.
     """
     charges: list[dict[str, Any]] = []
     curves: dict[str, list[dict[str, Any]]] = {}
@@ -956,6 +961,13 @@ def segment_charges(
         soc_known = [value for value in soc_values if value is not None]
         soc_start = soc_known[0] if soc_known else None
         soc_end = soc_known[-1] if soc_known else None
+        if (
+            soc_known
+            and soc_end - soc_start <= SOC_ROUNDING_TOLERANCE_PCT
+            and not any(r.get("charging") or r.get("plugged") for r in rows)
+        ):
+            # The reading of a parked car without a cable can wobble this much.
+            return
         soc_kwh = _soc_energy(
             # Charging raises SoC, so the sign is the other way round from a trip.
             soc_end, soc_start, capacity_kwh

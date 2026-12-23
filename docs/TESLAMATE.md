@@ -61,8 +61,8 @@ Check it from the machine running TeslaMate:
 curl http://<HA-host>:8200/healthz
 ```
 
-A JSON body with `"ok": true` and the car's VIN tail means the port is reachable.
-The health endpoint needs no token; every other endpoint does.
+A JSON body with `"ok": true` means the port is reachable. The health endpoint
+needs no token, so it does not name the car; every other endpoint needs one.
 
 ## Point TeslaMate at it
 
@@ -118,8 +118,11 @@ TeslaMate asks for `vehicle_data` only while it believes the car is reachable,
 and otherwise polls the cheap vehicle object every 30 seconds. The provider maps
 that onto XPENG's push-based world:
 
-* **Driving or charging -> `online`.** Always, regardless of how old the last
-  frame is.
+* **Driving or charging -> `online`.** When neither a push nor the REST widget
+  gave newer data for 15 minutes, the car is `offline`. The widget counts when its
+  own time shows that the car is awake. TeslaMate continues the same drive when the
+  car is back within about 15 minutes more, so a dead spot does not split a drive.
+  A charge stays open until the car is back.
 * **Parked with real data in the last two hours -> `online`.** TeslaMate keeps
   logging and, after a few idle minutes, moves to its own `suspended` state - it
   then polls only every 12 minutes and waits for the stream.
@@ -147,6 +150,15 @@ The provider translates to the shapes TeslaMate's car process requires:
   missing a block ("incomplete fetch result") and crashes the car's logger on a
   missing timestamp or position, so the provider carries the last known position
   forward and never lets a timestamp go backwards.
+* The trunk is `vehicle_state.rt` (the rear trunk) and the bonnet is `ft` (the
+  front trunk). Both are 0 or 1 when the car reports them. TeslaMate and
+  XpengMate block their sleep detection on an open trunk only when both are
+  numbers, so an open trunk or bonnet keeps the car session awake, as with a
+  Tesla. If the car went quiet before it reported the trunk closed, the REST
+  widget corrects the state after five minutes, when it carries a trunk state
+  that the integration knows. If it does not, the held "open" stays until the car
+  sends its doors again, but it does not hold the session: two hours without data
+  still give `asleep`.
 * `vehicle_config` is always present even though XPENG is not a Tesla: TeslaMate
   matches `{:ok, attrs} = identify(vehicle)` on every online transition.
 

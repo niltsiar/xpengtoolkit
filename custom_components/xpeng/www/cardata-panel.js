@@ -908,7 +908,7 @@
         await this._loadMeta();
         await this._load(true);
       } catch (err) {
-        window.alert(`Could not save EVConduit settings: ${err?.message || err}`);
+        window.alert(`Could not save EVConduit settings: ${err?.body || err?.message || err}`);
       }
     }
 
