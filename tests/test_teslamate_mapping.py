@@ -343,23 +343,23 @@ class TestChargingState(unittest.TestCase):
 class TestVehicleState(unittest.TestCase):
     """online/asleep/offline only - TeslaMate has no fourth state."""
 
-    def test_driving_is_online_even_with_old_data(self):
-        self.assertEqual(
-            mapping.tesla_vehicle_state(
-                data_age_seconds=10_000, mqtt_connected=True,
-                charging=False, driving=True,
-            ),
-            "online",
-        )
-
-    def test_charging_is_online(self):
-        self.assertEqual(
-            mapping.tesla_vehicle_state(
-                data_age_seconds=10_000, mqtt_connected=True,
-                charging=True, driving=False,
-            ),
-            "online",
-        )
+    def test_driving_or_charging_is_online_until_the_data_is_too_old(self):
+        for activity in ({"charging": True, "driving": False},
+                         {"charging": False, "driving": True}):
+            for age, expected in (
+                (None, "online"),
+                (mapping.ACTIVE_STALE_SECONDS, "online"),
+                (mapping.ACTIVE_STALE_SECONDS + 1, "offline"),
+                (mapping.ASLEEP_SECONDS + 1, "offline"),
+            ):
+                for connected in (True, False):
+                    with self.subTest(activity=activity, age=age, connected=connected):
+                        self.assertEqual(
+                            mapping.tesla_vehicle_state(
+                                data_age_seconds=age, mqtt_connected=connected, **activity
+                            ),
+                            expected,
+                        )
 
     def test_quiet_socket_is_offline(self):
         self.assertEqual(
@@ -661,6 +661,7 @@ class TestCoordinatorAdapter(unittest.TestCase):
         "data",
         "last_data_timestamp",
         "poll_status",
+        "widget_awake_at",
         "weather",
         "vehicle_appearance",
         "usable_battery_kwh",
@@ -712,6 +713,12 @@ class TestCoordinatorAdapter(unittest.TestCase):
         self.assertIs(snapshot.raw, payload["msg_content"])
         self.assertEqual(snapshot.data_age_seconds, 42.0)
         self.assertTrue(snapshot.mqtt_connected)
+
+        # A car that pushes nothing while it drives: only the widget is fresh.
+        coordinator.poll_status["meaningful_silence_seconds"] = 5000.0
+        coordinator.widget_awake_at = now.timestamp() - 300
+        age = mapping.snapshot_from_coordinator(coordinator).data_age_seconds
+        self.assertAlmostEqual(age, 300, delta=5)
         self.assertTrue(snapshot.has_data)
         self.assertEqual(snapshot.usable_kwh, 80.0)
         self.assertEqual(snapshot.car_version, "XOS 5.6.0")

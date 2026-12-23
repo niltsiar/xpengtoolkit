@@ -118,8 +118,11 @@ TeslaMate asks for `vehicle_data` only while it believes the car is reachable,
 and otherwise polls the cheap vehicle object every 30 seconds. The provider maps
 that onto XPENG's push-based world:
 
-* **Driving or charging -> `online`.** Always, regardless of how old the last
-  frame is.
+* **Driving or charging -> `online`.** When neither a push nor the REST widget
+  gave newer data for 15 minutes, the car is `offline`. The widget counts when its
+  own time shows that the car is awake. TeslaMate continues the same drive when the
+  car is back within about 15 minutes more, so a dead spot does not split a drive.
+  A charge stays open until the car is back.
 * **Parked with real data in the last two hours -> `online`.** TeslaMate keeps
   logging and, after a few idle minutes, moves to its own `suspended` state - it
   then polls only every 12 minutes and waits for the stream.

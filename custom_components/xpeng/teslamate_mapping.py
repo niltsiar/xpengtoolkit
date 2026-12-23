@@ -107,6 +107,11 @@ CHARGE_PORT_CONNECTED = 2
 #: TeslaMate should stop asking for ``vehicle_data`` and let the car sleep.
 ASLEEP_SECONDS = 2 * 60 * 60
 
+#: A driving or charging car with no new data for this long is offline. While it
+#: charges, the car can take 10 minutes to answer, and a car that pushes nothing
+#: while it drives has only the REST widget, read every 5 minutes.
+ACTIVE_STALE_SECONDS = 15 * 60
+
 #: Below this charger power a session is not plausible, matching the
 #: ``binary_sensor.charging`` rule (code 2 or interval power > 0).
 CHARGING_POWER_FLOOR_KW = 0.2
@@ -334,12 +339,16 @@ def tesla_vehicle_state(
     because the integration's passive query cadence is minutes-to-an-hour and a
     sleeping car answers with a stub.
 
-    * a driving or charging car is online, whatever the age of the last frame;
+    * a driving or charging car is online, until no source has given newer data
+      for ``ACTIVE_STALE_SECONDS``: then it is ``offline``. TeslaMate goes on with
+      the drive if the car is back within another 15 minutes, and keeps a charge
+      open until the car is back;
     * a disconnected cloud socket is ``offline`` (nothing can be learned);
     * a parked car with no real data for ``ASLEEP_SECONDS`` is ``asleep``.
     """
     if charging or driving:
-        return "online"
+        stale = data_age_seconds is not None and data_age_seconds > ACTIVE_STALE_SECONDS
+        return "offline" if stale else "online"
     if not mqtt_connected:
         return "offline"
     if data_age_seconds is not None and data_age_seconds > ASLEEP_SECONDS:
@@ -803,7 +812,9 @@ def snapshot_from_coordinator(coordinator: Any) -> Telemetry:
 
     ``data_age_seconds`` is the same "meaningful silence" the integration's
     watchdog measures: time since a message actually carried data, not since the
-    topic last said anything, so a sleeping car's stub does not look healthy.
+    topic last said anything, so a sleeping car's stub does not look healthy. A
+    widget read that proved the car awake counts too: some cars push nothing
+    while they drive.
     """
     now = time.time()
     poll = getattr(coordinator, "poll_status", None) or {}
@@ -814,6 +825,9 @@ def snapshot_from_coordinator(coordinator: Any) -> Telemetry:
     silence = poll.get("meaningful_silence_seconds")
     if silence is None and last_epoch is not None:
         silence = now - last_epoch
+    widget_awake_at = getattr(coordinator, "widget_awake_at", None)
+    if silence is not None and widget_awake_at:
+        silence = min(silence, max(0.0, now - widget_awake_at))
     weather = getattr(coordinator, "weather", None) or {}
     appearance = getattr(coordinator, "vehicle_appearance", None) or {}
     payload = getattr(coordinator, "data", None) or {}
