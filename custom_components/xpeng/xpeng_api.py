@@ -12,6 +12,7 @@ Provides:
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import hmac as _hmac
 import json
@@ -122,10 +123,18 @@ def resolve_cert_dir(configured: str = "") -> str:
 DEFAULT_CERT_DIR: str = _default_cert_dir()
 
 try:  # normal package import
-    from .xpeng_errors import LoginExpiredError, is_token_expired_response
+    from .xpeng_errors import (
+        LoginExpiredError,
+        XPengUnreachableError,
+        is_token_expired_response,
+    )
 except ImportError:  # loaded as a top-level module (tests/ and tools/ do this)
     try:
-        from xpeng_errors import LoginExpiredError, is_token_expired_response
+        from xpeng_errors import (
+            LoginExpiredError,
+            XPengUnreachableError,
+            is_token_expired_response,
+        )
     except ImportError:  # pragma: no cover - last-resort shim
         # Load the sibling module by path instead of re-declaring its codes: the
         # hand-kept copy that used to live here lagged the real set once and cost
@@ -143,6 +152,7 @@ except ImportError:  # loaded as a top-level module (tests/ and tools/ do this)
         _xpeng_errors = _importlib_util.module_from_spec(_spec)
         _spec.loader.exec_module(_xpeng_errors)
         LoginExpiredError = _xpeng_errors.LoginExpiredError
+        XPengUnreachableError = _xpeng_errors.XPengUnreachableError
         is_token_expired_response = _xpeng_errors.is_token_expired_response
 
 _LOGGER = logging.getLogger(__name__)
@@ -1350,6 +1360,20 @@ def build_mqtt_signed_headers(
 # High-level API calls
 # ============================================================
 
+def _modified(path: str) -> int:
+    """When this file changed last, or 0 when it is not there."""
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return 0
+
+
+@functools.lru_cache(maxsize=8)
+def _ssl_context(_cert_times: tuple[int, ...], **settings: Any) -> ssl.SSLContext:
+    """One context per certificate set, built again when a file changes."""
+    return make_ssl_context(**settings)
+
+
 def _send_api_request(
     config: dict[str, str] | None,
     url: str,
@@ -1360,12 +1384,18 @@ def _send_api_request(
 ) -> dict[str, Any]:
     """Send an API request with mTLS."""
     cfg = _get_config(config)
-    ssl_ctx = make_ssl_context(
+    cert_dir = cfg.get("CertDir", DEFAULT_CERT_DIR)
+    cert_path = cfg.get("ClientCertPath", "")
+    key_path = cfg.get("ClientKeyPath", "")
+    cert_files = [cert_path, key_path]
+    cert_files += [os.path.join(cert_dir, name) for name in _CERT_FILES]
+    ssl_ctx = _ssl_context(
+        tuple(map(_modified, cert_files)),
         use_mtls=cfg.get("UseMTLS", "1") == "1",
-        cert_path=cfg.get("ClientCertPath", ""),
-        key_path=cfg.get("ClientKeyPath", ""),
+        cert_path=cert_path,
+        key_path=key_path,
         key_password=cfg.get("ClientKeyPassword", CLIENT_KEY_PASSWORD),
-        cert_dir=cfg.get("CertDir", DEFAULT_CERT_DIR),
+        cert_dir=cert_dir,
         public_ca=public_ca,
     )
     return send_request(url, method, body, headers, ssl_ctx)
@@ -1952,7 +1982,7 @@ def get_authenticated_data(
     )
     resp = _send_api_request(config, url, method, body, headers, public_ca=public_ca)
     if "error" in resp:
-        raise ConnectionError(f"REST call failed: {resp['error']}")
+        raise XPengUnreachableError(f"REST call failed: {resp['error']}")
     raw_body = resp.get("body", "")
     _LOGGER.debug("REST %s %s -> status=%s body_len=%d body[:200]=%r",
                   method, path, resp.get("status"), len(raw_body), raw_body[:200])

@@ -209,6 +209,96 @@ class TokenFileTests(LoopTests):
             self.assertEqual(os.listdir(folder), ["tokens.json"])
 
 
+class RestPollTests(LoopTests):
+    def answers(self, answer):
+        """Every endpoint but the vehicle list gives this answer; count the calls."""
+        patcher = mock.patch.object(api, "get_authenticated_data", **answer)
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    async def fetch(self, entry):
+        return await asyncio.to_thread(xpeng._fetch_rest_data_sync, entry, rc.VIN)
+
+    async def test_a_poll_that_ends_after_the_unload_changes_nothing(self):
+        cloud, entry = Cloud(self), rc.entry()
+        hass = rc.Hass(entry)
+        async with rc.running(xpeng, hass, entry) as live:
+            poll = rc.timer(hass, "_poll_rest_data")
+            arrived, unloaded = threading.Event(), threading.Event()
+
+            def slow_vehicles(*args):
+                arrived.set()
+                unloaded.wait(5)
+                return cloud.get_vehicles(*args)
+
+            with mock.patch.object(api, "get_vehicles", slow_vehicles):
+                running = asyncio.create_task(poll(None))
+                await asyncio.to_thread(arrived.wait, 5)
+                await xpeng.async_unload_entry(hass, entry)
+                hass.timers.clear()
+                with mock.patch.object(live["coordinator"], "set_rest_data") as stored:
+                    unloaded.set()
+                    await running
+            stored.assert_not_called()
+            self.assertEqual(hass.timers, [])
+
+    async def test_a_dead_connection_ends_the_poll_early(self):
+        Cloud(self)
+        offline = errors.XPengUnreachableError("timed out")
+        calls = self.answers({"side_effect": offline})
+        self.assertEqual((await self.fetch(rc.entry()))["nick_name"], "garage car")
+        self.assertEqual(calls.call_count, 2)
+        with mock.patch.object(api, "get_vehicles", side_effect=offline):
+            self.assertIsNone(await self.fetch(rc.entry()))
+        self.assertEqual(calls.call_count, 2)
+
+    async def test_one_silent_endpoint_does_not_stop_the_others(self):
+        Cloud(self)
+        self.answers({"side_effect": lambda *args, **kwargs: {"osVersion": "5.12"}})
+        with mock.patch.object(api, "get_xcombos",
+                               side_effect=errors.XPengUnreachableError("timed out")):
+            data = await self.fetch(rc.entry())
+        self.assertEqual(data["ota_version_info"], {"osVersion": "5.12"})
+
+    async def test_an_error_body_is_not_data(self):
+        Cloud(self)
+        self.answers({"return_value": {"code": 500, "data": None, "msg": "busy"}})
+        self.assertEqual(
+            set(await self.fetch(rc.entry())), {"vehicle_type_code", "nick_name"})
+        self.assertIsNone(await asyncio.to_thread(
+            xpeng._fetch_widget_state_sync, rc.entry(), rc.VIN, "F57a"))
+
+    async def test_an_answer_with_nothing_new_is_still_data(self):
+        Cloud(self)
+        for code in (200, 0):
+            self.answers({"return_value": {"code": code, "data": None}})
+            self.assertIn("ota_upgrade_info", await self.fetch(rc.entry()))
+
+    def test_a_transport_error_is_told_apart_from_an_answer(self):
+        with mock.patch.object(api, "build_authenticated_headers", return_value=({}, {})):
+            for answer, unreachable in (({"error": "URLError: down"}, True),
+                                        ({"status": 502, "body": "<html>"}, False)):
+                with mock.patch.object(api, "_send_api_request", return_value=answer):
+                    with self.assertRaises(ConnectionError) as raised:
+                        api.get_authenticated_data(None, {}, {}, "/path")
+                self.assertEqual(
+                    isinstance(raised.exception, errors.XPengUnreachableError), unreachable)
+
+    def test_the_tls_context_is_built_again_only_when_a_certificate_changes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            certificate = os.path.join(folder, "client-cert-0.pem")
+            with mock.patch.object(api, "send_request", return_value={}) as sent, \
+                    mock.patch.object(api, "make_ssl_context",
+                                      side_effect=lambda **settings: object()):
+                for stamp in (1, 1, 2):
+                    open(certificate, "w", encoding="utf-8").close()
+                    os.utime(certificate, (stamp, stamp))
+                    api._send_api_request({"CertDir": folder}, "url", "GET", "", {})
+        first, second, third = (call.args[4] for call in sent.call_args_list)
+        self.assertIs(first, second)
+        self.assertIsNot(second, third)
+
+
 class LogTests(LoopTests):
     async def test_no_password_and_no_vehicle_list_reach_the_log(self):
         cloud, entry = Cloud(self), rc.entry()

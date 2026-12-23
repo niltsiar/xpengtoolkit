@@ -115,7 +115,11 @@ from .const import (
 from .coordinator import XPengDataCoordinator
 from .mqtt_client import XPengMQTTClient
 from .services import async_setup_services, async_unload_services
-from .xpeng_errors import LoginExpiredError, is_token_expired_response
+from .xpeng_errors import (
+    LoginExpiredError,
+    is_token_expired_response,
+    rest_error_code,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -2042,7 +2046,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             "REST data polling enabled: interval=%ds parked=%ds",
             rest_scan_interval, parked_scan_interval,
         )
-        rest_timer_state: dict[str, Any] = {"cancel": None}
+        rest_timer_state: dict[str, Any] = {"cancel": None, "stopped": False}
 
         def _get_rest_interval() -> int:
             """Return REST poll interval based on parked state."""
@@ -2058,6 +2062,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     coordinator.latitude, coordinator.longitude,
                     widget_raw_sink,
                 )
+                if rest_timer_state["stopped"]:
+                    return
                 if rest_data and rest_data.get("_token_expired"):
                     if _refused_past_grace(refresh_state):
                         _LOGGER.warning("XPENG still refuses the login, asking for a new one")
@@ -2075,8 +2081,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     _LOGGER.warning("REST poll returned no data")
             except Exception:
                 _LOGGER.warning("REST data poll failed", exc_info=True)
+            if rest_timer_state["stopped"]:
+                return
             # Reschedule with dynamic interval
             interval = _get_rest_interval()
+            if refresh_state.get("login_refused_at") and not _refused_past_grace(
+                refresh_state
+            ):
+                # Know at the end of the grace whether the card is needed.
+                interval = min(interval, REAUTH_MIN_FAILING_SECONDS)
             rest_timer_state["cancel"] = async_call_later(
                 hass, interval, _poll_rest_data
             )
@@ -2087,6 +2100,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
 
         def cancel_rest_timer_fn() -> None:
+            rest_timer_state["stopped"] = True
             if rest_timer_state["cancel"]:
                 rest_timer_state["cancel"]()
                 rest_timer_state["cancel"] = None
@@ -3398,6 +3412,10 @@ def _fetch_widget_state_sync(
         return None
     state = get_vehicle_state(None, tenant, tokens, vin, vehicle_type_code or "",
                               raw_body_sink=raw_body_sink)
+    code = rest_error_code(state)
+    if code is not None and not is_token_expired_response(state):
+        _LOGGER.debug("Widget state answered with error code %s", code)
+        return None
     return state if isinstance(state, dict) else None
 
 def _fetch_rest_data_sync(
@@ -3419,6 +3437,8 @@ def _fetch_rest_data_sync(
         get_left_comfort_preon_time,
         list_aircondition_appointments,
     )
+
+    from .xpeng_errors import XPengUnreachableError, rest_error_code
 
     tokens, tenant = _load_api_context(entry)
     if not tokens or not tenant:
@@ -3446,6 +3466,29 @@ def _fetch_rest_data_sync(
             return False
         tokens, tenant = _load_api_context(entry)
         return True
+
+    unanswered = 0
+
+    def _ask(call: Any, *args: Any, **kwargs: Any) -> Any:
+        """Ask one endpoint; an error answer gives None, so the last value stays.
+
+        One endpoint can be down on its own. After two in a row without an answer
+        the connection is gone, and each further call would wait for a timeout.
+        """
+        nonlocal unanswered
+        if unanswered >= 2:
+            raise XPengUnreachableError("skipped, XPENG does not answer")
+        try:
+            data = call(None, tenant, tokens, *args, **kwargs)
+        except XPengUnreachableError:
+            unanswered += 1
+            raise
+        unanswered = 0
+        code = rest_error_code(data)
+        if code is not None:
+            _LOGGER.debug("%s answered with error code %s", call.__name__, code)
+            return None
+        return data
 
     # 1. Vehicle list — get image URL and vehicle type code
     try:
@@ -3521,12 +3564,15 @@ def _fetch_rest_data_sync(
                     if v.get("vin") == vin:
                         _extract_from_vehicle(v)
                         break
+    except XPengUnreachableError as err:
+        _LOGGER.warning("get_vehicles failed: %s", err)
+        return None
     except Exception as err:
         _LOGGER.warning("get_vehicles failed: %s", err)
 
     # 2. OTA status — get XOS version
     try:
-        ota_data = get_ota_status(None, tenant, tokens, vin)
+        ota_data = _ask(get_ota_status, vin)
         if isinstance(ota_data, dict):
             version = (
                 ota_data.get("osVersion")
@@ -3544,8 +3590,8 @@ def _fetch_rest_data_sync(
     vtc = result.get("vehicle_type_code") or ""
     if vtc:
         try:
-            state_data = get_vehicle_state(
-                None, tenant, tokens, vin, vtc, raw_body_sink=widget_raw_sink
+            state_data = _ask(
+                get_vehicle_state, vin, vtc, raw_body_sink=widget_raw_sink
             )
             if isinstance(state_data, dict):
                 result["widget_state"] = state_data
@@ -3554,7 +3600,7 @@ def _fetch_rest_data_sync(
 
     # 4. Maintenance reminder
     try:
-        maint = get_maintenance_reminder(None, tenant, tokens, vin)
+        maint = _ask(get_maintenance_reminder, vin)
         if isinstance(maint, dict) and "nextMaintenanceDays" in maint:
             result["maintenance"] = maint
     except Exception as err:
@@ -3562,7 +3608,7 @@ def _fetch_rest_data_sync(
 
     # 5. X-Combo scenes
     try:
-        scenes = get_xcombos(None, tenant, tokens, vin, vehicle_type=vtc)
+        scenes = _ask(get_xcombos, vin, vehicle_type=vtc)
         if isinstance(scenes, list):
             result["xcombos"] = scenes
             _LOGGER.info("X-Combo scenes: count=%d names=%s",
@@ -3572,7 +3618,7 @@ def _fetch_rest_data_sync(
 
     # 5b. X-Combo aggregate data (debug — discover additional scene info)
     try:
-        agg = get_xcombo_agg_data(None, tenant, tokens, vin, vehicle_type=vtc)
+        agg = _ask(get_xcombo_agg_data, vin, vehicle_type=vtc)
         _LOGGER.info("X-Combo agg_data: type=%s data=%s",
                      type(agg).__name__, str(agg)[:500])
     except Exception as err:
@@ -3581,7 +3627,7 @@ def _fetch_rest_data_sync(
     # 6. Energy report (needs vehicle type code)
     if vtc:
         try:
-            energy = get_energy_report(None, tenant, tokens, vin, vtc)
+            energy = _ask(get_energy_report, vin, vtc)
             if isinstance(energy, dict) and "vin" in energy:
                 result["energy_report"] = energy
         except Exception as err:
@@ -3599,7 +3645,7 @@ def _fetch_rest_data_sync(
     # 6b. Weather at vehicle location (assistant service; needs GPS)
     if latitude is not None and longitude is not None:
         try:
-            weather = get_weather(None, tenant, tokens, latitude, longitude)
+            weather = _ask(get_weather, latitude, longitude)
             if isinstance(weather, dict) and weather.get("realtimeTemperature") is not None:
                 result["weather"] = weather
         except Exception as err:
@@ -3607,7 +3653,7 @@ def _fetch_rest_data_sync(
 
     # 7. Remote capabilities (what commands the car supports)
     try:
-        caps = get_remote_capabilities(None, tenant, tokens, vin)
+        caps = _ask(get_remote_capabilities, vin)
         if caps:
             result["remote_capabilities"] = caps
     except Exception as err:
@@ -3626,8 +3672,8 @@ def _fetch_rest_data_sync(
                 "vehicleTypeCode": result["vehicle_type_code"],
                 "vehicleTypeName": result.get("vehicle_type_name", ""),
             }, separators=(",", ":"))
-            local = get_authenticated_data(
-                None, tenant, tokens, "/ocm/app/config/get", "POST", body,
+            local = _ask(
+                get_authenticated_data, "/ocm/app/config/get", "POST", body,
             )
             local = normalize_flags(local, LOCAL_KEYS)
             if local:
@@ -3637,7 +3683,7 @@ def _fetch_rest_data_sync(
 
     # 8. OTA upgrade info (available updates)
     try:
-        ota_info = get_ota_upgrade_info(None, tenant, tokens, vin, upgrade_id=0)
+        ota_info = _ask(get_ota_upgrade_info, vin, upgrade_id=0)
         if isinstance(ota_info, dict):
             result["ota_upgrade_info"] = ota_info
     except Exception as err:
@@ -3645,7 +3691,7 @@ def _fetch_rest_data_sync(
 
     # 9. OTA auto-upgrade status
     try:
-        auto_status = get_auto_upgrade_status(None, tenant, tokens, vin)
+        auto_status = _ask(get_auto_upgrade_status, vin)
         if isinstance(auto_status, dict):
             result["ota_auto_upgrade_status"] = auto_status
     except Exception as err:
@@ -3653,7 +3699,7 @@ def _fetch_rest_data_sync(
 
     # 10. OTA version info (current OS version via remote v1)
     try:
-        ver_info = get_ota_version(None, tenant, tokens, vin)
+        ver_info = _ask(get_ota_version, vin)
         if isinstance(ver_info, dict):
             result["ota_version_info"] = ver_info
     except Exception as err:
@@ -3661,7 +3707,7 @@ def _fetch_rest_data_sync(
 
     # 11. Beta popup data
     try:
-        beta = get_beta_popup(None, tenant, tokens)
+        beta = _ask(get_beta_popup)
         if isinstance(beta, dict):
             result["beta_popup"] = beta
     except Exception as err:
@@ -3669,7 +3715,7 @@ def _fetch_rest_data_sync(
 
     # 12. Vehicle extension messages (alerts, notifications)
     try:
-        ext = get_vehicle_extension(None, tenant, tokens, vin)
+        ext = _ask(get_vehicle_extension, vin)
         if ext is not None:
             result["vehicle_extension"] = ext
     except Exception as err:
@@ -3677,7 +3723,7 @@ def _fetch_rest_data_sync(
 
     # 13. Left-comfort preon countdown (seconds remaining)
     try:
-        preon = get_left_comfort_preon_time(None, tenant, tokens, vin)
+        preon = _ask(get_left_comfort_preon_time, vin)
         if isinstance(preon, (int, float)):
             secs = int(preon)
         elif isinstance(preon, str) and preon.lstrip("-").isdigit():
@@ -3695,7 +3741,7 @@ def _fetch_rest_data_sync(
 
     # 14. HVAC scheduled appointments
     try:
-        sched = list_aircondition_appointments(None, tenant, tokens, vin)
+        sched = _ask(list_aircondition_appointments, vin)
         if isinstance(sched, dict):
             items = sched.get("list") or []
             if isinstance(items, list):
