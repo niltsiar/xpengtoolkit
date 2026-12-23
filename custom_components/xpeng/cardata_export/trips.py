@@ -27,7 +27,6 @@ measurements that shape this module are:
 """
 
 import bisect
-import csv
 import io
 import logging
 import zipfile
@@ -44,6 +43,7 @@ from .parse import (
     VOLT_INVALID,
     note_vin,
     own_rows,
+    read_rows,
     read_signal,
 )
 
@@ -194,8 +194,7 @@ def iter_motion_samples(
     undated = 0
     for info in members:
         with source.open(info) as handle:
-            reader = csv.DictReader(io.TextIOWrapper(handle, "utf-8-sig", errors="replace"))
-            for row in reader:
+            for row in read_rows(handle):
                 ts = read_epoch(row.get("timer"))
                 if ts is None:
                     undated += 1
@@ -349,8 +348,7 @@ def attach_energy(source: zipfile.ZipFile, trips: list[Trip]) -> list[Trip]:
     ]
     for info in members:
         with source.open(info) as handle:
-            reader = csv.DictReader(io.TextIOWrapper(handle, "utf-8-sig", errors="replace"))
-            for row in reader:
+            for row in read_rows(handle):
                 # An undatable row cannot match a trip window either, so it is
                 # dropped here without a second count — the window check below
                 # would have excluded it anyway.

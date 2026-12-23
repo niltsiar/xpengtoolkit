@@ -16,12 +16,15 @@ import io
 import os
 import pathlib
 import sqlite3
+import struct
 import sys
 import tempfile
+import tracemalloc
 import types
 import unittest
 import zipfile
 from datetime import datetime, timezone
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _component  # noqa: E402
@@ -430,6 +433,54 @@ class ImportTest(unittest.TestCase):
             history = store.imports_recent(conn)
         self.assertEqual(len(history), 1)
         self.assertIsNotNone(history[0]["error"])
+
+    def _error_of(self, data):
+        with open(self.zip_path, "wb") as handle:
+            handle.write(data)
+        return importer.import_zip(
+            self.zip_path, store_path=self.store_path, vin=VIN, tz=timezone.utc
+        )["error"]
+
+    def test_a_zip_that_unpacks_to_too_much_is_refused(self):
+        with mock.patch.object(importer, "MAX_UNPACKED_BYTES", 10_000):
+            self.assertIn("unpacks to", self._error_of(export_zip()))
+        self.assertEqual(self._rows(), ([], []))
+
+    def test_a_member_longer_than_its_header_says_is_refused(self):
+        data = export_zip()
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            sizes = [info.file_size for info in archive.infolist()]
+        for size in sizes:
+            data = data.replace(struct.pack("<L", size), struct.pack("<L", 2000))
+        self.assertIn("CRC", self._error_of(data))
+        self.assertEqual(self._rows(), ([], []))
+
+    def test_a_line_without_end_does_not_fill_the_memory(self):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("export_driving_power_energy_di.csv", b"1" * (32 << 20))
+        tracemalloc.start()
+        try:
+            error = self._error_of(buffer.getvalue())
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertIn("field larger", error)
+        self.assertLess(peak, 16 << 20)
+
+    def test_the_archive_rows_are_streamed(self):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            for part, vin in enumerate((VIN, "DAMAGED")):
+                archive.writestr(
+                    f"export_driving_status_{part}.csv", f"timer,vin\n{START},{vin}\n"
+                )
+        damaged = buffer.getvalue().replace(b"DAMAGED", b"damaged")
+        with zipfile.ZipFile(io.BytesIO(damaged)) as archive:
+            rows = package.cardata_export.iter_archive_samples(archive)
+            self.assertEqual(next(rows)[:2], ("status", START))
+            with self.assertRaises(zipfile.BadZipFile):
+                next(rows)
 
 
 class ExportDateTest(unittest.TestCase):

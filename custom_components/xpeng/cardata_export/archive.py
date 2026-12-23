@@ -16,12 +16,11 @@ should not need a re-import to read a field that was already on disk.
 """
 from __future__ import annotations
 
-import csv
-import io
 import zipfile
 from typing import Callable, Iterator
 
 from .isotime import read_epoch
+from .parse import read_rows
 
 #: Dataset marker -> short name used in the store.
 DATASETS: dict[str, str] = {
@@ -45,15 +44,12 @@ def _members(source: zipfile.ZipFile, marker: str) -> list[zipfile.ZipInfo]:
 def _dataset_rows(
     source: zipfile.ZipFile, marker: str, cutoff: int | None,
     own: Callable[[str | None], bool] | None = None,
-) -> list[tuple[int, dict[str, str]]]:
-    """First row of every minute, sorted, across all split members."""
-    kept: dict[int, tuple[int, dict[str, str]]] = {}
+) -> Iterator[tuple[int, dict[str, str]]]:
+    """First row of every minute, in file order, across all split members."""
+    kept: set[int] = set()
     for info in _members(source, marker):
         with source.open(info) as handle:
-            reader = csv.DictReader(
-                io.TextIOWrapper(handle, "utf-8-sig", errors="replace")
-            )
-            for row in reader:
+            for row in read_rows(handle):
                 ts = read_epoch(row.get("timer"))
                 if ts is None:
                     continue
@@ -62,15 +58,15 @@ def _dataset_rows(
                 bucket = ts // SAMPLE_INTERVAL_SECONDS
                 if bucket in kept or (own is not None and not own(row.get("vin"))):
                     continue
-                kept[bucket] = (ts, row)
-    return [kept[bucket] for bucket in sorted(kept)]
+                kept.add(bucket)
+                yield ts, row
 
 
 def iter_archive_samples(
     source: zipfile.ZipFile, cutoff: int | None = None,
     own: Callable[[str | None], bool] | None = None,
 ) -> Iterator[tuple[str, int, dict[str, str]]]:
-    """Yield ``(dataset, ts, row)`` for every dataset, in time order per set."""
+    """Yield ``(dataset, ts, row)`` for every dataset, in file order per set."""
     for marker, name in DATASETS.items():
         for ts, row in _dataset_rows(source, marker, cutoff, own):
             yield name, ts, row

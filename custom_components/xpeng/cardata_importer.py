@@ -72,6 +72,10 @@ MIN_IMPORT_CHARGE_KWH = 0.3
 #: room for several months without letting a stray upload fill the disk.
 MAX_UPLOAD_BYTES = 250 * 1024 * 1024
 
+#: A cap on the unpacked size of one ZIP. A measured month is up to 624 MB of
+#: CSV, so this is about five years of one car.
+MAX_UNPACKED_BYTES = 40 * 1024**3
+
 STATUS_IDLE = "idle"
 STATUS_PARSING = "parsing"
 
@@ -278,6 +282,7 @@ def import_zip(
                 result["seconds"] = round(time.time() - started, 2)
                 result["duplicate_of"] = filename
                 return result
+        _check_unpacked_size(path)
         vins: set[str] = set()
         charges = parse_export(path, vins)
         trips = parse_trips(path, vin, vins)
@@ -384,6 +389,21 @@ def import_zip(
             error=result.get("archive_error"), digest=digest,
         )
     return result
+
+
+def _check_unpacked_size(path: str) -> None:
+    """Refuse a ZIP that unpacks to more than any real export.
+
+    The sizes in the headers are a true limit: ``zipfile`` never reads a member
+    past its stated size, and a member that is longer fails its checksum.
+    """
+    with zipfile.ZipFile(path) as source:
+        size = sum(info.file_size for info in source.infolist())
+    if size > MAX_UNPACKED_BYTES:
+        raise ValueError(
+            f"the ZIP unpacks to {size / 1024**3:.0f} GB, over the limit of "
+            f"{MAX_UNPACKED_BYTES // 1024**3} GB; nothing was imported"
+        )
 
 
 def _digest(path: str) -> str:

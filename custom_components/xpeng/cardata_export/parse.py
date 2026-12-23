@@ -48,7 +48,8 @@ import logging
 import zipfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from typing import Callable, Iterable, Iterator
+from functools import partial
+from typing import IO, Callable, Iterable, Iterator
 
 from .isotime import read_epoch
 from . import model_codes
@@ -57,6 +58,10 @@ logger = logging.getLogger(__name__)
 
 # The dataset holding voltage, current, charge power, SoC and temperatures.
 POWER_ENERGY_MARKER = "driving_power_energy"
+
+# A real line is under 2,000 characters. A longer one is cut here, so a file
+# without line ends cannot fill the memory; the csv module then refuses its field.
+MAX_LINE_CHARS = 1024 * 1024
 
 # CAN "signal invalid" values. A reading at or above these is absence, not a
 # measurement — see the module docstring.
@@ -299,6 +304,12 @@ def _iso(ts: int) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
 
 
+def read_rows(handle: IO[bytes]) -> csv.DictReader:
+    """The rows of one CSV member, never holding more than a line's worth of it."""
+    text = io.TextIOWrapper(handle, "utf-8-sig", errors="replace")
+    return csv.DictReader(iter(partial(text.readline, MAX_LINE_CHARS), ""))
+
+
 def _normal_vin(vin: str | None) -> str:
     return (vin or "").strip().upper()
 
@@ -350,8 +361,7 @@ def iter_power_samples(
     undated = 0
     for info in members:
         with source.open(info) as handle:
-            reader = csv.DictReader(io.TextIOWrapper(handle, "utf-8-sig", errors="replace"))
-            for row in reader:
+            for row in read_rows(handle):
                 ts = read_epoch(row.get("timer"))
                 if ts is None:
                     undated += 1
