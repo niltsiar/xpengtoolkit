@@ -398,9 +398,9 @@ def _load_api_context(entry: ConfigEntry) -> tuple[dict | None, dict | None]:
 
     # Source 2: token file + tenant file
     token_file = entry.options.get(CONF_TOKEN_FILE, "").strip()
-    tenant_file = entry.options.get(
-        CONF_TENANT_FILE, DEFAULT_TENANT_FILE
-    ).strip()
+    tenant_file = (
+        entry.options.get(CONF_TENANT_FILE, "").strip() or DEFAULT_TENANT_FILE
+    )
     if token_file and os.path.isfile(token_file):
         from .xpeng_api import load_login_tokens, load_tenant_cache, fetch_tenant, save_tenant_cache
 
@@ -769,7 +769,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         CONF_PARKED_SCAN_INTERVAL, DEFAULT_PARKED_SCAN_INTERVAL
     )
     token_file = entry.options.get(CONF_TOKEN_FILE, "").strip()
-    tenant_file = entry.options.get(CONF_TENANT_FILE, DEFAULT_TENANT_FILE).strip()
+    tenant_file = (
+        entry.options.get(CONF_TENANT_FILE, "").strip() or DEFAULT_TENANT_FILE
+    )
     # The stored option wins only while it still holds the files. A default written when
     # the certificates lived somewhere else outlives the move, and the failure is a
     # FileNotFoundError deep inside the TLS context with no entities to show for it.
@@ -1348,7 +1350,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         capture_topics = parse_listener_topics(
             entry.options.get(CONF_CAPTURE_TOPICS, "")
         ) or list(MQTT_DISCOVERY_CANDIDATES)
-        preferred = entry.options.get(CONF_CAPTURE_PATH, DEFAULT_CAPTURE_PATH)
+        preferred = (
+            entry.options.get(CONF_CAPTURE_PATH, "").strip() or DEFAULT_CAPTURE_PATH
+        )
         try:
             capture_recorder, capture_dir = await hass.async_add_executor_job(
                 functools.partial(

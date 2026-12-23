@@ -8,10 +8,12 @@ _IMPORTS = ImportIsolation()
 
 import importlib
 import unittest
+from unittest import mock
 
 import _real_component as rc
 
-rc.install()
+xpeng = rc.install()
+api = importlib.import_module("custom_components.xpeng.xpeng_api")
 config_flow = importlib.import_module("custom_components.xpeng.config_flow")
 policy = importlib.import_module("custom_components.xpeng.command_policy")
 repairs = importlib.import_module("custom_components.xpeng.repairs")
@@ -66,6 +68,58 @@ class CustomPolicyTests(unittest.IsolatedAsyncioTestCase):
     async def test_an_unknown_preset_never_opens_the_car(self):
         for name in ("custom", "nonsense"):
             self.assertEqual(policy.CommandPolicy.from_preset(name).mode, "safe_plus")
+
+
+class OptionsFormTests(unittest.IsolatedAsyncioTestCase):
+    TEXTS = {key: f"stored-{key}" for key in (
+        "cardata_evconduit_url", "cardata_evconduit_key", "teslamate_provider_token",
+        "mqtt_listener_topics", "capture_path", "capture_topics", "token_file",
+        "tenant_file", "cert_dir", "iccid", "abrp_token")}
+
+    async def save(self, stored, change):
+        """Show the options form, let ``change`` edit what it shows, and save it."""
+        flow = config_flow.XPengOptionsFlow()
+        flow.config_entry = rc.Entry(
+            {"vin": rc.VIN}, {"command_mode": "full", "configured_device_id": "kept", **stored})
+        form = await flow.async_step_init()
+        shown = {
+            key: marker.description["suggested_value"]
+            for key, marker in rc.form_fields(form).items() if marker.description
+        }
+        self.enterContext(mock.patch(
+            "custom_components.xpeng.mqtt_client.missing_cert_files", return_value=[]))
+        self.enterContext(mock.patch.object(config_flow, "valid_token", return_value=True))
+        change(shown)
+        return await flow.async_step_init(rc.submit(form, shown))
+
+    async def test_an_untouched_form_keeps_every_option(self):
+        stored = {**self.TEXTS, "scan_interval": 77, "teslamate_provider_enabled": True}
+        saved = (await self.save(stored, lambda shown: None))["data"]
+        self.assertEqual({key: saved[key] for key in stored}, stored)
+        self.assertEqual(saved["configured_device_id"], "kept")
+
+    async def test_an_emptied_text_field_is_stored_empty(self):
+        # Home Assistant drops the key of a text field that the user emptied.
+        saved = (await self.save(
+            {**self.TEXTS, "scan_interval": 77}, lambda shown: shown.clear()))["data"]
+        self.assertEqual({key: saved[key] for key in self.TEXTS},
+                         dict.fromkeys(self.TEXTS, ""))
+        self.assertEqual(saved["scan_interval"], 77)
+
+    async def test_teslamate_does_not_start_without_a_token(self):
+        form = await self.save(
+            {"teslamate_provider_enabled": True},
+            lambda shown: shown.pop("teslamate_provider_token", None))
+        self.assertEqual(form["errors"], {"teslamate_provider_token": "token_required"})
+        self.assertGreater(len(
+            rc.form_fields(form)["teslamate_provider_token"].description["suggested_value"]), 20)
+
+    async def test_an_empty_path_means_the_default_path(self):
+        entry = rc.Entry({}, {"tenant_file": "", "token_file": __file__})
+        with mock.patch.object(api, "load_login_tokens", return_value={}), \
+                mock.patch.object(api, "load_tenant_cache", return_value={}) as tenant:
+            xpeng._load_api_context(entry)
+        tenant.assert_called_once_with(config_flow.DEFAULT_TENANT_FILE)
 
 
 _IMPORTS.finish(globals())

@@ -1663,6 +1663,24 @@ class XPengConfigFlow(ConfigFlow, domain=DOMAIN):
         return XPengOptionsFlow()
 
 
+#: Text fields of the options form. Home Assistant sends no key for a text field
+#: that the user emptied, so the form suggests the stored value instead of
+#: declaring it as the default, which would come back in its place.
+_TEXT_OPTIONS = (
+    CONF_CARDATA_EVCONDUIT_URL,
+    CONF_CARDATA_EVCONDUIT_KEY,
+    CONF_TESLAMATE_TOKEN,
+    CONF_MQTT_LISTENER_TOPICS,
+    CONF_CAPTURE_PATH,
+    CONF_CAPTURE_TOPICS,
+    CONF_TOKEN_FILE,
+    CONF_TENANT_FILE,
+    CONF_CERT_DIR,
+    CONF_ICCID,
+    CONF_ABRP_TOKEN,
+)
+
+
 class XPengOptionsFlow(OptionsFlow):
     """Handle XPENG options."""
 
@@ -1672,14 +1690,14 @@ class XPengOptionsFlow(OptionsFlow):
         """Manage the options."""
         errors: dict[str, str] = {}
         if user_input is not None:
+            user_input = {
+                **user_input,
+                **{key: str(user_input.get(key) or "") for key in _TEXT_OPTIONS},
+            }
             # The ABRP token is pasted, so trim it: a trailing newline from the
             # app's copy button would otherwise be stored and sent as part of
             # the query string, where ABRP reads it as a different token.
-            user_input = dict(user_input)
-            if CONF_ABRP_TOKEN in user_input:
-                user_input[CONF_ABRP_TOKEN] = str(
-                    user_input.get(CONF_ABRP_TOKEN) or ""
-                ).strip()
+            user_input[CONF_ABRP_TOKEN] = user_input[CONF_ABRP_TOKEN].strip()
             # An explicit cert dir must actually hold the mTLS material,
             # otherwise the integration can never connect to the broker.
             # Blank means "use the default dir", which is a valid choice.
@@ -1777,16 +1795,16 @@ class XPengOptionsFlow(OptionsFlow):
                     ): bool,
                     vol.Optional(
                         CONF_CARDATA_EVCONDUIT_URL,
-                        default=str(
+                        description={"suggested_value": str(
                             current.get(CONF_CARDATA_EVCONDUIT_URL)
                             or DEFAULT_CARDATA_EVCONDUIT_URL
-                        ),
+                        )},
                     ): TextSelector(TextSelectorConfig(type=TextSelectorType.URL)),
                     vol.Optional(
                         CONF_CARDATA_EVCONDUIT_KEY,
-                        default=str(
+                        description={"suggested_value": str(
                             current.get(CONF_CARDATA_EVCONDUIT_KEY) or ""
-                        ),
+                        )},
                     ): TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD)),
                     vol.Optional(
                         CONF_LEGACY_ENTITIES, default=current[CONF_LEGACY_ENTITIES]
@@ -1856,8 +1874,10 @@ class XPengOptionsFlow(OptionsFlow):
                     ): vol.All(int, vol.Range(min=1, max=65535)),
                     vol.Optional(
                         CONF_TESLAMATE_TOKEN,
-                        default=current.get(CONF_TESLAMATE_TOKEN)
-                        or secrets.token_urlsafe(24),
+                        description={
+                            "suggested_value": current.get(CONF_TESLAMATE_TOKEN)
+                            or secrets.token_urlsafe(24)
+                        },
                     ): str,
                     vol.Optional(
                         CONF_MQTT_LISTENER_ENABLED,
@@ -1865,7 +1885,9 @@ class XPengOptionsFlow(OptionsFlow):
                     ): bool,
                     vol.Optional(
                         CONF_MQTT_LISTENER_TOPICS,
-                        default=current.get(CONF_MQTT_LISTENER_TOPICS, ""),
+                        description={
+                            "suggested_value": current.get(CONF_MQTT_LISTENER_TOPICS, "")
+                        },
                     ): TextSelector(TextSelectorConfig(multiline=True)),
                     vol.Optional(
                         CONF_MQTT_TOPIC_DISCOVERY,
@@ -1881,19 +1903,29 @@ class XPengOptionsFlow(OptionsFlow):
                     ): bool,
                     vol.Optional(
                         CONF_CAPTURE_PATH,
-                        default=current.get(CONF_CAPTURE_PATH, DEFAULT_CAPTURE_PATH),
+                        description={
+                            "suggested_value": current.get(CONF_CAPTURE_PATH)
+                            or DEFAULT_CAPTURE_PATH
+                        },
                     ): str,
                     vol.Optional(
                         CONF_CAPTURE_TOPICS,
-                        default=current.get(CONF_CAPTURE_TOPICS, ""),
+                        description={
+                            "suggested_value": current.get(CONF_CAPTURE_TOPICS, "")
+                        },
                     ): TextSelector(TextSelectorConfig(multiline=True)),
                     vol.Optional(
                         CONF_TOKEN_FILE,
-                        default=current.get(CONF_TOKEN_FILE, ""),
+                        description={
+                            "suggested_value": current.get(CONF_TOKEN_FILE, "")
+                        },
                     ): str,
                     vol.Optional(
                         CONF_TENANT_FILE,
-                        default=current.get(CONF_TENANT_FILE, DEFAULT_TENANT_FILE),
+                        description={
+                            "suggested_value": current.get(CONF_TENANT_FILE)
+                            or DEFAULT_TENANT_FILE
+                        },
                     ): str,
                     # Resolved here rather than taken from const: the recommended
                     # update-safe layout keeps the certificates outside the integration
@@ -1901,11 +1933,16 @@ class XPengOptionsFlow(OptionsFlow):
                     # the wrong one is what broke a fresh install (see resolve_cert_dir).
                     vol.Optional(
                         CONF_CERT_DIR,
-                        default=current.get(CONF_CERT_DIR, resolve_cert_dir("")),
+                        description={
+                            "suggested_value": current.get(CONF_CERT_DIR)
+                            or resolve_cert_dir("")
+                        },
                     ): str,
                     vol.Optional(
                         CONF_ICCID,
-                        default=current.get(CONF_ICCID, ""),
+                        description={
+                            "suggested_value": current.get(CONF_ICCID, "")
+                        },
                     ): str,
                     vol.Optional(
                         CONF_USABLE_BATTERY_KWH,
@@ -1920,7 +1957,9 @@ class XPengOptionsFlow(OptionsFlow):
                     # blank means "send nothing" - the integration cannot mint it.
                     vol.Optional(
                         CONF_ABRP_TOKEN,
-                        default=current.get(CONF_ABRP_TOKEN, ""),
+                        description={
+                            "suggested_value": current.get(CONF_ABRP_TOKEN, "")
+                        },
                     ): str,
                 }
             ),

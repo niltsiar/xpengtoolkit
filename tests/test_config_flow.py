@@ -145,16 +145,17 @@ def _install_voluptuous_stub():
     vol = types.ModuleType("voluptuous")
 
     class _Marker:
-        def __init__(self, key, default=None):
+        def __init__(self, key, default=None, description=None):
             self.key = key
             self.default = default
+            self.description = description or {}
 
     def Schema(x, *a, **k):
         return x
 
     vol.Schema = Schema
-    vol.Required = lambda key, default=None: _Marker(key, default)
-    vol.Optional = lambda key, default=None: _Marker(key, default)
+    vol.Required = _Marker
+    vol.Optional = _Marker
     vol.All = lambda *a, **k: a[0] if a else None
     vol.Range = lambda **k: None
     vol.Coerce = lambda t: t
@@ -334,12 +335,13 @@ def main() -> int:
             failures.append(name)
 
     def _form_fields(result):
-        """{field_name: default} for a shown form, from the voluptuous stub."""
+        """{field_name: shown value} for a form, from the voluptuous stub."""
         schema = result.get("data_schema") or {}
         fields = {}
         for key in schema:
             name = getattr(key, "key", key)
-            fields[name] = getattr(key, "default", None)
+            shown = getattr(key, "description", {}).get("suggested_value")
+            fields[name] = getattr(key, "default", None) if shown is None else shown
         return fields
 
     async def run():
