@@ -45,6 +45,7 @@ from . import (
 )
 from .cardata_export import parse_archive, parse_export, parse_trips
 from .cardata_export.isotime import parse_iso
+from .cardata_export.parse import own_rows
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -277,8 +278,11 @@ def import_zip(
                 result["seconds"] = round(time.time() - started, 2)
                 result["duplicate_of"] = filename
                 return result
-        trips = parse_trips(path)
-        charges = parse_export(path)
+        vins: set[str] = set()
+        charges = parse_export(path, vins)
+        trips = parse_trips(path, vin, vins)
+        own = own_rows(vins, vin)
+        charges = [charge for charge in charges if own(charge.vin)]
     except Exception as err:  # noqa: BLE001 - a bad file is a recorded failure
         result["error"] = f"{type(err).__name__}: {err}"
         result["error_type"] = type(err).__name__
@@ -343,7 +347,7 @@ def import_zip(
         # CSV row, so no field is lost to a schema decision made today.
         archive = 0
         batch: list[tuple[str, int, str, str]] = []
-        archive_stream = parse_archive(path, cutoff=live_since)
+        archive_stream = parse_archive(path, cutoff=live_since, own=own)
         while True:
             try:
                 dataset, ts, row = next(archive_stream)

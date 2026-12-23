@@ -163,6 +163,11 @@ just a path: rclone, a desktop sync client, Samba or `scp` all work.
   charge, peak/mean power, pack voltage range, pack temperatures, curve,
   coverage and the capacity it implies.
 
+One export can hold several cars of the same account. Only the rows with the VIN
+of this car are imported. If the file has several VINs and none is this car's,
+the import fails with a message and stores nothing. A file with one VIN, or with
+none, is taken as this car's, because XPENG can mask the VIN.
+
 The parse rules are the same measured rules
 the EVConduit pipeline uses (current is negative into the pack, charging is
 `ldcu_chrgpwr`, CAN sentinels are absence, gear 4 is Park). Each gets

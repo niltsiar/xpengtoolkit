@@ -19,7 +19,7 @@ from __future__ import annotations
 import csv
 import io
 import zipfile
-from typing import Iterator
+from typing import Callable, Iterator
 
 from .isotime import read_epoch
 
@@ -43,7 +43,8 @@ def _members(source: zipfile.ZipFile, marker: str) -> list[zipfile.ZipInfo]:
 
 
 def _dataset_rows(
-    source: zipfile.ZipFile, marker: str, cutoff: int | None
+    source: zipfile.ZipFile, marker: str, cutoff: int | None,
+    own: Callable[[str | None], bool] | None = None,
 ) -> list[tuple[int, dict[str, str]]]:
     """First row of every minute, sorted, across all split members."""
     kept: dict[int, tuple[int, dict[str, str]]] = {}
@@ -59,25 +60,29 @@ def _dataset_rows(
                 if cutoff is not None and ts >= cutoff:
                     continue
                 bucket = ts // SAMPLE_INTERVAL_SECONDS
-                if bucket in kept:
+                if bucket in kept or (own is not None and not own(row.get("vin"))):
                     continue
                 kept[bucket] = (ts, row)
     return [kept[bucket] for bucket in sorted(kept)]
 
 
 def iter_archive_samples(
-    source: zipfile.ZipFile, cutoff: int | None = None
+    source: zipfile.ZipFile, cutoff: int | None = None,
+    own: Callable[[str | None], bool] | None = None,
 ) -> Iterator[tuple[str, int, dict[str, str]]]:
     """Yield ``(dataset, ts, row)`` for every dataset, in time order per set."""
     for marker, name in DATASETS.items():
-        for ts, row in _dataset_rows(source, marker, cutoff):
+        for ts, row in _dataset_rows(source, marker, cutoff, own):
             yield name, ts, row
 
 
-def parse_archive(path: str, cutoff: int | None = None):
+def parse_archive(
+    path: str, cutoff: int | None = None,
+    own: Callable[[str | None], bool] | None = None,
+):
     """Same, from a file path. The importer walks this iterator in batches."""
     with zipfile.ZipFile(path) as source:
-        yield from iter_archive_samples(source, cutoff)
+        yield from iter_archive_samples(source, cutoff, own)
 
 
 def archive_row_count(path: str, cutoff: int | None = None) -> int:

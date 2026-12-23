@@ -48,7 +48,7 @@ import logging
 import zipfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from typing import Iterable, Iterator
+from typing import Callable, Iterable, Iterator
 
 from .isotime import read_epoch
 from . import model_codes
@@ -299,7 +299,40 @@ def _iso(ts: int) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
 
 
-def iter_power_samples(source: zipfile.ZipFile) -> Iterator[PowerSample]:
+def _normal_vin(vin: str | None) -> str:
+    return (vin or "").strip().upper()
+
+
+def note_vin(vins: set[str] | None, vin: str | None) -> None:
+    """Remember a VIN that the export has rows for."""
+    if vins is not None and (vin := _normal_vin(vin)):
+        vins.add(vin)
+
+
+def own_rows(vins: set[str], vin: str) -> Callable[[str | None], bool]:
+    """Which rows of an export belong to the car ``vin``.
+
+    ``vins`` holds every VIN of the file. One authorisation can cover two cars.
+    A file with one VIN, or with none, is taken as this car's own: XPENG can
+    mask the VIN. Several VINs without this one raise ``ValueError``.
+    """
+    wanted = _normal_vin(vin)
+    if wanted in vins:
+        blank_is_own = len(vins) == 1
+        return lambda value: (
+            _normal_vin(value) == wanted or (blank_is_own and not _normal_vin(value))
+        )
+    if len(vins) > 1:
+        raise ValueError(
+            f"the export has data of {len(vins)} cars and this car is not one of "
+            "them; nothing was imported"
+        )
+    return lambda value: True
+
+
+def iter_power_samples(
+    source: zipfile.ZipFile, vins: set[str] | None = None
+) -> Iterator[PowerSample]:
     """
     Stream the power/energy dataset out of an export.
 
@@ -323,6 +356,7 @@ def iter_power_samples(source: zipfile.ZipFile) -> Iterator[PowerSample]:
                 if ts is None:
                     undated += 1
                     continue
+                note_vin(vins, row.get("vin"))
                 current = read_signal(row.get("bms_battcurr"))
                 if current is not None and abs(current) > CURRENT_ABS_MAX:
                     current = None
@@ -577,10 +611,13 @@ def find_charging_sessions(samples: Iterable[PowerSample]) -> list[ChargingSessi
     return sessions
 
 
-def parse_export(path: str) -> list[ChargingSession]:
-    """Read an export zip from disk and return its charging sessions."""
+def parse_export(path: str, vins: set[str] | None = None) -> list[ChargingSession]:
+    """Read an export zip from disk and return its charging sessions.
+
+    Every VIN of the power dataset is added to ``vins``.
+    """
     with zipfile.ZipFile(path) as source:
-        return find_charging_sessions(iter_power_samples(source))
+        return find_charging_sessions(iter_power_samples(source, vins))
 
 
 def parse_export_bytes(data: bytes) -> list[ChargingSession]:

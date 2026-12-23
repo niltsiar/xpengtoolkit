@@ -96,8 +96,11 @@ STATUS_HEADER = [
 ]
 
 
-def export_zip() -> bytes:
-    """One 90-minute charge and one 20-minute drive, at the real 1 Hz."""
+def export_zip(second_car: str | None = None) -> bytes:
+    """One 90-minute charge and one 20-minute drive, at the real 1 Hz.
+
+    ``second_car`` charges and drives at the same times, one second later.
+    """
     power = io.StringIO()
     writer = csv.writer(power)
     writer.writerow(POWER_HEADER)
@@ -108,6 +111,13 @@ def export_zip() -> bytes:
     for offset in range(0, 1200, 5):  # drive 12:00-12:20, 15 A out of the pack
         writer.writerow([START + 7200 + offset, VIN, "F30", 400, 15, 0.0,
                          50, 25, 24, 250])
+    if second_car:
+        for offset in range(0, 5400, 5):
+            writer.writerow([START + offset + 1, second_car, "F30", 400, -36, 14.0,
+                             round(20 + 20 * offset / 5400, 1), 25, 24, 100])
+        for offset in range(0, 1200, 5):
+            writer.writerow([START + 7200 + offset + 1, second_car, "F30", 400, 60,
+                             0.0, 40, 25, 24, 150])
 
     operation = io.StringIO()
     writer = csv.writer(operation)
@@ -115,11 +125,17 @@ def export_zip() -> bytes:
     for offset in range(0, 1200, 5):
         writer.writerow([START + 7200 + offset, VIN, 50,
                          1000 + offset * 50 / 3600, 1, 1.5, -0.8, 30])
+    if second_car:
+        for offset in range(0, 1200, 5):
+            writer.writerow([START + 7200 + offset + 1, second_car, 90,
+                             9000 + offset * 90 / 3600, 1, 1.5, -0.8, 30])
 
     status = io.StringIO()
     writer = csv.writer(status)
     writer.writerow(STATUS_HEADER)
     for offset in range(0, 5400, 60):
+        if second_car:
+            writer.writerow([START + offset, second_car, 200, 201, 202, 203])
         writer.writerow([START + offset, VIN, 250, 251, 252, 253])
 
     buffer = io.BytesIO()
@@ -169,6 +185,49 @@ class ImportTest(unittest.TestCase):
         self.assertEqual(charges[0]["origin"], "export")
         self.assertAlmostEqual(charges[0]["energy_kwh"], 10.8, places=1)
         self.assertEqual(charges[0]["is_dc"], 0)
+
+    def test_an_export_of_two_cars_gives_only_the_rows_of_this_car(self):
+        other = "L1NNSGHA0SB000000"
+        stored = {}
+        for second_car in (None, other):
+            path = f"{self.tmp.name}/{second_car}.zip"
+            with open(path, "wb") as handle:
+                handle.write(export_zip(second_car))
+            db = f"{self.tmp.name}/{second_car}.db"
+            result = importer.import_zip(path, store_path=db, vin=VIN, tz=timezone.utc)
+            self.assertIsNone(result["error"])
+            with store.opened(db) as conn:
+                samples = conn.execute(
+                    "SELECT ts, dataset, data FROM export_samples ORDER BY dataset, ts"
+                ).fetchall()
+                stored[second_car] = (
+                    store.trips_between(conn, VIN, 0, 2**40),
+                    store.charges_between(conn, VIN, 0, 2**40),
+                    [tuple(row) for row in samples],
+                )
+        self.assertEqual(stored[other], stored[None])
+
+    def test_an_export_of_two_other_cars_is_refused(self):
+        with open(self.zip_path, "wb") as handle:
+            handle.write(export_zip("L1NNSGHA0SB000000"))
+        result = importer.import_zip(
+            self.zip_path, store_path=self.store_path, vin="L1NNSGHA0SB999999",
+            tz=timezone.utc,
+        )
+        self.assertIn("2 cars", result["error"])
+        with store.opened(self.store_path) as conn:
+            for table in ("trips", "charges", "export_samples"):
+                count = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                self.assertEqual(count, 0, table)
+            self.assertIn("2 cars", store.imports_recent(conn)[0]["error"])
+
+    def test_an_export_with_one_other_vin_is_taken_as_this_car(self):
+        # XPENG can mask the VIN of an export.
+        result = importer.import_zip(
+            self.zip_path, store_path=self.store_path, vin="L1NNSGHA0SB999999",
+            tz=timezone.utc,
+        )
+        self.assertEqual((result["trips"], result["charges"]), (1, 1))
 
     def test_a_charge_keeps_its_curve(self):
         importer.import_zip(
