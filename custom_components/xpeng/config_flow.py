@@ -960,11 +960,13 @@ class XPengConfigFlow(ConfigFlow, domain=DOMAIN):
                         raise _TokenImportError(
                             "vin_mismatch", "the pair is for another vehicle"
                         )
-                else:
+                elif self.hass.config_entries.async_entry_for_domain_unique_id(
+                    DOMAIN, vin
+                ):
                     # Before the test: it can spend the refresh token that the
-                    # entry of this car still uses.
-                    await self.async_set_unique_id(vin)
-                    self._abort_if_unique_id_configured()
+                    # entry of this car still uses. The unique id is not set yet:
+                    # a refused form that stays open would block the next flow.
+                    raise AbortFlow("already_configured")
 
                 _import_mqtt_credentials(tokens, tenant)
                 await self.hass.async_add_executor_job(

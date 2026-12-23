@@ -277,6 +277,10 @@ class _Entries:
     def async_get_entry(self, entry_id):
         return self.entries.get(entry_id)
 
+    def async_entry_for_domain_unique_id(self, domain, unique_id):
+        return next((entry for entry in self.async_entries(domain)
+                     if entry.data.get("vin") == unique_id), None)
+
     def async_entries(self, domain=None):
         return [entry for entry in self.entries.values() if entry.domain == domain]
 

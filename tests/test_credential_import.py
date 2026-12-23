@@ -149,6 +149,15 @@ class ImportTests(unittest.IsolatedAsyncioTestCase):
             await self.import_form(hass, None, pair())
         self.mint.assert_not_called()
 
+    async def test_a_refused_first_setup_does_not_reserve_the_car(self):
+        # Home Assistant blocks a second flow while an open one holds the unique id.
+        self.mint.side_effect = errors.LoginExpiredError(12010202)
+        flow = config_flow.XPengConfigFlow()
+        flow.hass, flow.context = rc.Hass(), {}
+        form = await flow.async_step_import_tokens()
+        await flow.async_step_import_tokens(rc.submit(form, pair()))
+        self.assertIsNone(getattr(flow, "unique_id", None))
+
     async def test_a_pair_of_another_car_is_refused_on_every_path(self):
         await self.refused("vin_mismatch", rc.Hass(rc.entry()), **pair(vin=OTHER_VIN))
         await self.refused("vin_mismatch", rc.Hass(rc.entry()), vin=OTHER_VIN, **pair(vin=""))
