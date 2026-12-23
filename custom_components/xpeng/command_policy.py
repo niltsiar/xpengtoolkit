@@ -100,9 +100,7 @@ PRESET_CUSTOM = "custom"
 
 #: Names this bundle has answered to before. ``command_mode`` values written by
 #: an older app (or an older options form) must keep resolving to the *same*
-#: permissions: an unknown preset falls back to FULL, so forgetting an alias
-#: would silently widen someone's ceiling rather than narrow it - the wrong
-#: direction for a permission to fail in.
+#: permissions, and an unknown name resolves to the new-install preset instead.
 PRESET_ALIASES: Mapping[str, str] = {"charging": PRESET_SAFE_PLUS}
 
 #: The order the UI offers them in, narrowest first. ``preset_for`` walks this,
@@ -322,14 +320,14 @@ class CommandPolicy:
 
     @classmethod
     def from_preset(cls, preset: str, allow_wake: bool = True) -> "CommandPolicy":
-        """Build from a preset name; unknown names fall back to FULL.
+        """Build from a preset name; unknown names fall back to Safe Plus.
 
-        Old names are resolved through ``PRESET_ALIASES`` first, so a stored
-        ``charging`` means what it always meant instead of falling through to
-        the FULL fallback.
+        ``custom`` is such a name: it says nothing about the groups, so it must
+        never widen them. Old names are resolved through ``PRESET_ALIASES``
+        first, so ``charging`` means what it always meant.
         """
         preset = PRESET_ALIASES.get(preset, preset)
-        table = PRESETS.get(preset, PRESETS[PRESET_FULL])
+        table = PRESETS.get(preset, PRESETS[PRESET_SAFE_PLUS])
         return cls(groups=normalize_groups(table), allow_wake=allow_wake)
 
     # -- inspection ------------------------------------------------------

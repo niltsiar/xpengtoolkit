@@ -248,7 +248,7 @@ class TestPolicyArithmetic(unittest.TestCase):
         self.assertFalse(p.allows(policy.GROUP_ADVANCED))
 
     def test_the_old_charging_name_still_means_safe_plus(self):
-        """An unknown preset falls back to FULL, so an alias is not cosmetic.
+        """The alias is part of the contract, whatever an unknown name means.
 
         A stored or app-sent `charging` must resolve to the same bundle, not
         silently widen the ceiling to everything.

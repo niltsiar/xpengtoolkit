@@ -1,0 +1,354 @@
+"""Load the real integration package against a small Home Assistant stand-in.
+
+For behavior that crosses modules (a form, the import service, the credential
+loop and the entry). Use it inside an ``ImportIsolation`` block.
+"""
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import importlib
+import sys
+import types
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+VIN = "L1NNSGHA1SB000001"
+DEVICE_ID = "0123456789abcdef0123456789abcdef"
+
+
+class _AutoMeta(type):
+    """``SensorDeviceClass.BATTERY`` answers ``"battery"``."""
+
+    def __getattr__(cls, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return name.lower()
+
+
+def _auto(name):
+    return _AutoMeta(name, (), {
+        "__init__": lambda self, *args, **kwargs: None,
+        "__class_getitem__": classmethod(lambda cls, item: cls),
+    })
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class _Description:
+    key: str
+    translation_key: str | None = None
+    icon: str | None = None
+    device_class: str | None = None
+    state_class: str | None = None
+    native_unit_of_measurement: str | None = None
+    options: list | None = None
+    entity_category: str | None = None
+
+
+class HomeAssistantError(Exception):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args)
+        self.translation_key = kwargs.get("translation_key")
+
+
+class Unauthorized(HomeAssistantError):
+    pass
+
+
+class AbortFlow(Exception):
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class _Flow:
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__()
+
+    def __init__(self):
+        self.context = {}
+
+    def async_show_form(self, **form):
+        return {"type": "form", "errors": {}, **form}
+
+    def async_create_entry(self, **entry):
+        return {"type": "create_entry", **entry}
+
+    def async_abort(self, *, reason):
+        return {"type": "abort", "reason": reason}
+
+    async def async_set_unique_id(self, unique_id):
+        self.unique_id = unique_id
+
+    def _abort_if_unique_id_configured(self):
+        if any(entry.data.get("vin") == self.unique_id
+               for entry in self.hass.config_entries.entries.values()):
+            raise AbortFlow("already_configured")
+
+
+class _Coordinator:
+    __class_getitem__ = classmethod(lambda cls, item: cls)
+
+    def __init__(self, hass=None, *args, **kwargs):
+        self.hass, self.data = hass, None
+
+    def async_add_listener(self, *args):
+        return lambda: None
+
+    def async_set_updated_data(self, data):
+        self.data = data
+
+    def async_update_listeners(self):
+        pass
+
+
+class _Store:
+    def __init__(self, *args, **kwargs):
+        self.data = None
+
+    async def async_load(self):
+        return self.data
+
+    async def async_save(self, data):
+        self.data = data
+
+    def async_delay_save(self, *args):
+        pass
+
+
+#: (domain, issue_id) of every Repairs card that is up.
+ISSUES: set = set()
+
+
+def _call_later(hass, delay, action):
+    timer = (delay, action)
+    hass.timers.append(timer)
+    return lambda: timer in hass.timers and hass.timers.remove(timer)
+
+
+class _Undefined:
+    pass
+
+
+class _Marker:
+    def __init__(self, key, default=_Undefined, description=None):
+        self.key, self.default, self.description = key, default, description or {}
+
+
+class _Schema:
+    def __init__(self, fields, extra=None):
+        self.schema = fields
+
+    def __call__(self, data):
+        """What a step receives: the submitted fields plus the schema defaults."""
+        filled = {
+            marker.key: marker.default() if callable(marker.default) else marker.default
+            for marker in self.schema if marker.default is not _Undefined
+        }
+        return {**filled, **data}
+
+
+_MODULES = {
+    "homeassistant": {},
+    "homeassistant.auth": {},
+    "homeassistant.auth.permissions": {},
+    "homeassistant.auth.permissions.const": {"POLICY_CONTROL": "control"},
+    "homeassistant.components": {},
+    "homeassistant.components.binary_sensor": {
+        "BinarySensorEntityDescription": _Description},
+    "homeassistant.components.button": {},
+    "homeassistant.components.lock": {},
+    "homeassistant.components.number": {},
+    "homeassistant.components.repairs": {"RepairsFlow": _Flow},
+    "homeassistant.components.sensor": {"SensorEntityDescription": _Description},
+    "homeassistant.components.switch": {},
+    "homeassistant.config_entries": {
+        "ConfigFlow": _Flow, "OptionsFlow": _Flow, "SOURCE_REAUTH": "reauth"},
+    "homeassistant.const": {"__version__": "0"},
+    "homeassistant.core": {"callback": lambda function: function},
+    "homeassistant.data_entry_flow": {"AbortFlow": AbortFlow},
+    "homeassistant.exceptions": {
+        "HomeAssistantError": HomeAssistantError,
+        "ServiceValidationError": type("ServiceValidationError", (HomeAssistantError,), {}),
+        "Unauthorized": Unauthorized,
+        "UnknownUser": type("UnknownUser", (Unauthorized,), {}),
+    },
+    "homeassistant.helpers": {},
+    "homeassistant.helpers.config_validation": {},
+    "homeassistant.helpers.device_registry": {},
+    "homeassistant.helpers.dispatcher": {
+        "async_dispatcher_send": lambda hass, signal, *args: hass.signals.append(signal),
+        "async_dispatcher_connect": lambda *args: lambda: None,
+    },
+    "homeassistant.helpers.entity_platform": {},
+    "homeassistant.helpers.entity_registry": {},
+    "homeassistant.helpers.event": {
+        "async_call_later": _call_later,
+        "async_track_time_interval": lambda *args, **kwargs: lambda: None,
+    },
+    "homeassistant.helpers.issue_registry": {
+        "async_create_issue": lambda hass, domain, issue_id, **kwargs: ISSUES.add(
+            (domain, issue_id)),
+        "async_delete_issue": lambda hass, domain, issue_id: ISSUES.discard(
+            (domain, issue_id)),
+    },
+    "homeassistant.helpers.selector": {
+        "SelectSelector": lambda config: config,
+        "SelectSelectorConfig": lambda **config: types.SimpleNamespace(**config),
+    },
+    "homeassistant.helpers.storage": {"Store": _Store},
+    "homeassistant.helpers.update_coordinator": {
+        "DataUpdateCoordinator": _Coordinator, "CoordinatorEntity": _Coordinator},
+    "homeassistant.util": {},
+    "homeassistant.util.dt": {},
+    "voluptuous": {
+        "Schema": _Schema, "Optional": _Marker, "Required": _Marker,
+        "Undefined": _Undefined, "All": lambda *args, **kwargs: args[0]},
+}
+
+
+def install():
+    """Install the stand-ins and return the real ``custom_components.xpeng``."""
+    for name in [name for name in sys.modules if name.startswith("custom_components")]:
+        del sys.modules[name]
+    for name, attributes in _MODULES.items():
+        module = types.ModuleType(name)
+        module.__path__ = []
+        module.__dict__.update(attributes)
+
+        def fallback(attribute, module=module):
+            if attribute.startswith("__"):
+                raise AttributeError(attribute)
+            value = _auto(attribute)
+            setattr(module, attribute, value)
+            return value
+
+        module.__getattr__ = fallback
+        sys.modules[name] = module
+        parent, _, child = name.rpartition(".")
+        if parent:
+            setattr(sys.modules[parent], child, module)
+    sys.modules["voluptuous"].UNDEFINED = _Undefined
+    package = types.ModuleType("custom_components")
+    package.__path__ = [str(ROOT / "custom_components")]
+    sys.modules["custom_components"] = package
+    return importlib.import_module("custom_components.xpeng")
+
+
+class Entry:
+    def __init__(self, data=None, options=None, entry_id="entry-1", domain="xpeng"):
+        self.data, self.options = dict(data or {}), dict(options or {})
+        self.entry_id, self.domain, self.title = entry_id, domain, "XPENG"
+
+    def add_update_listener(self, listener):
+        return lambda: None
+
+    def async_on_unload(self, function):
+        pass
+
+    def async_start_reauth(self, hass):
+        pass
+
+
+class _Entries:
+    def __init__(self, entries):
+        self.entries = {entry.entry_id: entry for entry in entries}
+        self.reloads = []
+        self.flow = types.SimpleNamespace(async_progress=lambda: [])
+
+    def async_get_entry(self, entry_id):
+        return self.entries.get(entry_id)
+
+    def async_entries(self, domain=None):
+        return [entry for entry in self.entries.values() if entry.domain == domain]
+
+    def async_update_entry(self, entry, *, data=None, options=None, **kwargs):
+        entry.data = entry.data if data is None else dict(data)
+        entry.options = entry.options if options is None else dict(options)
+
+    async def async_reload(self, entry_id):
+        self.reloads.append(entry_id)
+
+
+class _Services:
+    def __init__(self):
+        self.handlers = {}
+
+    def has_service(self, domain, service):
+        return service in self.handlers
+
+    def async_register(self, domain, service, handler, **kwargs):
+        self.handlers[service] = handler
+
+    def async_remove(self, domain, service):
+        self.handlers.pop(service, None)
+
+
+class _Bus:
+    def __init__(self):
+        self.listeners = {}
+
+    def async_listen(self, event_type, listener):
+        self.listeners.setdefault(event_type, []).append(listener)
+        return lambda: self.listeners[event_type].remove(listener)
+
+    def async_fire(self, event_type, data=None, **kwargs):
+        for listener in list(self.listeners.get(event_type, [])):
+            listener(types.SimpleNamespace(data=data or {}))
+
+
+class Hass:
+    """Runs executor jobs in real threads, so lock and thread rules are exercised."""
+
+    def __init__(self, *entries, users=()):
+        self.loop = asyncio.get_running_loop()
+        self.config_entries = _Entries(entries)
+        self.services, self.bus = _Services(), _Bus()
+        self.data, self.timers, self.signals, self.tasks = {}, [], [], []
+        self.is_running = True
+        self.states = types.SimpleNamespace(get=lambda entity_id: None)
+        self.config = types.SimpleNamespace(
+            path=lambda *parts: "/".join(parts), components=set())
+        self.users = {user.id: user for user in users}
+        self.auth = types.SimpleNamespace(async_get_user=self._get_user)
+
+    async def _get_user(self, user_id):
+        return self.users.get(user_id)
+
+    async def async_add_executor_job(self, function, *args):
+        return await self.loop.run_in_executor(None, function, *args)
+
+    def async_create_task(self, coroutine, *args, **kwargs):
+        self.tasks.append(self.loop.create_task(coroutine))
+        return self.tasks[-1]
+
+
+def form_fields(form):
+    """The markers of a shown form, by field name."""
+    return {marker.key: marker for marker in form["data_schema"].schema}
+
+
+def submit(form, answers=None):
+    """What Home Assistant hands to the step for this form and these answers."""
+    return form["data_schema"](answers or {})
+
+
+def tenant(device_id=DEVICE_ID):
+    """A tenant as the onboarding tool writes it (the key is synthetic)."""
+    return {"teeId": "tee", "version": 2, "deviceId": device_id,
+            "keys": {"1": "AAECAwQFBgcICQoLDA0ODw=="}}
+
+
+def tokens(vin=VIN, uid="999", access="access-1", **extra):
+    pair = {"accessToken": access, "refreshToken": f"refresh-of-{access}", "uid": uid}
+    if vin:
+        pair["vin"] = vin
+    return {**pair, **extra}
+
+
+def account(uid="999", password="minted", device_id=DEVICE_ID, expires_in=90):
+    import time
+
+    return {"clientId": f"xmart:app:{uid}:{device_id}", "password": password,
+            "serverSsl": "broker.example:8885",
+            "expireTime": int((time.time() + expires_in) * 1000)}

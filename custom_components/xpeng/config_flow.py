@@ -449,7 +449,9 @@ def _command_policy_fields(policy: CommandPolicy | None = None) -> dict[Any, Any
             CONF_COMMAND_MODE, default=current.mode
         ): SelectSelector(
             SelectSelectorConfig(
-                options=_preset_options(),
+                # A form that has no per-group step offers Custom only to an entry
+                # that is on it already, where it means "keep my groups".
+                options=_preset_options(custom=current.mode == PRESET_CUSTOM),
                 mode=SelectSelectorMode.DROPDOWN,
             )
         ),
@@ -530,18 +532,22 @@ def _submitted_option_writes(user_input: Mapping[str, Any] | None) -> dict[str, 
     Only what the form actually carried. An absent field has to mean "leave it
     alone" rather than "apply the new-install default", or a caller posting a
     partial form would silently narrow an existing install - the same mistake as
-    dropping the answer, pointing the other way.
+    dropping the answer, pointing the other way. ``custom`` names no groups, so
+    the stored ones stay.
     """
     user_input = user_input or {}
     writes: dict[str, Any] = {}
-    if CONF_COMMAND_MODE in user_input or CONF_ALLOW_WAKE in user_input:
+    if CONF_COMMAND_MODE in user_input and user_input[CONF_COMMAND_MODE] != PRESET_CUSTOM:
         writes.update(_command_policy_from(user_input).to_options())
+        writes.pop(CONF_ALLOW_WAKE)
+    if CONF_ALLOW_WAKE in user_input:
+        writes[CONF_ALLOW_WAKE] = bool(user_input[CONF_ALLOW_WAKE])
     writes.update(_capacity_write(user_input))
     return writes
 
 
 def _command_policy_from(user_input: Mapping[str, Any] | None) -> CommandPolicy:
-    """The policy a submitted form asked for. Absent means Full access."""
+    """The policy a submitted form asked for. Absent means the new-install preset."""
     user_input = user_input or {}
     return CommandPolicy.from_preset(
         str(user_input.get(CONF_COMMAND_MODE, DEFAULT_COMMAND_MODE)),
@@ -549,7 +555,7 @@ def _command_policy_from(user_input: Mapping[str, Any] | None) -> CommandPolicy:
     )
 
 
-def _preset_options() -> list[dict[str, str]]:
+def _preset_options(custom: bool = True) -> list[dict[str, str]]:
     """Preset choices, with the groups each one includes spelled out.
 
     The label is the whole point of the step: "Safe" means nothing until it
@@ -569,12 +575,13 @@ def _preset_options() -> list[dict[str, str]]:
     options = [
         {"value": preset, "label": labels[preset]} for preset in SELECTABLE_PRESETS
     ]
-    options.append(
-        {
-            "value": PRESET_CUSTOM,
-            "label": "Custom - choose per capability group",
-        }
-    )
+    if custom:
+        options.append(
+            {
+                "value": PRESET_CUSTOM,
+                "label": "Custom - choose per capability group",
+            }
+        )
     return options
 
 
