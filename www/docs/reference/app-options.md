@@ -45,8 +45,8 @@ imports it. If there is no config entry yet it creates one first — see
 | `invalid_poll_interval` | optional integer (seconds) | `300` | How often it asks Home Assistant whether the credentials have already died |
 | `solver_url` | URL | `http://571f4c18-xpeng-slider-solver:8080` | Where the solver app listens; see the table below |
 | `solver_token` | password | empty | The solver's `solver_token`, if you set one |
-| `renew_token` | password | empty | Bearer token that `POST /renew` requires |
-| `notify_on_success` | optional boolean | `true` | Send a persistent notification after each successful renewal; failures still notify after two consecutive attempts |
+| `renew_token` | password | empty | Bearer token that `POST /renew` requires; while it is empty, every `POST /renew` is refused |
+| `notify_on_success` | optional boolean | `true` | Send a persistent notification after each successful renewal; failures still notify after two consecutive attempts, a refused login at once |
 | `pair_dir` | string | `/config/xpeng-secrets` | Where the minted pair is written for Home Assistant to read |
 | `entry_id` | optional string | empty | Target one config entry by id; empty selects the entry whose title ends with the pair's VIN suffix |
 | `command_mode` | optional list | `safe_plus` | What the integration may do to the car, applied when this app creates the config entry: `read_only`, `safe`, `safe_plus`, `full` (`charging` is the old name for `safe_plus`) |
@@ -57,8 +57,9 @@ The renewal app declares no minimum or maximum for `renew_interval` or
 The **2nd car** slot declares the same options and schema. Only two defaults differ —
 `pair_dir` is `/config/xpeng-secrets-2` and the mapped host port is `8091` — and it
 pulls the published `ghcr.io/xpengtoolkit/xpeng-renew` image instead of building its
-own, so both slots always run the same worker. `tests/test_addon_slots.py` keeps the
-two files' versions, options and schema identical.
+own. A first slot with a fourth version number (`0.1.25.1`) is newer than that image;
+the second slot then runs the published version it is based on (`0.1.25`).
+`tests/test_addon_slots.py` keeps the versions, options and schema in step.
 
 `command_mode` is only *applied* when the app creates a config entry - an install
 that already has one keeps whatever the integration is set to, and changing it
@@ -74,10 +75,11 @@ phone app uses. XPENG keeps one active session per account, so a renewal with th
 app's account evicts the app (and vice versa). Share the car to the second
 account from the main account first.
 
-**`renew_token`** — set it. The app listens on port 8090 and holds your account
-password; without a token anyone who can reach that port can trigger a login. The
-automation and `rest_command` examples send it as `Authorization: Bearer
-<renew_token>`, and a wrong or missing token is answered with HTTP `401`.
+**`renew_token`**: needed for `POST /renew`, not for the app's own timer. The app
+listens on port 8090 and holds your account password, so while no token is set it
+answers every `POST /renew` with HTTP `403`. The automation and `rest_command` examples
+send the token as `Authorization: Bearer <renew_token>`, and a wrong or missing token is
+answered with HTTP `401`.
 
 **`device_id`** — worth pinning. A login is bound to a device identity, and an
 identity XPENG has seen before outlasts a freshly generated one (measured: the
@@ -97,7 +99,20 @@ See [Credentials and the pair directory](#credentials-and-the-pair-directory).
 **`renew_interval`** — `6000` s (100 minutes) sits inside the measured ~2 h cap
 with room for one retry. `invalid_poll_interval` covers the case where a session
 dies early: the app notices within a few minutes instead of waiting out the
-interval.
+interval. After a restart the interval counts from the last pair in `pair_dir`, so a
+restart does not delay a renewal; an overdue one runs after about a minute.
+
+**How long it waits after a failure.** A failed login is tried again after 5 minutes,
+and each further failure in a row doubles that, up to 6 hours. When XPENG refuses the
+email or the password, the waits are 1, 2, 4 and then 6 hours, and the app sends a
+notification at the first refusal. "Credentials invalid" does not shorten these waits,
+and it is ignored for 30 minutes after a successful renewal. `POST /renew` always tries
+at once, so an automation that repeats it with a wrong password logs in every time.
+
+**When Home Assistant does not take the pair.** While Home Assistant is down or starting,
+the app keeps the pair and delivers it again every minute, without a login. When Home
+Assistant runs and refuses the pair, the app stops after 5 deliveries and logs in again
+after the wait above. A pair older than an hour gets one delivery.
 
 ### Environment (standalone Docker) {#environment-standalone-docker}
 
@@ -144,26 +159,23 @@ credential problem rather than a permissions one.
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| `POST` | `/renew` | Requires `Authorization: Bearer <renew_token>` when `renew_token` is set. Answers `200` on success, `502` on a failed renewal, `401` for a bad token |
-| `GET` | `/healthz` | Counters, state and the resolved configuration |
+| `POST` | `/renew` | Requires `Authorization: Bearer <renew_token>`. Answers `200` on success, `502` on a failed renewal, `401` for a bad token, `403` while `renew_token` is empty |
+| `GET` | `/healthz` | Counters, state and the resolved configuration. Answers `503` when the app's timer is on but has stopped |
 
-A successful renewal answers with the import result:
+A renewal answers with its outcome:
 
 ```json
 {
   "ok": true,
-  "imported": "{\"changed_states\": [], \"service_response\": {\"entry_id\": \"<entry-id>\", \"vin\": \"<vin>\", \"...\": \"...\"}}",
-  "onboarding": "<onboarding summary>",
+  "at": 1798044670.8,
+  "kind": "renew",
   "ms": 41320
 }
 ```
 
-`imported` is the Home Assistant response body **as text**, capped at 400
-characters by the app, so parse it rather than reading it as a nested object — and
-do not assume the longest identifiers arrived intact. A first run that had to
-create the entry answers
-`{"ok": true, "bootstrapped": "<VIN>", "onboarding": "...", "ms": ...}` instead,
-where `bootstrapped` is the VIN the entry was created with.
+`at` is the end of the attempt in Unix seconds. `kind` is `renew` for a login, or
+`import` when a pair from an earlier login was delivered. A failed renewal adds
+`error`, without the email, VIN, device id and tokens.
 
 Every attempt is also written in full to `<pair_dir>-last-run.log` next to the pair
 directory (`/config/xpeng-secrets-last-run.log` by default, and
@@ -274,8 +286,7 @@ Both apps hold credentials, and both need thinking about:
 * the **solver** holds `solver_token` and, while it runs, a browser that can mint
   credentials for the account it is pointed at.
 
-Set both tokens, keep both apps off the public internet, and remember that
-anything on your LAN that can reach `/renew` can start a login.
+Set both tokens and keep both apps off the public internet.
 
 `pair_dir` deserves the same care:
 
@@ -303,19 +314,23 @@ the resolved configuration (shape shown with illustrative values):
   "failures": 0,
   "consecutive_failures": 0,
   "running": false,
-  "last": { "ok": true, "imported": "{\"changed_states\": [], \"service_response\": {\"vin\": \"<vin>\"}}", "ms": 41320 },
-  "scheduler": { "interval_s": 6000, "next_run_s": 4210, "last_reason": "scheduled" },
-  "configured": { "email": "owner@example.com", "solver_url": "http://571f4c18-xpeng-slider-solver:8080", "pair_dir": "/config/xpeng-secrets", "device_id": "configured", "auth": "bearer" }
+  "pending_import": false,
+  "import_retries": 0,
+  "last": { "ok": true, "at": 1798044670.8, "kind": "renew", "ms": 41320 },
+  "scheduler": { "alive": true, "interval_s": 6000, "next_run_s": 4210, "last_reason": "due" },
+  "configured": { "email": "set", "solver_url": "http://571f4c18-xpeng-slider-solver:8080", "pair_dir": "/config/xpeng-secrets", "device_id": "configured", "auth": "bearer" }
 }
 ```
 
-Note that it echoes the configured account address, so treat the endpoint as
-sensitive even when `renew_token` is set — `renew_token` protects `/renew`, not
-`/healthz`. The solver's answer is smaller: `ok`, `browser`, `uptimeMs`,
+`renew_token` protects `/renew`, not `/healthz`, so this answer holds no account data:
+`email` says only whether the option is set, and an `error` in `last` is shown without
+the email, VIN, device id and tokens. `ok` is `false` and the status is `503` when the
+timer is on but has stopped (`alive` is `false`). The solver's answer is smaller: `ok`, `browser`, `uptimeMs`,
 `solves`, `failures`, `queued`, `auth` and `defaultCaptchaId`.
 
 The renewal app raises a persistent notification after **two consecutive
-failures**, and one after each successful renewal unless `notify_on_success` is
+failures**, one at once when XPENG refuses the email or the password, and one after each
+successful renewal unless `notify_on_success` is
 false - the success card is the repetitive one when the app renews on its own timer.
 Home Assistant 2026.10 no longer exposes persistent notifications as
 `persistent_notification.*` entities, so look in the notifications panel rather

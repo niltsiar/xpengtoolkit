@@ -703,8 +703,7 @@ credentials into"* (HTTP `400`).
 The bootstrap is the **renewal app's** job, and it happens in front of this
 service: on a run with no entry, the app drives the config flow with the pair it
 just minted (start a flow for the `xpeng` handler, then submit the `import_tokens`
-step) and its `POST /renew` answers `{"ok": true, "bootstrapped": "<VIN>", ...}`
-instead of an `imported` result. That call also loads the component and registers
+step). That call also loads the component and registers
 this service, so every later renewal uses `import_credentials` normally. See
 [Unattended renewal](../guide/unattended-renewal) and
 [App options](./app-options).

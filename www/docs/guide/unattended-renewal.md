@@ -52,7 +52,7 @@ add-ons to **apps** in 2026.2; older releases call the same screen the Add-on
 Store.)
 
 The same repository also ships a **second slot** of the renewal app, **XPENG
-credential renewal (2nd car)**: the same worker and the same published image, with
+credential renewal (2nd car)**: the same worker, as the published image, with
 host port `8091` and `pair_dir` `/config/xpeng-secrets-2` as its defaults. Install
 it only when a second car has its own account — see
 [Two cars, two accounts](#two-cars-two-accounts).
@@ -70,7 +70,7 @@ challenge on a host they control, so keep it private and never expose it without
 | Option | Meaning |
 | --- | --- |
 | `email` / `password` | The account this install renews. Use the second, dedicated account, never the one signed into the phone app: XPENG keeps one session per account, so the app logging in evicts this one. |
-| `renew_token` | The secret the automation presents to `POST /renew`. **Set it** — the worker holds your password. |
+| `renew_token` | The secret the automation presents to `POST /renew`. While it is empty, the app refuses every `POST /renew` with `403`. The app's own timer needs no token. |
 | `solver_url` | Where the solver app listens. Defaults to `http://571f4c18-xpeng-slider-solver:8080`, the solver's container hostname as installed from the store. See [below](#if-solver_url-does-not-resolve). |
 | `solver_token` | The solver's `solver_token`, if you set one. |
 | `device_id` | Optional, and worth pinning. Leave it blank and the first renewal's device id is remembered in `/data/device_id.txt` and reused, so the identity at least does not change every two hours. Do not change it on a live install — see [the device identity](#the-device-identity). |
@@ -138,7 +138,9 @@ docker compose up -d
 ```
 
 Image tags are the app versions (`:0.1.23`, ...); `:latest` tracks the newest.
-Building from source still works if you would rather not pull a registry image:
+Building from source still works if you would rather not pull a registry image, or if
+the checkout is newer than the published one. Then set the `image:` of the service in
+`docker-compose.yml` to the name you built:
 
 ```bash
 git clone https://github.com/xpengtoolkit/slider-solver
@@ -261,8 +263,8 @@ Assistant then has one XPENG config entry per account, and the two sessions do n
 evict each other.
 
 Each account needs its own renewal app instance. Installing **XPENG credential
-renewal (2nd car)** from the same repository gives you that: it is the same worker on
-the same published image, with the second instance's defaults already applied — host
+renewal (2nd car)** from the same repository gives you that: it is the same worker, as
+the published image, with the second instance's defaults already applied — host
 port `8091` and `pair_dir` `/config/xpeng-secrets-2`. Give it the second account's
 `email` and `password` and leave `entry_id` empty.
 
@@ -314,7 +316,8 @@ have already gone — so a session that dies early is replaced within a few minu
 
 What an automation adds is **control**: Home Assistant deciding when to renew, rather
 than the app. If you want that, set **`renew_interval: 0`** on the app first, so the two
-are not both renewing.
+are not both renewing, and set **`renew_token`**, because the app refuses a `POST /renew`
+without one.
 
 **Visibility does not need any of it.**
 `sensor.xpeng_<the last six characters of your VIN>_last_renewal` is a timestamp set by
@@ -394,7 +397,8 @@ cap, and the failure state for the case where it did not.
                        - state_attr('input_datetime.xpeng_last_renewal', 'timestamp')) > 6000 }}
       then:
         # Order is the failure policy. A non-2xx answer (the worker returns 502
-        # for a failed renewal, 401 for a bad token) raises, an action error
+        # for a failed renewal, 401 for a bad token, 403 without a configured
+        # one) raises, an action error
         # stops the sequence, and the stamp below is therefore skipped — so a
         # failed renewal is retried on the next trigger instead of being
         # suppressed for a whole interval.
@@ -569,7 +573,7 @@ Then set the blueprint's action to:
 | Credentials valid | `off` for 20 minutes | Covers a renewal (about a minute) and a session being replaced |
 | MQTT connected | `off` for 30 minutes | The broker, not the car: blips while parked are normal |
 | Polling status | `Reconnecting` for 45 minutes | `Parked` is the healthy idle state and stays silent |
-| The renewal app | its persistent notification appears | It posts that after two consecutive failed renewals, so this forwards it |
+| The renewal app | its persistent notification appears | It posts that after two consecutive failed renewals or a refused login, so this forwards it |
 
 Needs **Home Assistant 2026.6** or newer (the per-trigger `note:` fields) and integration
 **0.4.4+**, which is where the health binary sensors arrived. An older install carries

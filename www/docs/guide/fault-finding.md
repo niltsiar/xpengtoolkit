@@ -301,7 +301,7 @@ Read these in order:
    describes the account's login
    attempts, so treat it as sensitive.
 2. **`GET http://<your-ha-host>:8090/healthz`** — renewals, failures and the last
-   outcome, including what `xpeng.import_credentials` returned.
+   error, without the account's data.
 3. **The Home Assistant log** — `homeassistant.components.rest_command` errors name
    the status the renewal app answered with.
 4. **The entity list** — Developer Tools → States. A healthy, quiet install still

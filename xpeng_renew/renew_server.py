@@ -10,14 +10,16 @@ The login code is the toolkit's own, vendored into vendor/ by
 tools/sync_renew_vendor.py - the same code, so a renewal cannot take a different
 path from a manual onboarding.
 
-   POST /renew    run a renewal (bearer renew_token if set)
-   GET  /healthz  counters and the last outcome
+   POST /renew    run a renewal (bearer renew_token; refused while none is set)
+   GET  /healthz  counters and the last outcome; 503 when the scheduler died
 """
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -185,6 +187,11 @@ INVALID_POLL_INTERVAL = _setting_int("invalid_poll_interval", 300)
 #: still notify (after NOTIFY_AFTER consecutive attempts) either way. Default true keeps
 #: the behaviour every existing install had.
 NOTIFY_ON_SUCCESS = _setting_bool("notify_on_success", True)
+#: Why POST /renew answers 403.
+NO_RENEW_TOKEN = (
+    "POST /renew needs a token: set the renew_token option and send it as "
+    "'Authorization: Bearer <renew_token>'"
+)
 CORE_API = _setting("core_api", "http://supervisor/core/api")
 SUPERVISOR_TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
 
@@ -214,6 +221,7 @@ STATE = {
     "schedule_reason": "",
 }
 LOCK = threading.Lock()
+_SCHEDULER_THREAD: threading.Thread | None = None
 #: Resolved once by _credentials_entity(); empty until then.
 _CREDENTIALS_ENTITY: list[str] = []
 
@@ -239,6 +247,50 @@ def _device_id() -> str:
     except FileNotFoundError:
         pass
     return ""
+
+
+_SECRET_PATTERNS = [
+    re.compile(pattern)
+    for pattern in (
+        r"[^\s\"'<>:=,;(]+(?:@|%40)[\w.-]+\.[A-Za-z]{2,}",  # email address
+        r"xmart:app:[\w:.-]+",  # MQTT client id: account uid and device id
+        r"(?i)\buid\W{0,4}\d+",
+        r"(?i)\w*(?:token|password|secret|sdata)s?[\"']?\s*[:=]\s*[\"']?[^\s\"',}]+",
+        r"(?i)\b(?=[A-Z]*\d)(?=\d*[A-Z])[A-HJ-NPR-Z0-9]{17}\b",  # VIN
+        r"(?i)\b[0-9a-f]{16,}\b",  # device id
+        r"(?i)(?=[A-Z]*\d)(?=\d*[A-Z])[A-Z0-9]{20,}",
+        r"(?=[^a-z\s]*[a-z])(?=[^A-Z\s]*[A-Z])(?=[^\d\s]*\d)[\w+=.~-]{20,}",
+        r"(?=[^a-z\s]*[a-z])(?=[^A-Z\s]*[A-Z])(?=[^\d\s]*\d)[A-Za-z0-9+/=]{40,}",
+    )
+]
+
+#: More than any summary keeps; the patterns are slow on very long lines.
+_REDACT_LIMIT = 8000
+
+
+def _redact(text: str) -> str:
+    """``text`` without account data: email, VIN, device id, passwords, tokens.
+
+    /healthz has no auth, and both the tool and Home Assistant quote what they were
+    given in an error. Call it before a text is cut: half a VIN matches no pattern.
+    """
+    for value in (
+        PASSWORD, EMAIL, VIN, _vin_from_pair(PAIR_DIR), DEVICE_ID,
+        SOLVER_TOKEN, RENEW_TOKEN, SUPERVISOR_TOKEN,
+    ):
+        if len(value) >= 4:
+            text = re.sub(re.escape(value), "[redacted]", text, flags=re.I)
+    for pattern in _SECRET_PATTERNS:
+        text = pattern.sub("[redacted]", text)
+    return text
+
+
+def _public(result: dict) -> dict:
+    """What /healthz and POST /renew may show of one attempt."""
+    shown = {key: result[key] for key in ("ok", "at", "kind", "ms") if key in result}
+    if result.get("error"):
+        shown["error"] = _redact(str(result["error"]))
+    return shown
 
 
 def _tail(primary: str, secondary: str = "", lines: int = 4, limit: int = 400) -> str:
@@ -343,7 +395,10 @@ def _mint_pair() -> tuple[bool, str]:
     # 2026-10-10 investigation looking for a request that never arrived.
     if proc.returncode != 0:
         detail = "onboarding failed: " + _tail(
-            proc.stderr, proc.stdout, lines=5, limit=900
+            _redact((proc.stderr or "")[-_REDACT_LIMIT:]),
+            _redact((proc.stdout or "")[-_REDACT_LIMIT:]),
+            lines=5,
+            limit=900,
         )
         if proc.returncode == LOGIN_REFUSED_EXIT:
             raise LoginRefused(detail)
@@ -364,7 +419,7 @@ def _publish_pair() -> str:
 def _error_body(exc: urllib.error.HTTPError) -> str:
     """The start of an HTTP error's body, which can itself be cut short."""
     try:
-        return exc.read().decode(errors="replace")[:400]
+        return _redact(exc.read().decode(errors="replace")[:_REDACT_LIMIT])[:400]
     except Exception as err:  # noqa: BLE001
         return "unreadable answer (%s)" % type(err).__name__
 
@@ -972,6 +1027,12 @@ def _scheduler(tick: float | None = None) -> None:
     """
     if RENEW_INTERVAL <= 0:
         _log("scheduler disabled (renew_interval=0): renewals must be triggered")
+        if not RENEW_TOKEN:
+            _log("[!] nothing can trigger a renewal. " + NO_RENEW_TOKEN)
+            _notify(
+                "XPENG renewal is off",
+                "The timer is off (renew_interval is 0). " + NO_RENEW_TOKEN,
+            )
         return
 
     delay = _first_delay()
@@ -1051,7 +1112,8 @@ def _record_result(result: dict, kind: str = "renew") -> None:
     """Counters and the user-facing notification, for one attempt."""
     if kind == "renew":
         STATE["renewals"] += 1
-    STATE["last"] = {**result, "at": time.time(), "kind": kind}
+    result.update(at=time.time(), kind=kind)
+    STATE["last"] = _public(result)
     if result["ok"]:
         STATE["consecutive_failures"] = 0
         _log("%s ok in %sms" % (kind, result.get("ms")))
@@ -1067,7 +1129,7 @@ def _record_result(result: dict, kind: str = "renew") -> None:
             "XPENG refused the login. Check the email and the password in the "
             "options of the renewal app. The next attempt is in %d minutes. "
             "Reason: %s"
-            % (_next_delay(result) // 60, str(result.get("error"))[:300]),
+            % (_next_delay(result) // 60, _redact(str(result.get("error")))[:300]),
         )
         return
     if STATE["consecutive_failures"] >= NOTIFY_AFTER:
@@ -1147,8 +1209,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         if self.path.rstrip("/") not in ("/healthz", ""):
             return self._json(404, {"ok": False, "error": "GET /healthz"})
-        return self._json(200, {
-            "ok": True,
+        enabled = RENEW_INTERVAL > 0
+        alive = _SCHEDULER_THREAD is not None and _SCHEDULER_THREAD.is_alive()
+        healthy = alive or not enabled
+        return self._json(200 if healthy else 503, {
+            "ok": healthy,
             "uptime_s": int(time.time() - STATE["started_at"]),
             "renewals": STATE["renewals"],
             "failures": STATE["failures"],
@@ -1158,6 +1223,7 @@ class Handler(BaseHTTPRequestHandler):
             "import_retries": STATE["import_retries"],
             "last": STATE["last"],
             "scheduler": {
+                "alive": alive,
                 "interval_s": RENEW_INTERVAL,
                 "next_run_s": max(0, int(STATE["next_run"] - time.monotonic()))
                 if STATE["next_run"]
@@ -1172,14 +1238,18 @@ class Handler(BaseHTTPRequestHandler):
                 **({"solver_url_note": SOLVER_URL_NOTE} if SOLVER_URL_NOTE else {}),
                 "pair_dir": PAIR_DIR,
                 "device_id": "configured" if DEVICE_ID else "remembered/generated",
-                "auth": "bearer" if RENEW_TOKEN else "open",
+                "auth": "bearer" if RENEW_TOKEN else "refused",
             },
         })
 
     def do_POST(self):  # noqa: N802
         if self.path.rstrip("/") != "/renew":
             return self._json(404, {"ok": False, "error": "POST /renew"})
-        if RENEW_TOKEN and self.headers.get("Authorization") != "Bearer " + RENEW_TOKEN:
+        if not RENEW_TOKEN:
+            _log("refused POST /renew: the renew_token option is empty")
+            return self._json(403, {"ok": False, "error": NO_RENEW_TOKEN})
+        sent = (self.headers.get("Authorization") or "").encode("latin-1", "replace")
+        if not hmac.compare_digest(sent, ("Bearer " + RENEW_TOKEN).encode()):
             return self._json(401, {"ok": False, "error": "unauthorised"})
         length = int(self.headers.get("Content-Length") or 0)
         if length:
@@ -1191,7 +1261,7 @@ class Handler(BaseHTTPRequestHandler):
         # session a second time while HA was restarting, and the import failed).
         STATE["next_run"] = time.monotonic() + _next_delay(result)
         _log("manual trigger: next scheduled attempt in %ds" % _next_delay(result))
-        return self._json(200 if result["ok"] else 502, result)
+        return self._json(200 if result["ok"] else 502, _public(result))
 
     def log_message(self, fmt, *args):  # route access logs through our prefix
         _log(fmt % args)
@@ -1205,6 +1275,7 @@ if __name__ == "__main__":
         _log("[!] " + SOLVER_URL_NOTE)
     _log("listening on :%d (email=%s solver=%s auth=%s)"
          % (port, "set" if EMAIL else "<unset>", SOLVER_URL or "<unset>",
-            "bearer" if RENEW_TOKEN else "open"))
-    threading.Thread(target=_scheduler, name="scheduler", daemon=True).start()
+            "bearer" if RENEW_TOKEN else "refused"))
+    _SCHEDULER_THREAD = threading.Thread(target=_scheduler, name="scheduler", daemon=True)
+    _SCHEDULER_THREAD.start()
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
