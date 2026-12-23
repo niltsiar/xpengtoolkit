@@ -52,7 +52,9 @@ segmentation fix repairs history instead of needing a migration.
   otherwise the sampled speed.
 * **A charge** is a run of charging samples, merged across gaps up to fifteen
   minutes. A session under 0.3 kWh is a top-up blip, not a charge. Above 20 kW
-  peak it is marked DC.
+  peak it is marked DC. A parked car whose battery reading rises also counts,
+  because a car read over REST does not send its charge flag. Without a cable the
+  rise must be more than 1 %, which the reading can wobble by itself.
 * **Days** are the household's local days (`hass.config.time_zone`), never UTC: a
   07:00 Sydney commute must not land on the previous day's chart.
 

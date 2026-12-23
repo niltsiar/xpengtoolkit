@@ -537,6 +537,21 @@ class ChargeFromRiseTest(unittest.TestCase):
         self.assertAlmostEqual(charges[0]["energy_kwh"], 22.75, places=2)
 
 
+    def test_a_one_percent_wobble_without_a_cable_is_not_a_charge(self):
+        def rows(*socs, plugged=0):
+            return [dict(parked(i * 900, odo=100.0, soc=soc), plugged=plugged,
+                         range_km=300 + 5 * i) for i, soc in enumerate(socs)]
+
+        def gains(samples):
+            charges, _ = derive.segment_charges(samples, capacity_kwh=87.5)
+            return [(c["soc_start"], c["soc_end"]) for c in charges]
+
+        self.assertEqual(gains(rows(55, 56)), [])
+        self.assertEqual(gains(rows(55, 56, 55, 56)), [])
+        self.assertEqual(gains(rows(55, 56, plugged=1)), [(55, 56)])
+        self.assertEqual(gains(rows(55, 56, 57)), [(55, 57)])
+
+
 class DailyTest(unittest.TestCase):
     def test_days_are_local_not_utc(self):
         sydney = ZoneInfo("Australia/Sydney")
