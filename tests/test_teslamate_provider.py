@@ -238,8 +238,11 @@ if HAVE_AIOHTTP:  # pragma: no branch - the whole suite is skipped without it
             async with self.session.get(self.provider.url + "/healthz") as response:
                 self.assertEqual(response.status, 200)
                 body = await response.json()
+                text = await response.text()
             self.assertTrue(body["ok"])
             self.assertTrue(body["token_required"])
+            # Anyone who reaches the port can read this.
+            self.assertNotIn(snapshot(PARKED_RAW).vin[-6:], text)
 
         # -- product listing ------------------------------------------
 

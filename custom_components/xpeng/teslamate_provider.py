@@ -485,7 +485,6 @@ class TeslaMateProvider:
                 "token_required": bool(self._options.token),
                 "port": self.bound_port,
                 "cars": len(snapshots),
-                "vin_tail": primary.vin[-6:] if primary else None,
                 "state": self._state_for(primary) if primary else None,
                 "data_age_seconds": primary.data_age_seconds if primary else None,
                 "stream_clients": len(self._clients),

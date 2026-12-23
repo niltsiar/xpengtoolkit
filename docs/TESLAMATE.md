@@ -61,8 +61,8 @@ Check it from the machine running TeslaMate:
 curl http://<HA-host>:8200/healthz
 ```
 
-A JSON body with `"ok": true` and the car's VIN tail means the port is reachable.
-The health endpoint needs no token; every other endpoint does.
+A JSON body with `"ok": true` means the port is reachable. The health endpoint
+needs no token, so it does not name the car; every other endpoint needs one.
 
 ## Point TeslaMate at it
 
