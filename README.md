@@ -185,8 +185,8 @@ and put the value back, which is what made the battery sensor flip between two
 values every `parked_scan_interval`.
 
 The widget read also runs on its own timer: while the push stream has carried no
-energy data for 2 minutes, only the widget is fetched every `rest_scan_interval`
-(every 60 seconds while motion is suspected, see below). Its odometer is checked for
+energy data for 2 minutes, only the widget is fetched every `rest_scan_interval`,
+2 minutes at most (every 60 seconds while motion is suspected, see below). Its odometer is checked for
 motion evidence at once; the merge into the held state still waits for 5 minutes
 without energy data. The heavy REST poll slows to the parked interval, but a car
 that starts driving while the fan-out is wedged is noticed within minutes.
@@ -199,7 +199,12 @@ car is doing:
 | Car state | What the integration sends |
 |---|---|
 | Charging, or driving | A force-upload request every `scan_interval` (default 60s) while the last energy data is under 15 minutes old. The car is already awake, so this is not a wake-up - and it is necessary, because the cloud's push fan-out stalls often enough to matter. After 15 minutes without data the integration asks passively until data returns, so a missed unplug or stop cannot leave a parked car in a force-upload loop. |
+| Awake but quiet: switched on, climate on, or unlocked in the last 10 minutes | A force-upload about once a minute, or every 20 seconds while the car is on and in P, so that a drive shows early. It starts only when the car itself sent something in the last 15 minutes. It stops after 2 requests without an answer, or after 60 minutes. |
+| Battery gains charge, but no pushed state says so | One force-upload per 10 minutes at most, 24 a day, and only when the widget `timer` shows that the car reported in the last 6 minutes. |
 | Parked and idle | One *passive* query per `parked_scan_interval` (default 1 hour). A sleeping car answers that with a small stub without waking. |
+
+When 3 force-uploads in a row get no state from the car, the periodic query goes
+back to passive until the car sends one.
 
 A parked car is **never** force-woken on a schedule. The only force-uploads sent
 to a possibly-sleeping car are a single one on a genuine Home Assistant restart,
@@ -279,12 +284,13 @@ minutes without meaningful data while the REST odometer advanced 67 km.
 
 Every force-upload is logged as `Force upload: reason=<reason> sent=<bool>
 today=<count>`, with reason `cold_start`, `stall`, `cloud_stall`, `motion`,
-`parked_lock`, `active` or `user` (the `Wake vehicle` button, and the follow-up
+`parked_lock`, `active`, `car_on`, `charge_evidence` or `user` (the `Wake vehicle` button, and the follow-up
 refresh of the sentinel switch and the lock). A `cloud_stall` shares the two
 parked wakes a day; while the car is charging or a charging hint is active, it has
 its own cap of 4 a day, and it still counts toward the parked wakes. The
 polling status sensor reports `force_uploads_today`, `parked_wakes_today`,
 `motion_arms_today`, `parked_lock_uploads_today`, `cloud_stall_uploads_today`,
+`car_on_uploads_today`, `charge_evidence_uploads_today`,
 `last_force_upload_reason`, `last_force_upload_at`, `last_motion_evidence_at` and
 `last_motion_evidence`. A
 refused force-upload is logged at WARNING with its cause (`cap`, `can_wake` or

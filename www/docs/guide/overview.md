@@ -67,6 +67,8 @@ is doing:
 | Car state | What the integration sends |
 | --- | --- |
 | Charging, or driving | A force-upload request every `scan_interval` (default 60 s) while the last energy data is under 15 minutes old, else a passive query. The car is already awake, so this is not a wake-up - and it is necessary, because the cloud's push fan-out stalls often enough to matter. |
+| Awake but quiet: switched on, climate on, or unlocked in the last 10 minutes | A force-upload about once a minute, or every 20 seconds while the car is on and in P. Only when the car itself sent something in the last 15 minutes; it stops after 2 requests without an answer, or after 60 minutes. |
+| Battery gains charge, but no pushed state says so | One force-upload per 10 minutes at most, 24 a day, and only when the widget shows that the car reported in the last 6 minutes. |
 | Parked and idle | One *passive* query per `parked_scan_interval` (default 1 hour). A sleeping car answers that with a small stub without waking. |
 
 A parked car is **never** force-woken on a schedule. The only force-uploads sent
@@ -102,7 +104,8 @@ The timing defaults, all options on the integration under
 | Certificate directory (`cert_dir`) | `/config/custom_components/xpeng/certs` | where the three mTLS files live |
 
 While the push stream has been silent past the five-minute gate, the integration
-also reads just the REST widget on the `rest_scan_interval` cadence (0.6.38).
+also reads just the REST widget on the `rest_scan_interval` cadence, every 2
+minutes at least.
 That is a cloud read, it does not wake the car, and it is what bounds how long a
 car that starts driving while the fan-out is wedged can stay unnoticed: minutes
 rather than the next hourly poll.

@@ -20,8 +20,9 @@ from homeassistant.helpers.event import (
     async_track_time_interval,
 )
 
-from . import poll_status
+from . import activity as activity_states, poll_status
 from .charge_port import charge_port_state_for
+from .drive_evidence import vehicle_mode
 from .const import (
     DOMAIN,
     G6_REVERSE_SHIFT_CODE,
@@ -89,12 +90,24 @@ async def async_setup_entry(
     charge_port_description = next(
         (d for d in SENSOR_DESCRIPTIONS if d.key == "slow_charge_port"), None
     )
+    # Vehicle mode is checked against the gear block, which the plain
+    # `value_fn` cannot see either; it gets its own entity class below.
     entities: list[SensorEntity] = [
         XPengSensor(coordinator, description, tyre_pressure_unit)
         for description in SENSOR_DESCRIPTIONS
         if description.key != "slow_charge_port"
+        and description.key != "vehicle_mode"
         and include_legacy_entity(entry, policy, "sensor", description.key)
     ]
+    vehicle_mode_description = next(
+        (d for d in SENSOR_DESCRIPTIONS if d.key == "vehicle_mode"), None
+    )
+    if vehicle_mode_description is not None and include_legacy_entity(
+        entry, policy, "sensor", vehicle_mode_description.key
+    ):
+        entities.append(
+            XPengVehicleModeSensor(coordinator, vehicle_mode_description)
+        )
     if charge_port_description is not None and include_legacy_entity(
         entry, policy, "sensor", charge_port_description.key
     ):
@@ -109,6 +122,7 @@ async def async_setup_entry(
     entities.append(XPengLastUpdateSensor(coordinator))
     entities.append(XPengLastDataUpdateSensor(coordinator))
     entities.append(XPengPollingStatusSensor(coordinator))
+    entities.append(XPengActivitySensor(coordinator))
     entities.append(XPengNextPollSensor(coordinator))
     entities.append(XPengXosVersionSensor(coordinator))
     entities.append(XPengMqttListenerSensor(coordinator))
@@ -227,6 +241,22 @@ class XPengChargePortSensor(XPengSensor):
             self.entity_description.device_class == SensorDeviceClass.ENUM
             and value not in (self.entity_description.options or ())
         ):
+            return None
+        return value
+
+
+class XPengVehicleModeSensor(XPengSensor):
+    """Vehicle mode, corrected by the gear the car reported last.
+
+    ``ext.vehicleMode`` only comes with a full state, and the partials a car
+    sends while driving are merged onto the last one, so on its own the sensor
+    kept the mode from before the drive. See ``drive_evidence.vehicle_mode``.
+    """
+
+    @property
+    def native_value(self) -> Any:
+        value = vehicle_mode(self.coordinator.data)
+        if value not in (self.entity_description.options or ()):
             return None
         return value
 
@@ -495,6 +525,53 @@ class XPengPolledSensor(XPengEntity, SensorEntity):
         return True
 
 
+class XPengActivitySensor(XPengPolledSensor):
+    """What the car is doing, as one state, with the reason it got there.
+
+    Issue #51, step 1: the activity state runs next to the existing views and
+    drives nothing yet. Polled, because time alone moves it (a car that went
+    quiet falls asleep without any message saying so).
+    """
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "vehicle_activity"
+    _attr_icon = "mdi:car-clock"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = list(activity_states.STATES)
+
+    def __init__(self, coordinator: XPengDataCoordinator) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"xpeng_{self._vin}_vehicle_activity"
+
+    def _tracker(self) -> Any:
+        return getattr(self.coordinator, "activity", None)
+
+    @property
+    def native_value(self) -> str | None:
+        tracker = self._tracker()
+        return tracker.state if tracker is not None else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        tracker = self._tracker()
+        if tracker is None:
+            return {}
+        return {
+            "reason": tracker.reason,
+            "reason_code": tracker.code,
+            "since": (
+                datetime.fromtimestamp(tracker.since, tz=timezone.utc).isoformat()
+                if tracker.since else None
+            ),
+            "previous": tracker.previous,
+            "unanswered_force_uploads": tracker.unanswered(time.time()),
+            "differs_from_current_views": list(
+                getattr(self.coordinator, "activity_divergence", []) or []
+            ),
+        }
+
+
 class XPengPollingStatusSensor(XPengPolledSensor):
     """What the integration is doing right now.
 
@@ -608,6 +685,10 @@ class XPengPollingStatusSensor(XPengPolledSensor):
         attrs["motion_arms_today"] = int(status.get("motion_arms_today") or 0)
         attrs["parked_lock_uploads_today"] = int(
             status.get("parked_lock_uploads_today") or 0
+        )
+        attrs["car_on_uploads_today"] = int(status.get("car_on_uploads_today") or 0)
+        attrs["charge_evidence_uploads_today"] = int(
+            status.get("charge_evidence_uploads_today") or 0
         )
         attrs["cloud_stall_uploads_today"] = int(
             status.get("cloud_stall_uploads_today") or 0

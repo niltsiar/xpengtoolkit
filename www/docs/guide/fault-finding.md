@@ -106,7 +106,7 @@ counts as motion evidence: an odometer ahead of the last accepted push, or a
 drive/gear state that is not P, lets the watchdog spend its one bounded
 force-upload (one per 5 minutes, 24 a day, one per episode of motion) instead of waiting
 out the 12-hour sleeping-car budget. Since **0.6.38** the widget alone is polled
-every `rest_scan_interval` while the stream is silent, so that evidence arrives
+every `rest_scan_interval` (every 2 minutes at least) while the stream is silent, so that evidence arrives
 within a few minutes instead of at the next hourly REST poll — the 2026-10-27
 capture showed detections 6–9 minutes after set-off only because the hourly
 poll's phase happened to land there, with a worst case of about an hour. A

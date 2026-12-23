@@ -19,16 +19,25 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from . import poll_status
+from .activity import (
+    ActivityTracker,
+    divergences,
+    facts_from_state,
+    legacy_charging_code,
+    legacy_moving_code,
+)
 from .charge_guard import with_previous_charge
 from .charge_port import charge_cable_attached
 from .command_policy import CommandPolicy, default_policy
 from .const import DOMAIN
 from .door_guard import widget_door_overlay
 from .drive_evidence import (
+    WIDGET_AWAKE_MAX_AGE_SECONDS,
     FixTracker,
     odometer_advanced,
     rest_motion_evidence,
     view as drive_view,
+    widget_timer_age,
     with_previous_fix,
 )
 from .energy_guard import (
@@ -163,6 +172,12 @@ class XPengDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # as a fresh reading to the REST-merge and staleness logic, and a 60s
         # tick would wake every entity for a number none of them use.
         self.poll_status: dict[str, Any] = {}
+        #: What the car is doing, as one explicit state (issue #51, step 1).
+        #: Shadow only: evaluated next to vehicle_parked / is_charging /
+        #: motion_evidence_recent, shown on a diagnostic sensor, and logged
+        #: where they disagree. Nothing reads it to decide anything yet.
+        self.activity = ActivityTracker()
+        self.activity_divergence: list[str] = []
         self._last_full_data: dict[str, Any] | None = None
         #: Set by the integration to the MQTT client's ``adopt_state``. The REST
         #: fallback merge is the fresher value while the push stream is wedged,
@@ -187,6 +202,29 @@ class XPengDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # restart, and read by the last-renewal sensor.
         self.last_renewal: datetime | None = None
         self.last_data_timestamp: datetime | None = None
+        #: The last accepted MQTT frame as a *frame* rather than as state: when it
+        #: arrived, what shape it had, how big it was, and the vehicle mode it
+        #: carried. The parked-drain analysis reads these to tell a wake (a full
+        #: state after a quiet gap) from the chatter of a car that is already
+        #: awake. ``frame_seq`` lets a listener tell a fresh frame from a second
+        #: notification for the same one.
+        self.frame_seq: int = 0
+        #: Whether the last accepted frame carried its own drive block; the
+        #: local recorder clears the inherited drive fields when it did not.
+        self.last_frame_has_drive_data: bool = True
+        self.last_frame_at: float | None = None
+        self.last_frame_kind: str | None = None
+        self.last_frame_bytes: int | None = None
+        self.last_frame_mode: float | None = None
+        #: When the last *full* state arrived. Kept apart from last_frame_at
+        #: because partials arrive between full states (a sleeping car answers a
+        #: query with one every 15 minutes), and the park analysis measures the
+        #: quiet gap from the last full state.
+        self.last_full_at: float | None = None
+        #: When a query was last answered with a stub. A sleeping car gives one,
+        #: so a full state after it is a wake even if little time passed.
+        self.last_stub_at: float | None = None
+        self.last_frame_since_stub: float | None = None
         # Distinct from last_data_timestamp: only bumped when a message
         # actually carried fresh charge/odometer data, not just any MQTT
         # traffic (partial pings for door/window/ext must not mask staleness
@@ -243,6 +281,16 @@ class XPengDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         #: The last widget read was answered with an expired-login code while a
         #: motion episode was open; cleared by the next good read.
         self.widget_token_expired: bool = False
+        #: When the REST-fallback widget merge was last adopted. Not
+        #: ``last_data_timestamp``: that clock stays MQTT-only on purpose (the
+        #: silence watchdog reads it), but the local recorder needs to know a
+        #: merge is fresh even after a day of a silent push fanout (#54).
+        self.last_rest_merge_at: float = 0.0
+        #: When a widget read last proved the car awake: its own ``timer`` was at
+        #: most ``WIDGET_AWAKE_MAX_AGE_SECONDS`` old.
+        self.widget_awake_at: float = 0.0
+        #: Set by the integration: asks a car that gains charge for a full state.
+        self.on_charge_evidence: Callable[[], None] | None = None
         #: The last position that was actually a GPS fix, and how old it is.
         #: ``interval.drive.coordValid`` says whether a frame's coordinates are a
         #: current fix or the car's last known position; see drive_evidence.py.
@@ -357,6 +405,12 @@ class XPengDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._parked_ref_soc: float | None = None
         self._parked_ref_time: datetime | None = None
         self._widget_soc_logged: bool = False
+        #: Last SOC and range the REST widget reported, and when: a rise while
+        #: the car is not known to be charging is evidence that it is.
+        self._last_widget_soc: float | None = None
+        self._last_widget_soc_at: float = 0.0
+        self._last_widget_range: float | None = None
+        self._last_widget_range_at: float = 0.0
         # Accumulators for the current local day.
         _today = datetime.now().date()
         self.parked_consumption_day: date | None = _today
@@ -397,6 +451,10 @@ class XPengDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # a snapshot older than the one this install already knew about.
         self.max_odometer = odometer_from_state(data)
         self.state_is_restored = True
+        try:
+            self.activity.restore(self._activity_facts(data))
+        except Exception:  # noqa: BLE001 - a diagnostic must not break setup
+            _LOGGER.debug("Activity restore failed", exc_info=True)
         ts = stored.get("ts")
         if ts:
             try:
@@ -509,8 +567,19 @@ class XPengDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         has_fresh_energy_data = data.pop("has_fresh_energy_data", False)
         has_door_data = data.pop("has_door_data", False)
         has_window_data = data.pop("has_window_data", False)
-        has_drive_data = data.pop("has_drive_data", False)
         has_interval_drive_data = data.pop("has_interval_drive_data", False)
+        # Frame facts, not state: popped here so they never reach the persisted
+        # state or the MQTT client's partial-merge baseline.
+        frame_kind = data.pop("frame_kind", None)
+        frame_bytes = data.pop("frame_bytes", None)
+        frame_mode = data.pop("frame_mode", None)
+        # Absent means the frame is treated as carrying a drive block; MQTT
+        # partials without their own drive block send False.
+        has_drive_data = data.pop("has_drive_data", True)
+        # For the local recorder: a sample of this frame may carry speed/gear
+        # only when the frame itself (or a state it replaced) reported them
+        # (#54). A partial without a drive block has nothing to say about them.
+        self.last_frame_has_drive_data = has_drive_data
         # Held before anything below replaces it: whether this frame moved an
         # energy value is decided against the state it is replacing.
         previous = self._last_full_data
@@ -546,6 +615,28 @@ class XPengDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # downstream - parked drain, TeslaMate, the recorder - ever sees the -1.
         data = with_previous_charge(data, self._last_full_data)
         self._last_full_data = data
+        frame_now = time.time()
+        stub_at = getattr(self, "last_stub_at", None)
+        self.last_frame_since_stub = (
+            (frame_now - stub_at) if stub_at else None
+        )
+        # Only a full state spends the stub. A wake arrives as a short ack
+        # (partial) about a second before the full state; clearing the marker on
+        # that ack would throw away the proof that the car was asleep until now.
+        if frame_kind == "full":
+            self.last_stub_at = None
+        # getattr: test doubles build the coordinator with object.__new__ and
+        # never run __init__.
+        self.frame_seq = int(getattr(self, "frame_seq", 0) or 0) + 1
+        self.last_frame_at = frame_now
+        self.last_frame_kind = frame_kind
+        if frame_kind == "full":
+            self.last_full_at = frame_now
+        try:
+            self.last_frame_bytes = int(frame_bytes) if frame_bytes is not None else None
+        except (TypeError, ValueError):
+            self.last_frame_bytes = None
+        self.last_frame_mode = frame_mode
         self.last_data_timestamp = datetime.now(timezone.utc)
         fixed_at = self.last_data_timestamp.timestamp() if has_interval_drive_data else None
         self.gps_fix.observe(data, fixed_at)
@@ -553,7 +644,8 @@ class XPengDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # before the entities are notified, so a transition is logged with the
         # evidence that caused it (issue #3 diagnostics).
         self.note_drive_evidence(data, has_drive_data, has_interval_drive_data)
-        if odometer_advanced(previous, data):
+        advanced = odometer_advanced(previous, data)
+        if advanced:
             # Issue #35: the odometer moved, so the car is moving - whatever the
             # drive block, which may be hours old, still claims. Set after
             # note_drive_evidence so a "P" in that stale block cannot clear it.
@@ -574,12 +666,23 @@ class XPengDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if has_window_data:
             self.window_data_timestamp = self.last_data_timestamp
         self.state_is_restored = False
+        try:
+            self.activity.observe_frame(
+                frame_now,
+                frame_kind,
+                self._activity_facts(
+                    data, drive_reported=has_drive_data, odometer_advanced=advanced
+                ),
+            )
+        except Exception:  # noqa: BLE001 - a diagnostic must not break ingest
+            _LOGGER.debug("Activity frame observation failed", exc_info=True)
         # Update the parked-drain estimate before notifying entities (reads the
         # freshly-set _last_full_data via vehicle_parked / is_charging).
         self._update_parked_consumption(data)
         # async_set_updated_data notifies all listening entities
         self.async_set_updated_data(data)
         self._persist_state()
+        self.update_activity(frame_now)
         _LOGGER.debug("Coordinator updated with fresh vehicle data")
         return True
 
@@ -603,6 +706,93 @@ class XPengDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
         except (TypeError, ValueError):
             self.last_renewal = None
+
+    def note_stub_answer(self) -> None:
+        """Record that the car answered a query with nothing new (asleep)."""
+        self.last_stub_at = time.time()
+
+    # ------------------------------------------------------------------
+    # Vehicle activity (issue #51, step 1: shadow only)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _activity_facts(
+        data: Any, drive_reported: bool = True, odometer_advanced: bool = False
+    ):
+        return facts_from_state(
+            data,
+            drive_view=drive_view,
+            is_charging=state_is_charging,
+            drive_reported=drive_reported,
+            odometer_advanced=odometer_advanced,
+        )
+
+    @callback
+    def note_activity_stub(self) -> None:
+        """A request was answered with a stub. Event loop only."""
+        self.activity.observe_stub(time.time())
+        self.update_activity()
+
+    @callback
+    def note_activity_request(self, force: bool) -> None:
+        """A state request was sent. Event loop only."""
+        self.activity.observe_request(time.time(), force)
+        self.update_activity()
+
+    @callback
+    def update_activity(self, now: float | None = None) -> None:
+        """Re-derive the activity state; log a change, and a disagreement.
+
+        Never raises: this runs inside ingest and the timers, and is only a
+        diagnostic until the views are moved onto it.
+        """
+        try:
+            now = time.time() if now is None else now
+            tracker = self.activity
+            change = tracker.evaluate(now)
+            if change is not None:
+                _LOGGER.info(
+                    "Activity: %s -> %s (%s: %s)",
+                    change.previous or "unknown",
+                    change.state or "unknown",
+                    change.code,
+                    change.reason,
+                )
+            parked = self.vehicle_parked
+            moving = parked is False or self.motion_evidence_recent()
+            charging = self.is_charging
+            found = divergences(
+                tracker.state,
+                legacy_moving=moving,
+                legacy_charging=charging,
+                code=tracker.code,
+                legacy_moving_code=legacy_moving_code(
+                    moving=moving,
+                    vehicle_parked=parked,
+                    last_motion_at=self.last_motion_at,
+                    last_odometer_advance_at=self.last_odometer_advance_at,
+                ),
+                legacy_charging_code=legacy_charging_code(
+                    charging, self._last_full_data
+                ),
+            )
+            if found != self.activity_divergence:
+                if found:
+                    _LOGGER.info(
+                        "Activity differs from the current views: %s "
+                        "(activity %s since %.0fs: %s)",
+                        "; ".join(found),
+                        tracker.state,
+                        now - tracker.since,
+                        tracker.reason,
+                    )
+                elif self.activity_divergence:
+                    _LOGGER.info(
+                        "Activity agrees with the current views again (%s)",
+                        tracker.state,
+                    )
+                self.activity_divergence = found
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("Activity update failed", exc_info=True)
 
     def set_poll_status(self, **fields: Any) -> None:
         """Record what the pollers are doing.
@@ -715,6 +905,24 @@ class XPengDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         charge = widget.get("charge") if isinstance(widget.get("charge"), dict) else {}
         try:
+            door = widget.get("door") if isinstance(widget.get("door"), dict) else {}
+            hvac = widget.get("hvac") if isinstance(widget.get("hvac"), dict) else {}
+            lock = door.get("driver_door_lock_st")
+            hvac_on = hvac.get("hvac_on")
+            try:
+                widget_soc: float | None = float(charge.get("battery_soc"))
+            except (TypeError, ValueError):
+                widget_soc = None
+            self.activity.observe_widget(
+                time.time(),
+                soc=widget_soc if widget_soc is not None and widget_soc >= 0 else None,
+                locked=None if lock in (None, -1) else lock != 0,
+                hvac_on=None if hvac_on in (None, -1) else hvac_on == 1,
+            )
+            self.update_activity()
+        except Exception:  # noqa: BLE001 - a diagnostic must not break the poll
+            pass
+        try:
             soc: float | None = float(charge.get("battery_soc"))
         except (TypeError, ValueError):
             soc = None
@@ -725,14 +933,86 @@ class XPengDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 charge.get("battery_soc"),
                 sorted(charge.keys()),
             )
-        if soc is None:
-            return
         # Respect an explicit "driving" signal from the last real MQTT state;
         # otherwise treat the sample as parked.
         parked = False if self.vehicle_parked is False else True
+        timer_age = widget_timer_age(widget, time.time())
+        awake = timer_age is not None and timer_age <= WIDGET_AWAKE_MAX_AGE_SECONDS
+        if awake:
+            self.widget_awake_at = time.time()
+        evidence = self._widget_range_rise(widget)
+        if soc is not None:
+            # Compare with the newest SOC known, the car's own full state
+            # included, not only the previous widget sample: that may be hours
+            # old while the push stream was live.
+            previous = self._last_widget_soc
+            held_at = self.last_energy_data_timestamp
+            held_at = held_at.timestamp() if held_at is not None else 0.0
+            if held_at > self._last_widget_soc_at:
+                try:
+                    previous = float(
+                        self._last_full_data["msg_content"]["instant"]["charge"][
+                            "battery_soc"
+                        ]
+                    )
+                except (KeyError, TypeError, ValueError):
+                    pass
+            self._last_widget_soc, self._last_widget_soc_at = soc, time.time()
+            if previous is not None and soc > previous:
+                evidence = f"battery {previous:.0f}% -> {soc:.0f}%"
+        if evidence and awake and parked and not self.is_charging:
+            # A parked car does not gain charge by itself, and a charging car
+            # often pushes nothing when the session starts: the widget is then
+            # the only sign of it. The car is awake while it charges, so
+            # asking it for a full state wakes nothing. A widget with an old or
+            # no ``timer`` proves neither: a cloud snapshot from before the last
+            # drive holds a higher SOC than the car.
+            _LOGGER.info(
+                "REST widget shows the battery gaining charge (%s) while the "
+                "car is not known to be charging — asking for a full state",
+                evidence,
+            )
+            if self.on_charge_evidence is not None:
+                try:
+                    self.on_charge_evidence()
+                except Exception:  # noqa: BLE001
+                    _LOGGER.debug("Charge-evidence callback failed", exc_info=True)
+        if soc is None:
+            return
         self._accumulate_parked_soc(
             soc, parked=parked, charging=False, source="widget"
         )
+
+    # Range is reported to the km, about five times finer than SOC to the
+    # percent, so a charge shows in it minutes before the SOC ticks over.
+    # Only a small step between two close samples counts: a car that wakes
+    # after parking recalculates its range by 5-40 km at once.
+    WIDGET_RANGE_MAX_STEP_KM = 3.0
+    WIDGET_RANGE_MAX_GAP_SECONDS = 600.0
+
+    def _widget_range_rise(self, widget: dict[str, Any]) -> str | None:
+        """A small range gain since the previous widget sample, described, or None."""
+        odometer = widget.get("odometer")
+        try:
+            rng = float(odometer.get("avalible_driving_distance"))
+        except (AttributeError, TypeError, ValueError):
+            return None
+        now = time.time()
+        previous, previous_at = self._last_widget_range, self._last_widget_range_at
+        self._last_widget_range, self._last_widget_range_at = rng, now
+        held_at = self.last_energy_data_timestamp
+        held_at = held_at.timestamp() if held_at is not None else 0.0
+        if (
+            previous is None
+            or now - previous_at > self.WIDGET_RANGE_MAX_GAP_SECONDS
+            # The car's own full state came in between: the widget's rounded
+            # figure is not comparable with it, so start again from here.
+            or held_at > previous_at
+        ):
+            return None
+        if 0 < rng - previous <= self.WIDGET_RANGE_MAX_STEP_KM:
+            return f"range {previous:.0f} -> {rng:.0f} km"
+        return None
 
     def _accumulate_parked_soc(
         self,
@@ -1089,6 +1369,13 @@ class XPengDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if moving:
             self.last_motion_at = self.last_motion_evidence_at = time.time()
             self.last_motion_evidence = motion_reason
+            try:
+                self.activity.observe_widget(
+                    self.last_motion_at, moving=True, motion_reason=motion_reason
+                )
+                self.update_activity()
+            except Exception:  # noqa: BLE001 - a diagnostic must not break the merge
+                _LOGGER.debug("Activity widget observation failed", exc_info=True)
             _LOGGER.info(
                 "REST fallback shows the car moving (%s) - arming the "
                 "bounded motion escalation",
@@ -1261,6 +1548,7 @@ class XPengDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # attribute reports).
         # The widget is usable again; the cloud-stall evidence is spent.
         self.last_widget_behind_at = 0.0
+        self.last_rest_merge_at = time.time()
         if door_overlay:
             self.door_data_timestamp = now
         # Teach the MQTT client's partial-merge baseline what the merge just

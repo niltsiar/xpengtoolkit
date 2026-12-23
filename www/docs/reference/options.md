@@ -168,6 +168,7 @@ The REST poll follows the car's state: this interval while active/driving,
 Since **0.6.38** this interval also paces the **widget-only fallback poll**. When
 the last energy-carrying MQTT frame is older than the five-minute merge gate, the
 integration reads just `/biz/v5/widget/vehicle/state` every `rest_scan_interval`,
+but at least every **120 s** (a higher value does not slow this read down),
 instead of waiting for the heavy REST poll's parked cadence. That is what makes
 the fallback's motion evidence arrive within minutes: before it, a car that
 started driving right after the hourly REST poll was invisible for up to an hour
@@ -554,13 +555,16 @@ have a source, and so "what wakes my car?" has one answer in one place.
 | Minimum gap between force-upload escalations justified by motion (the last state said the car was moving, so it cannot be woken) | `300 s` (5 min), one per episode of motion, and 24 a day |
 | Delay from the driver lock changing to locked to the `parked_lock` force-upload | `180 s` (3 min), 8 a day |
 | Wait for a state the car sent after the `parked_lock` force-upload was due, after the one passive query sent at that moment (only while the MQTT client is connected); then the upload is dropped | `parked_scan_interval` + `300 s` |
+| Force-upload while the car is awake but quiet (switched on, climate on, or unlocked in the last 10 min) and sent something in the last 15 min | about every `60 s`, every `20 s` while on and in P; stops after 2 requests without an answer or after 60 min |
+| Minimum gap between force-uploads because the battery gains charge while no pushed state says so (only when the car reported in the last 6 min) | `600 s` (10 min), 24 a day |
+| Force-uploads in a row without a state from the car, before the periodic query goes back to passive | `3` |
 | Quiet CONNECT grace after a session takeover (a renewal login) | `300 s` |
 | Settle window after the integration's own reconnect | `120 s` |
 | Settle retry delays | `10 s`, `20 s` |
 | Mint-on-demand expiry margin | `15 s` |
 
 **No configurable timer wakes the car.** The periodic MQTT queries are passive
-unless the car is already charging or driving. A sleeping car is only ever woken
+unless the car is already awake (charging, driving, switched on, or just used). A sleeping car is only ever woken
 by one of three actions, all gated by `allow_wake`: the cold-start snapshot on a
 Home Assistant start, the 30-minute silence escalation (capped at one per 12 h),
 and an explicit press of `button.xpeng_<vehicle>_wake_vehicle`. `allow_wake` also

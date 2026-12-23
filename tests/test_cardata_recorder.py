@@ -15,6 +15,7 @@ import importlib.util
 import pathlib
 import sys
 import tempfile
+import time
 import types
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -63,31 +64,58 @@ class FakeCoordinator:
         self.data = {}
         self.last_data_timestamp = None
         self._listeners = []
+        # Frame facts, as the real coordinator stamps them in set_vehicle_data.
+        # ``kind=None`` means the push is a notification without a new frame
+        # (the REST fallback merge), which is what the other tests exercise.
+        self.frame_seq = 0
+        self.last_frame_at = None
+        self.last_frame_kind = None
+        self.last_frame_bytes = None
+        self.last_frame_mode = None
+        self.last_frame_since_stub = None
+        self.last_full_at = None
+        self.poll_status = {}
+        # Set by the coordinator when a REST-fallback widget merge is adopted.
+        self.last_rest_merge_at = 0.0
 
     def async_add_listener(self, callback):
         self._listeners.append(callback)
         return lambda: self._listeners.remove(callback)
 
-    def push(self, data, *, age_seconds=0):
+    def push(self, data, *, age_seconds=0, kind=None, at=None, frame_bytes=None,
+             mode=None, poll_status=None, since_stub=None):
         self.data = data
         self.last_data_timestamp = datetime.now(timezone.utc) - timedelta(seconds=age_seconds)
+        if kind is not None:
+            self.frame_seq += 1
+            self.last_frame_at = time.time() if at is None else float(at)
+            self.last_frame_kind = kind
+            self.last_frame_bytes = frame_bytes
+            self.last_frame_mode = mode
+            self.last_frame_since_stub = since_stub
+        if poll_status is not None:
+            self.poll_status = dict(poll_status)
         for callback in list(self._listeners):
             callback()
 
 
-def frame(*, soc=60, odometer=12000.0, charging=False, power=0.0):
+def frame(*, soc=60, odometer=12000.0, charging=False, power=0.0,
+          shift=None, speed=None):
+    instant = {
+        "charge": {
+            "battery_soc": soc,
+            "charging_state": 2 if charging else 0,
+        },
+        "odometer": {"total_mileage": odometer},
+    }
+    if shift is not None:
+        instant["drive"] = {"shift_state": shift}
+    interval = {"charge": {"power": power}}
+    if speed is not None:
+        interval["drive"] = {"speed": speed}
     return {
         "vin": VIN,
-        "msg_content": {
-            "instant": {
-                "charge": {
-                    "battery_soc": soc,
-                    "charging_state": 2 if charging else 0,
-                },
-                "odometer": {"total_mileage": odometer},
-            },
-            "interval": {"charge": {"power": power}},
-        },
+        "msg_content": {"instant": instant, "interval": interval},
     }
 
 
@@ -138,12 +166,226 @@ class RecorderTest(unittest.IsolatedAsyncioTestCase):
         await self.recorder.async_stop()
         self.assertEqual(self._rows(), [])
 
+    async def test_a_rest_merge_does_not_carry_the_stale_gear_forward(self):
+        """Issue #54: the widget merge inherited the last pushed D/speed."""
+        self.coordinator.push(
+            frame(odometer=12000.0, shift=1, speed=40.0), kind="full"
+        )
+        # A REST widget merge: a new odometer reading, no new car frame.
+        self.coordinator.push(
+            frame(odometer=12002.0, shift=1, speed=40.0)
+        )
+        await self.recorder.async_stop()
+        rows = self._rows()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["shift"], "D")
+        self.assertIsNone(rows[1]["shift"])
+        self.assertIsNone(rows[1]["speed_kmh"])
+        self.assertEqual(rows[1]["odometer_km"], 12002.0)
+        self.assertEqual(rows[1]["source"], "rest")
+
+    async def test_a_partial_without_a_drive_block_does_not_claim_the_old_gear(self):
+        self.coordinator.push(
+            frame(odometer=12000.0, shift=1, speed=40.0), kind="full"
+        )
+        self.coordinator.last_frame_has_drive_data = False
+        self.coordinator.push(
+            frame(odometer=12002.0, shift=1, speed=40.0), kind="partial"
+        )
+        await self.recorder.async_stop()
+        rows = self._rows()
+        self.assertEqual(rows[0]["shift"], "D")
+        self.assertIsNone(rows[1]["shift"])
+        self.assertIsNone(rows[1]["speed_kmh"])
+
+    async def test_a_partial_with_its_own_drive_block_still_reports_the_gear(self):
+        self.coordinator.push(
+            frame(odometer=12000.0, shift=1, speed=40.0), kind="full"
+        )
+        self.coordinator.last_frame_has_drive_data = True
+        self.coordinator.push(
+            frame(odometer=12002.0, shift=1, speed=45.0), kind="partial"
+        )
+        await self.recorder.async_stop()
+        rows = self._rows()
+        self.assertEqual(rows[1]["shift"], "D")
+        self.assertEqual(rows[1]["speed_kmh"], 45.0)
+
+    async def test_a_rest_merge_after_a_day_of_silence_is_recorded(self):
+        """Issue #54: the widget merge is fresh though MQTT has been quiet 2 days.
+
+        ``last_data_timestamp`` stays MQTT-only on purpose (the silence watchdog
+        reads it), so the recorder used to treat every merged widget frame as a
+        restored cache once the fan-out had been silent for 24 h - and the panel
+        stopped updating while the entities kept following the widget.
+        """
+        self.coordinator.push(frame(soc=70), age_seconds=2 * 24 * 3600)
+        self.coordinator.last_rest_merge_at = time.time()
+        self.coordinator.push(
+            frame(soc=71, odometer=12004.0), age_seconds=2 * 24 * 3600
+        )
+        await self.recorder.async_stop()
+        rows = self._rows()
+        self.assertEqual([row["soc"] for row in rows], [71.0])
+
+    async def test_an_old_rest_merge_is_not_recorded(self):
+        self.coordinator.push(frame(soc=70), age_seconds=3 * 24 * 3600)
+        self.coordinator.last_rest_merge_at = time.time() - 2 * 24 * 3600
+        self.coordinator.push(frame(soc=71), age_seconds=3 * 24 * 3600)
+        await self.recorder.async_stop()
+        self.assertEqual(self._rows(), [])
+
     async def test_vehicle_identity_is_recorded(self):
         await self.recorder.async_stop()
         with store.opened(self.path) as conn:
             vehicle = store.get_vehicle(conn, VIN)
         self.assertEqual(vehicle["name"], "G6")
         self.assertEqual(vehicle["capacity_kwh"], 87.5)
+
+    def _wakes(self):
+        with store.opened(self.path) as conn:
+            return store.wakes_between(conn, VIN, 0, 2**40)
+
+    async def test_a_full_state_after_a_quiet_gap_is_a_wake(self):
+        base = time.time()
+        # The first full state after a start seeds the gap; it is not a wake.
+        self.coordinator.push(frame(soc=60), kind="full", at=base)
+        self.coordinator.push(frame(soc=59), kind="full", at=base + 3600,
+                               frame_bytes=4909, mode=1)
+        await self.recorder.async_stop()
+        wakes = self._wakes()
+        self.assertEqual(len(wakes), 1)
+        self.assertEqual(wakes[0]["source"], "car")
+        self.assertEqual(wakes[0]["gap_s"], 3600)
+        self.assertEqual(wakes[0]["bytes"], 4909)
+
+    async def test_a_force_upload_just_before_the_wake_is_credited(self):
+        base = time.time()
+        self.coordinator.push(frame(soc=60), kind="full", at=base)
+        self.coordinator.push(
+            frame(soc=59), kind="full", at=base + 3600,
+            poll_status={"last_query_kind": "force_upload",
+                         "last_query_at": int(base + 3600 - 30)},
+        )
+        await self.recorder.async_stop()
+        self.assertEqual(self._wakes()[0]["source"], "integration")
+
+    async def test_a_passive_query_after_the_upload_keeps_the_attribution(self):
+        """A motion or lock upload is no periodic query, and a passive one follows."""
+        base = time.time() - 7200
+        self.coordinator.push(frame(shift="P"), kind="full", at=base)
+        self.coordinator.push(
+            frame(shift="P"), kind="full", at=base + 3600,
+            poll_status={"last_query_kind": "passive",
+                         "last_query_at": int(base + 3600 - 5),
+                         "last_force_upload_at": base + 3600 - 30},
+        )
+        await self.recorder.async_stop()
+        self.assertEqual(self._wakes()[0]["source"], "integration")
+
+    async def test_a_stub_before_the_full_state_makes_a_short_gap_a_wake(self):
+        base = time.time()
+        self.coordinator.push(frame(soc=60), kind="full", at=base)
+        self.coordinator.push(frame(soc=59), kind="full", at=base + 120,
+                               since_stub=30)
+        await self.recorder.async_stop()
+        wakes = self._wakes()
+        self.assertEqual(len(wakes), 1)
+        self.assertEqual(wakes[0]["gap_s"], 120)
+
+    async def test_the_wake_ack_does_not_hide_the_wake_it_precedes(self):
+        # Measured 2026-12-13: the car answers the wake command with a short ack
+        # (a 283 B partial) and the full state a second later. The gap is the
+        # time since the last *full* state, so that ack cannot reset it to 1 s.
+        base = time.time()
+        self.coordinator.push(frame(soc=60), kind="full", at=base)
+        self.coordinator.push(frame(soc=60), kind="partial", at=base + 1200)
+        self.coordinator.push(frame(soc=59), kind="full", at=base + 1201)
+        await self.recorder.async_stop()
+        wakes = self._wakes()
+        self.assertEqual(len(wakes), 1)
+        self.assertEqual(wakes[0]["gap_s"], 1201)
+
+    async def test_a_burst_of_full_states_is_one_wake(self):
+        base = time.time()
+        self.coordinator.push(frame(soc=60), kind="full", at=base)
+        self.coordinator.push(frame(soc=59), kind="full", at=base + 3600)
+        self.coordinator.push(frame(soc=59), kind="full", at=base + 3810,
+                               since_stub=60)
+        await self.recorder.async_stop()
+        self.assertEqual(len(self._wakes()), 1)
+
+    async def test_a_restart_continues_the_gap_from_the_setup_frame(self):
+        # Measured 2026-12-13: the cold-start full state lands before the
+        # recorder starts, so the first manual wake after a restart had no
+        # previous full state and was silently dropped.
+        base = time.time() - 7200
+        self.coordinator.frame_seq = 1
+        self.coordinator.last_frame_at = base
+        self.coordinator.last_frame_kind = "full"
+        self.coordinator.last_full_at = base
+        await self.recorder.async_stop()
+        self.recorder = recorder_module.CardataRecorder(
+            hass=FakeHass(), vin=VIN, coordinator=self.coordinator,
+            store_path=self.path, capacity_kwh=87.5, timezone_obj=timezone.utc,
+            rate=0.30, currency="AUD", name="G6",
+        )
+        await self.recorder.async_start()
+        self.coordinator.push(frame(soc=59), kind="full", at=base + 1200)
+        await self.recorder.async_stop()
+        wakes = self._wakes()
+        self.assertEqual(len(wakes), 1)
+        self.assertEqual(wakes[0]["gap_s"], 1200)
+
+    async def test_a_partial_as_the_last_frame_does_not_hide_the_baseline(self):
+        # 2026-12-14 08:31: a partial was the last frame at start, so seeding
+        # from last_frame_kind threw the full-state baseline away and the first
+        # wake after it was seeded instead of counted.
+        base = time.time() - 7200
+        self.coordinator.frame_seq = 2
+        self.coordinator.last_frame_at = base + 600
+        self.coordinator.last_frame_kind = "partial"
+        self.coordinator.last_full_at = base
+        await self.recorder.async_stop()
+        self.recorder = recorder_module.CardataRecorder(
+            hass=FakeHass(), vin=VIN, coordinator=self.coordinator,
+            store_path=self.path, capacity_kwh=87.5, timezone_obj=timezone.utc,
+            rate=0.30, currency="AUD", name="G6",
+        )
+        await self.recorder.async_start()
+        self.coordinator.push(frame(soc=59), kind="full", at=base + 1200)
+        await self.recorder.async_stop()
+        wakes = self._wakes()
+        self.assertEqual(len(wakes), 1)
+        self.assertEqual(wakes[0]["gap_s"], 1200)
+
+    async def test_the_baseline_survives_a_restart(self):
+        base = time.time() - 7200
+        self.coordinator.push(frame(soc=60), kind="full", at=base)
+        await self.recorder.async_stop()
+        with store.opened(self.path) as conn:
+            self.assertEqual(
+                store.get_meta(conn, "last_full_state_ts"), str(int(base))
+            )
+        fresh = FakeCoordinator()
+        self.recorder = recorder_module.CardataRecorder(
+            hass=FakeHass(), vin=VIN, coordinator=fresh,
+            store_path=self.path, capacity_kwh=87.5, timezone_obj=timezone.utc,
+            rate=0.30, currency="AUD", name="G6",
+        )
+        await self.recorder.async_start()
+        fresh.push(frame(soc=59), kind="full", at=base + 3600)
+        await self.recorder.async_stop()
+        wakes = self._wakes()
+        self.assertEqual(len(wakes), 1)
+        self.assertEqual(wakes[0]["gap_s"], 3600)
+
+    async def test_an_awake_car_that_keeps_talking_is_not_a_wake(self):
+        base = time.time()
+        self.coordinator.push(frame(soc=60), kind="full", at=base)
+        self.coordinator.push(frame(soc=59), kind="full", at=base + 120)
+        await self.recorder.async_stop()
+        self.assertEqual(self._wakes(), [])
 
     async def test_the_writer_flushes_what_is_still_queued(self):
         # No sleeping: the stop path must drain the queue itself.
@@ -225,31 +467,157 @@ class TheRebuildWindowEdge(unittest.TestCase):
                 (1, 1, distance), start,
             )
 
-    def test_a_charge_that_starts_inside_a_trip_keeps_the_trip_whole(self):
-        # A short charging stop inside a drive, then a slow charge. The charge
-        # runs across the trip's end, so the start moves back twice.
-        self._insert(
-            [_sample(self.DRIVE_START + i * 30, speed=60.0, odometer=12000.0 + i * 0.5)
+    def test_rows_of_an_older_derivation_are_replaced_as_one_cluster(self):
+        """A charging stop inside a drive, then a slow charge.
+
+        The store holds what an older version derived: one trip across the stop
+        and one charge that swallowed the second leg. The window starts inside
+        that charge, and the trip runs across the charge's own start.
+        """
+        at = self.DRIVE_START
+        rows = (
+            [_sample(at + i * 30, speed=60.0, odometer=12000.0 + i * 0.5)
              for i in range(41)]
-            + [_sample(self.DRIVE_START + 1230 + i * 60, odometer=12020.0, soc=40.0 + i,
+            + [_sample(at + 1230 + i * 60, odometer=12020.0, soc=40.0 + i,
                        charging=True, power=50.0) for i in range(5)]
-            + [_sample(self.DRIVE_START + 1530 + i * 30, speed=60.0,
+            + [_sample(at + 1530 + i * 30, speed=60.0,
                        odometer=12020.5 + i * 0.5, soc=44.0) for i in range(10)]
-            + [_sample(self.DRIVE_START + 2500 + i * 700, odometer=12025.0, soc=45.0 + i,
+            + [_sample(at + 2500 + i * 700, odometer=12025.0, soc=45.0 + i,
                        charging=True, power=7.0) for i in range(10)]
         )
-        window = recorder_module.REBUILD_DAYS * 86400
-        for start in range(self.DRIVE_START - 300, self.DRIVE_START + 9200, 300):
-            self.recorder._rebuild(start + window)
-            trips, charges, _daily = self._sessions()
-            self.assertEqual(
-                [(t["started_at"], t["ended_at"]) for t in trips],
-                [(self.DRIVE_START, self.DRIVE_START + 1800)], start,
+        self._insert(rows)
+        derive = package.cardata_derive
+        trips, _tracks = derive.segment_trips(rows)
+        charges, _curves = derive.segment_charges(rows, capacity_kwh=87.5)
+        old_trip = {**trips[0], "ended_at": at + 1800}
+        old_charge = {**charges[0], "ended_at": at + 8800}
+        with store.opened(self.path) as conn:
+            store.replace_trips(conn, VIN, 0, 2**40, [old_trip], {})
+            store.replace_charges(conn, VIN, 0, 2**40, [old_charge], {})
+        self.recorder._rebuild(at + 5000 + recorder_module.REBUILD_DAYS * 86400)
+        trips, charges, _daily = self._sessions()
+        self.assertEqual(
+            sorted((t["started_at"] - at, t["ended_at"] - at) for t in trips),
+            [(0, 1200), (1530, 1800)],
+        )
+        self.assertEqual(
+            sorted((c["started_at"] - at, c["ended_at"] - at) for c in charges),
+            [(1230, 1470), (2500, 8800)],
+        )
+
+
+T0 = 1_700_000_000
+
+
+class RebuildBoundaryTest(unittest.TestCase):
+    """Issue #54: the sliding 3-day rebuild window must not mint duplicates.
+
+    The recorder re-derives trips and charges from ``now - REBUILD_DAYS`` every
+    five minutes. Replacing only rows whose *start* is inside the window meant
+    that once the window's start slid into a drive, every rebuild derived a
+    shorter trip that started later and ended at the same point, inserted it,
+    and left the full row (its start now before the window) in place: ~45
+    overlapping trips for one 15 Dec drive, and the 30-day distance inflated
+    roughly ten times.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = f"{self.tmp.name}/cardata.db"
+        self.coordinator = FakeCoordinator()
+        self.recorder = recorder_module.CardataRecorder(
+            hass=FakeHass(),
+            vin=VIN,
+            coordinator=self.coordinator,
+            store_path=self.path,
+            capacity_kwh=87.5,
+            timezone_obj=timezone.utc,
+            rate=0.30,
+            currency="AUD",
+            name="G6",
+        )
+
+    def _insert(self, rows):
+        with store.opened(self.path) as conn:
+            store.insert_samples(conn, rows)
+
+    def _trips(self):
+        with store.opened(self.path) as conn:
+            return store.trips_between(conn, VIN, 0, 2**40)
+
+    def _charges(self):
+        with store.opened(self.path) as conn:
+            return store.charges_between(conn, VIN, 0, 2**40)
+
+    @staticmethod
+    def _polled(ts, odo, soc=70.0):
+        return {
+            "vin": VIN, "ts": ts, "soc": soc, "range_km": None,
+            "odometer_km": odo, "speed_kmh": 0.0, "power_kw": 0.0,
+            "lat": None, "lon": None, "heading": None, "charging": 0,
+            "plugged": 0, "shift": "P", "source": "rest",
+        }
+
+    def _drive(self):
+        """Ten REST-polled samples, 5 minutes apart, 2 km each - a 18 km drive."""
+        return [
+            self._polled(T0 + i * 300, 14784.0 + i * 2.0, 73.0 - i)
+            for i in range(10)
+        ]
+
+    def test_the_sliding_window_does_not_mint_duplicate_trips(self):
+        self._insert(self._drive())
+        # First while the window still starts before the drive: the full trip.
+        self.recorder._rebuild(T0 + 3 * 86400 - 3600)
+        self.assertEqual([t["started_at"] for t in self._trips()], [T0])
+        # Now the 3-day window's start has slid into the drive, twice, as it
+        # does every five minutes.
+        self.recorder._rebuild(T0 + 3 * 86400 + 1200)
+        self.recorder._rebuild(T0 + 3 * 86400 + 1500)
+        trips = self._trips()
+        self.assertEqual(len(trips), 1)
+        self.assertEqual(trips[0]["started_at"], T0)
+        self.assertEqual(trips[0]["distance_km"], 18.0)
+
+    def test_a_rebuilt_charge_is_not_duplicated_either(self):
+        start = T0 + 40_000
+        rows = [
+            dict(
+                self._polled(start + i * 60, 14800.0, 40.0 + i * 2.0),
+                charging=1, plugged=1, power_kw=7.0,
             )
-            self.assertEqual(
-                [(c["started_at"], c["ended_at"]) for c in charges],
-                [(self.DRIVE_START + 1230, self.DRIVE_START + 8800)], start,
-            )
+            for i in range(11)
+        ]
+        self._insert(rows)
+        self.recorder._rebuild(start + 3 * 86400 - 3600)
+        self.assertEqual([c["started_at"] for c in self._charges()], [start])
+        self.recorder._rebuild(start + 3 * 86400 + 300)
+        self.recorder._rebuild(start + 3 * 86400 + 600)
+        charges = self._charges()
+        self.assertEqual(len(charges), 1)
+        self.assertEqual(charges[0]["started_at"], start)
+
+    def test_a_store_damaged_by_the_old_window_heals(self):
+        samples = self._drive()
+        self._insert(samples)
+        derive = package.cardata_derive
+        full, _ = derive.segment_trips(samples)
+        partial, _ = derive.segment_trips(samples[4:])
+        self.assertEqual(len(full), 1)
+        self.assertEqual(len(partial), 1)
+        # What the old sliding window left behind: the full trip and a copy
+        # that starts later and overlaps it.
+        with store.opened(self.path) as conn:
+            store.replace_trips(conn, VIN, 0, 2**40, full + partial, {})
+        self.assertEqual(len(self._trips()), 2)
+        # A rebuild a day later, when a 3-day window no longer touches the
+        # drive: the overlap itself pulls the pair into the rebuild.
+        self.recorder._rebuild(T0 + 5 * 86400)
+        trips = self._trips()
+        self.assertEqual(len(trips), 1)
+        self.assertEqual(trips[0]["started_at"], T0)
+        self.assertEqual(trips[0]["distance_km"], 18.0)
 
 
 if __name__ == "__main__":

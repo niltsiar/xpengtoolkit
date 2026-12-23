@@ -31,7 +31,11 @@ A row also carries any activity change (plugged in, started charging, started
 driving), a state-of-charge step of 1 % or more, and an odometer step of 1 km or
 more. The fields are the ones the car reports: state of charge, range, odometer,
 speed, position, heading, charger power, charging/plugged flags, gear, cabin
-temperature and the four tyre pressures.
+temperature and the four tyre pressures. Four parked-drain causes are recorded
+with every row too: **X-Guard**, the **12 V socket** (trunk power), climate
+(A/C, heating, a heated seat or steering wheel) and **battery preheating**. Each
+is tri-state — on, off, or "the frame did not say" — and silence is never read as
+off.
 
 Rows are written by one background thread from a bounded queue; a slow disk drops
 and counts frames rather than growing a backlog or blocking Home Assistant.
@@ -51,6 +55,51 @@ segmentation fix repairs history instead of needing a migration.
   peak it is marked DC.
 * **Days** are the household's local days (`hass.config.time_zone`), never UTC: a
   07:00 Sydney commute must not land on the previous day's chart.
+
+## Parked drain
+
+The **Parked** tab answers "what is draining the car while it stands?". A park
+session is a run of parked, unplugged samples; its drain is the state of charge
+at the end minus the start, priced at the configured energy rate. Sessions of
+four hours or more are also compared by what was running during them — X-Guard
+on against off, the 12 V socket, climate, battery preheating, and a cabin at
+40 °C or more — and a pair table shows the two the owner leaves on most.
+
+Three rules keep the reading honest:
+
+* **Charge is reported in whole percent.** A 15-minute interval that crosses a
+  1 % boundary reads as 4 %/h and one that does not reads as zero, so only long
+  parks are used for rates; a short session is listed but not compared.
+* **A missing signal is not an "off".** Exposure is counted only over intervals
+  that reported the flag, and a session joins a comparison only when the flag
+  was reported for at least half of it and was clearly on or clearly off for
+  that time; a comparison with too little time on either side says "not enough
+  data" instead of inventing a cause.
+* **An implausible step is shown but excluded.** A parked G6 loses at most about
+  2 %/h even with X-Guard recording, so a faster drop means a drive the push
+  stream never described; the session is listed as "likely a drive" and left out
+  of the totals.
+
+The comparison is an association, not proof: X-Guard, the socket and the climate
+often run together, and nobody switches them at random. The page says so.
+
+**Signals start when this version does.** A store written before schema 5 has no
+cause columns; those sessions show drain only, and the tab says from when the
+signals are recorded.
+
+**Wakes are counted from the frame stream, not from the samples.** A sleeping car
+answers a query with a ~248-byte stub and the MQTT client drops it, so it never
+becomes a row; a car that has woken sends a 4.9 KB full state. A wake is recorded
+when a full state follows at least ten minutes without one (schema 6,
+`wakes`), which is the car booting its telemetry after being asleep — partial
+frames are the chatter of a car that is already awake and are not counted. Each
+wake is attributed either to this integration (a force-upload sent within the
+previous five minutes, from the watchdog, a button, or the active cadence) or to
+the car itself; the tab shows the count, the per-day rate and how many were
+self-inflicted. `drain_kwh_per_wake` divides only the drain inside the watched
+window by the wakes recorded there — the park's drain prorated by time, not a
+measurement of what one wake costs — and is withheld until twelve hours of
+parked time have been watched; `drain_kwh_tracked` carries the numerator.
 
 ## What is estimated, and what is not
 
@@ -120,10 +169,25 @@ the EVConduit pipeline uses (current is negative into the pack, charging is
 `origin = export` and a `export:` id derived from its start instant, so
 re-importing an overlapping rolling window replaces rather than duplicates.
 
-**Maps.** A trip detail page draws the recorded positions on an OpenStreetMap
-map (Leaflet, bundled with the integration; tiles are fetched from
-openstreetmap.org, so the browser needs internet). Start and end are marked, and
-the page falls back to a plain SVG route if the map cannot load.
+**Maps.** A trip detail page draws the recorded positions on a map (Leaflet,
+bundled with the integration; tiles come from Esri's street basemap, so the
+browser needs internet). Start and end are marked, and the page falls back to a
+plain SVG route if the map cannot load. The tiles are deliberately not taken
+from openstreetmap.org's own tile server: its usage policy does not allow an app
+to use it as a default, and it answers non-browser clients with a 403 "Access
+blocked — not following tile usage policy" tile. `TILE_URL` at the top of
+`www/cardata-panel.js` is the one line to change to use a different raster
+source (mind the `{z}/{y}/{x}` order: Esri's path is not the usual
+`{z}/{x}/{y}`).
+
+**Measured exports supersede live estimates.** A live charge is derived from the
+app's state of charge, which can lag or recalibrate mid-session (a Tesla
+Supercharger receipt can be far above it). The XPENG export has the 1 Hz pack
+energy and charger input, so when an export charge overlaps a live charge it
+replaces it rather than being skipped at the live boundary. The charge page then
+shows both figures: **Energy** (what reached the battery) and **Charger drew**
+(`energy_input_kwh`, which matches the charging receipt). The export for a day
+arrives T-1.
 
 **Automatic pull from EVConduit.** If the exports are also in an EVConduit
 account, paste its profile API key (the one the EVConduit integration uses) on
@@ -179,6 +243,17 @@ The Cost figures need a price per kWh. On the Overview tab, when no rate is set,
 config entry and the entry reloads. The request is admin-only; leave the field
 blank to hide costs again. The currency starts as Home Assistant's configured
 currency.
+
+### A charge that cost something else
+
+The rate prices every charge the same; a public or free charger did not. Open
+the charge from the Charging tab or the recent list: the **Cost** card has a
+field for the total paid. Enter it (0 is a free charge) and **Save cost**; leave
+it empty and save to go back to the configured rate. The figure is stored on the
+charge row and kept across the live rebuild (matched by charge id), and the
+totals — Charging, the Overview cost KPI and the monthly report — add up each
+charge's own cost where one is saved and the rate where none is. Saving is
+admin-only, like the rate itself.
 
 ## Turning it off
 

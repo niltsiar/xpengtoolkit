@@ -126,7 +126,7 @@ class IdentityIOTests(unittest.IsolatedAsyncioTestCase):
 
 ARM_FUNCTIONS = ("_motion_arm", "_force_upload", "_counts_today",
                  "_publish_force_upload_counts", "_save_watchdog_state", "_log_refusal",
-                 "_reconnect_and_query")
+                 "_rebuild_session", "_reconnect_and_query")
 POLICY_NAMES = (
     "ESCALATE_AFTER_SECONDS", "ESCALATE_BACKOFF_SECONDS", "MOTION_ESCALATE_AFTER_SECONDS",
     "MOTION_ESCALATE_BACKOFF_SECONDS", "MOTION_EVIDENCE_MAX_AGE_SECONDS",
@@ -627,7 +627,7 @@ class TheForceUploadsAreCountedAndCapped(WatchdogHarness):
 
                 coordinator = SimpleNamespace(
                     is_charging=True, vehicle_parked=False, external_charging_hint=False,
-                    last_motion_at=0.0, last_odometer_advance_at=0.0,
+                    last_motion_at=0.0, last_odometer_advance_at=0.0, last_full_at=None,
                     energy_data_age_seconds=lambda: energy_age, set_poll_status=lambda **kw: None)
                 coordinator.motion_evidence_recent = lambda seconds=900: bool(
                     newest := max(coordinator.last_motion_at, coordinator.last_odometer_advance_at)
@@ -637,6 +637,7 @@ class TheForceUploadsAreCountedAndCapped(WatchdogHarness):
                     coordinator=coordinator,
                     poll_status=SimpleNamespace(
                         query_interval_seconds=lambda *a: 60.0,
+                        force_upload_missed=lambda *a: None, FORCE_UPLOAD_MAX_MISSES=3,
                         is_active=lambda parked, charging, motion=False:
                             bool(charging) or parked is False or bool(motion)),
                     scan_interval=60, parked_scan_interval=3600,
@@ -716,7 +717,7 @@ class TheTripOf20261121(unittest.IsolatedAsyncioTestCase):
             _refresh_creds_sync=lambda *args: None,
             poll_status=SimpleNamespace(is_escalated=lambda *a, **k: False),
             widget_timer_state={"cancel": None, "stopped": False, "busy": False},
-            rest_scan_interval=300, widget_raw_sink=None,
+            widget_fallback_interval=120, widget_raw_sink=None,
             async_call_later=lambda hass, delay, action: delays.append(delay),
             _fetch_widget_state_sync=lambda *args: widgets.pop(0),
             is_token_expired_response=lambda data: False,
@@ -935,6 +936,7 @@ class ThePushedOdometerGoesThroughTheWatchdog(unittest.IsolatedAsyncioTestCase):
 
         async def force(reason):
             self.uploads.append((self.minute(), reason))
+            self.coord.last_full_at = self.clock["now"]
             return True
 
         self.ns["_force_upload"] = force

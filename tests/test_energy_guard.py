@@ -253,6 +253,7 @@ def _coordinator_with(held, *, parked_energy=None):
     coord._baseline_sink = parked_energy
     coord.last_data_timestamp = None
     coord.last_energy_data_timestamp = None
+    coord.last_full_at = None
     coord.state_is_restored = False
     coord._charging_hint_until = 0.0
     coord.gps_fix = coordinator.FixTracker()
@@ -531,6 +532,9 @@ class TheWatchdogAnswerIsNotMarkedSpecial(unittest.TestCase):
             shapes,
             {
                 (
+                    "frame_bytes",
+                    "frame_kind",
+                    "frame_mode",
                     "has_door_data",
                     "has_drive_data",
                     "has_fresh_energy_data",

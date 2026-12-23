@@ -9,11 +9,27 @@
 (() => {
   const ENDPOINT = "xpeng/cardata";
 
+  // Basemap. Esri's street tiles: no key, and they answer whatever user agent a
+  // panel or an app's WebView sends. openstreetmap.org's own tile server does
+  // not: it answers non-browser clients with a 403 "Access blocked - not
+  // following tile usage policy" tile (reported 2026-12-13 on the route page),
+  // which is their policy working as intended - the volunteer servers are not
+  // for apps. This is the panel's only network dependency; point TILE_URL at
+  // another raster source to change it ({z}/{y}/{x} order here, not {z}/{x}/{y}).
+  const TILE_URL =
+    "https://server.arcgisonline.com/ArcGIS/rest/services/" +
+    "World_Street_Map/MapServer/tile/{z}/{y}/{x}";
+  const TILE_ATTRIBUTION =
+    'Tiles &copy; <a href="https://www.esri.com/">Esri</a> &mdash; Esri, HERE, ' +
+    'Garmin, &copy; <a href="https://www.openstreetmap.org/copyright">' +
+    'OpenStreetMap</a> contributors';
+
   const TABS = [
     ["overview", "Overview"],
     ["trips", "Trips"],
     ["charging", "Charging"],
     ["battery", "Battery"],
+    ["parked", "Parked"],
     ["reports", "Reports"],
     ["import", "Backfill"],
   ];
@@ -61,6 +77,8 @@
     if (seconds < 86400) return `${Math.round(seconds / 3600)} h ago`;
     return `${Math.round(seconds / 86400)} d ago`;
   };
+
+  const missing = (value) => value === null || value === undefined;
 
   const money = (value, currency) =>
     value === null || value === undefined ? null : `${currency || ""} ${num(value, 2)}`.trim();
@@ -168,7 +186,9 @@
   }
 
   function lineChart(points, { height = 200, valueKey = "power_kw", label = "kW" } = {}) {
-    const usable = (points || []).filter((point) => Number(point[valueKey]) !== null && point[valueKey] !== undefined);
+    const usable = (points || []).filter((point) =>
+      point[valueKey] !== null && point[valueKey] !== undefined
+      && Number.isFinite(Number(point[valueKey])));
     if (usable.length < 2) return `<div class="empty">Not enough samples for a curve.</div>`;
     const width = 760, padX = 6, padTop = 16, padBottom = 18;
     const max = Math.max(...usable.map((point) => Number(point[valueKey])), 1);
@@ -297,7 +317,7 @@
     _path() {
       return {
         overview: "/overview", trips: "/trips", charging: "/charging",
-        battery: "/battery", reports: "/report", import: "/import",
+        battery: "/battery", parked: "/parked", reports: "/report", import: "/import",
       }[this._tab] || "/overview";
     }
 
@@ -307,6 +327,7 @@
       if (this._tab === "trips") return { days: Math.max(days, 90) };
       if (this._tab === "charging") return { days: Math.max(days, 90) };
       if (this._tab === "battery") return { days: Math.max(days, 90) };
+      if (this._tab === "parked") return { days: Math.max(days, 90) };
       if (this._tab === "import") return {};
       return { days: Math.max(days, 365) };
     }
@@ -370,6 +391,29 @@
         await this._load(true);
       } catch (err) {
         window.alert(`Could not save the rate: ${err?.message || err}`);
+      }
+    }
+
+    async _saveChargeCost(clear = false) {
+      const detail = this._detail;
+      if (!detail || detail.kind !== "charge") return;
+      let cost = null;
+      if (!clear) {
+        const raw = this.shadowRoot.querySelector("[data-charge-cost]")?.value ?? "";
+        if (raw.trim() !== "") {
+          cost = Number(raw);
+          if (!Number.isFinite(cost) || cost < 0 || cost > 100000) {
+            window.alert("Enter the total paid (0 for free), or leave it empty to use the rate.");
+            return;
+          }
+        }
+      }
+      try {
+        await this._hass.callApi("POST", `${ENDPOINT}/charge_cost`, { id: detail.id, cost });
+        this._cache = {};
+        await this._openDetail("charge", detail.id);
+      } catch (err) {
+        window.alert(`Could not save the cost: ${err?.message || err}`);
       }
     }
 
@@ -459,6 +503,7 @@
       if (this._tab === "trips") return this._trips(data);
       if (this._tab === "charging") return this._charging(data);
       if (this._tab === "battery") return this._battery(data);
+      if (this._tab === "parked") return this._parked(data);
       if (this._tab === "import") return this._import(data);
       return this._reports(data);
     }
@@ -477,7 +522,7 @@
             <div class="kpi-value">${kpis.cost === null ? "–" : num(kpis.cost, 2)}<span class="kpi-unit">${esc(kpis.currency || "")}</span></div>
             <div class="kpi-note">${kpis.cost === null
               ? `<button class="link" data-set-rate>Set an energy rate</button>`
-              : "at the configured rate"}</div>
+              : "saved charge totals or the rate"}</div>
           </div>
         </section>
 
@@ -546,7 +591,7 @@
         <section class="kpis small">
           ${kpi("Charges", num(totals.charges), "", `${num(totals.ac)} AC · ${num(totals.dc)} DC`)}
           ${kpi("Energy", num(totals.energy_kwh, 0), "kWh")}
-          ${kpi("Cost", totals.cost === null ? "–" : num(totals.cost, 2), data.currency || "", data.rate ? `at ${num(data.rate, 3)}/kWh` : "set a rate to price energy")}
+          ${kpi("Cost", totals.cost === null ? "–" : num(totals.cost, 2), data.currency || "", data.rate ? `saved totals or ${num(data.rate, 3)}/kWh` : "saved totals, or set a rate")}
         </section>
         <section class="card">
           <div class="card-head"><h2>Charging sessions</h2><span class="muted">${charges.length} recorded</span></div>
@@ -618,6 +663,135 @@
         </div>`;
     }
 
+    _parked(data) {
+      const totals = data.totals || {};
+      const live = data.live || {};
+      const series = data.daily || [];
+      const conditions = data.conditions || [];
+      const combinations = data.combinations || [];
+      const episodes = data.episodes || [];
+      const signals = data.signals || {};
+      const wakeTracking = data.wake_tracking || {};
+      const useKwh = Boolean(data.vehicle && data.vehicle.usable_kwh);
+      const wakesKnown = Boolean(wakeTracking.recorded);
+      const flag = (value) => value === null || value === undefined
+        ? `<strong class="flag-unknown">not reported</strong>`
+        : `<strong class="${Number(value) > 0 ? "flag-on" : "flag-off"}">${Number(value) > 0 ? "on" : "off"}</strong>`;
+      const verdictBadge = (verdict) => {
+        if (verdict === "higher") return badge("higher", "dc");
+        if (verdict === "lower") return badge("lower", "ac");
+        if (verdict === "similar") return badge("no clear difference", "muted");
+        return badge("not enough data", "muted");
+      };
+      return `
+        <section class="kpis">
+          ${kpi("Drain while parked", num(totals.drain_pct, 1), "%", `${num(totals.drain_kwh, 1)} kWh estimated`)}
+          ${kpi("Rate", num(totals.rate_pct_per_day, 2), "%/day", totals.rate_kwh_per_day === null ? "" : `${num(totals.rate_kwh_per_day, 2)} kWh/day`)}
+          ${kpi("Parked time", duration((totals.hours || 0) * 3600), "", `${num(totals.episodes)} sessions`)}
+          ${kpi("Cost", missing(totals.cost) ? "–" : num(totals.cost, 2), data.currency || "", missing(totals.cost) ? "set an energy rate to price it" : "at the configured rate")}
+          ${kpi("Wakes", wakesKnown ? num(totals.wakes) : "–", "", wakesKnown ? `${num(totals.wakes_per_day, 1)}/day · ${num(totals.wakes_integration)} by this integration` : "not recorded yet")}
+        </section>
+
+        ${live.available ? `<section class="card">
+          <div class="card-head"><h2>${live.parked ? "Parked now" : "Last reading"}</h2>
+            <span class="muted">${live.parked && live.parked_since ? `since ${esc(stamp(live.parked_since))} · ${esc(duration(live.parked_seconds))}` : esc(ago(live.ts))}</span></div>
+          <div class="pairs wide">
+            <div><span>Battery</span><strong>${num(live.soc)}%</strong></div>
+            <div><span>Range</span><strong>${num(live.range_km)} km</strong></div>
+            <div><span>Drained this park</span><strong>${missing(live.parked_drain_pct) ? "–" : `${num(live.parked_drain_pct, 1)}%`}</strong></div>
+            <div><span>Wakes this park</span><strong>${missing(live.wakes) ? "–" : num(live.wakes)}</strong></div>
+            <div><span>X-Guard</span>${flag(live.xguard)}</div>
+            <div><span>12 V socket</span>${flag(live.trunk_power)}</div>
+            <div><span>A/C or heating</span>${flag(live.hvac)}</div>
+            <div><span>Cabin</span><strong>${missing(live.cabin_c) ? "–" : `${num(live.cabin_c, 1)} °C`}</strong></div>
+            <div><span>Battery preheating</span>${flag(live.keep_warm)}</div>
+          </div>
+        </section>` : ""}
+
+        <section class="card">
+          <div class="card-head"><h2>Drain per day</h2><span class="muted">${useKwh ? "kWh lost while parked" : "% lost while parked"}</span></div>
+          ${barChart(series, useKwh ? { key: "drain_kwh", label: "kWh" } : { key: "drain_pct", label: "%" })}
+        </section>
+
+        <section class="card">
+          <div class="card-head"><h2>Likely causes</h2><span class="muted">${conditions.length && conditions.some((c) => c.verdict !== "insufficient") ? "what separates the sessions" : "no comparison possible yet"}</span></div>
+          ${(data.findings || []).length
+            ? `<ul class="findings">${data.findings.map((line) => `<li>${esc(line)}</li>`).join("")}</ul>`
+            : `<div class="empty">No park sessions long enough to compare yet.</div>`}
+          ${conditions.length ? `<table class="months">
+            <thead><tr><th>Condition</th><th>On %/day</th><th>Off %/day</th><th>Difference</th><th>Sessions</th></tr></thead>
+            <tbody>${conditions.map((row) => `<tr>
+              <td>${esc(row.label)} ${verdictBadge(row.verdict)}</td>
+              <td>${missing(row.on.rate_pct_per_day) ? "–" : num(row.on.rate_pct_per_day, 2)}</td>
+              <td>${missing(row.off.rate_pct_per_day) ? "–" : num(row.off.rate_pct_per_day, 2)}</td>
+              <td>${missing(row.delta_pct_per_day) ? "–" : `${row.delta_pct_per_day > 0 ? "+" : ""}${num(row.delta_pct_per_day, 2)}`}</td>
+              <td>${num(row.on.episodes)} on · ${num(row.off.episodes)} off</td>
+            </tr>`).join("")}</tbody>
+          </table>` : ""}
+          <p class="muted small-note">${esc(data.note || "")}</p>
+        </section>
+
+        ${combinations.length ? `<section class="card">
+          <div class="card-head"><h2>X-Guard and the 12 V socket</h2><span class="muted">sessions of 4 h or more</span></div>
+          <table class="months">
+            <thead><tr><th>Both were…</th><th>Sessions</th><th>Hours</th><th>Drain</th><th>Rate</th></tr></thead>
+            <tbody>${combinations.map((row) => `<tr>
+              <td>${esc(row.label)}</td>
+              <td>${num(row.episodes)}</td>
+              <td>${num(row.hours, 1)}</td>
+              <td>${num(row.drain_kwh, 2)} kWh</td>
+              <td>${missing(row.rate_pct_per_day) ? "–" : `${num(row.rate_pct_per_day, 2)} %/day`}</td>
+            </tr>`).join("")}</tbody>
+          </table>
+        </section>` : ""}
+
+        <section class="card">
+          <div class="card-head"><h2>Park sessions</h2><span class="muted">${episodes.length} recorded${totals.excluded ? ` · ${num(totals.excluded)} excluded as likely drives` : ""}</span></div>
+          ${episodes.length
+            ? [...episodes].reverse().map((episode) => this._parkedRow(episode, wakeTracking.since)).join("")
+            : `<div class="empty">No park session yet. A car left standing for half an hour appears here.</div>`}
+          <p class="muted small-note">Drain is the charge the car reported at the end minus the start of a park; XPENG reports whole percent, so it is an estimate. A session whose rate is too fast to be standby drain is shown but left out of the totals.</p>
+        </section>
+
+        <section class="card">
+          <div class="card-head"><h2>Cause signals</h2></div>
+          ${signals.recorded
+            ? `<p class="muted">X-Guard, the 12 V socket, climate and battery preheating are recorded from <strong>${esc(stamp(signals.since))}</strong>. Sessions before that show drain only.</p>`
+            : `<p class="muted">No cause signal has been recorded yet — only drain. This build stores X-Guard, the 12 V socket, climate and battery preheating from the next sample onward.</p>`}
+          <p class="muted small-note">${esc(data.wake_note || "")} A wake is a full state after at least ten minutes without one, so the same event is counted once however long the car stays awake. A wake caused by a force-upload from this integration is counted as such; a wake caused by a key or phone left close enough to keep the car awake looks the same as one caused by the app.</p>
+        </section>`;
+    }
+
+    _parkedRow(episode, wakesSince) {
+      const untracked = Boolean(wakesSince) && Number(episode.started_at || 0) < Number(wakesSince);
+      const flags = episode.flags || {};
+      const on = (key) => Number((flags[key] || {}).on_share) >= 0.5;
+      const tags = [];
+      if (on("xguard")) tags.push(badge("X-Guard", "warn"));
+      if (on("trunk_power")) tags.push(badge("12 V", "warn"));
+      if (on("hvac")) {
+        tags.push(badge(
+          episode.hvac_kind === "cool" ? "A/C" : episode.hvac_kind === "heat" ? "Heating" : "Climate",
+          "warn",
+        ));
+      }
+      if (on("keep_warm")) tags.push(badge("preheat", "warn"));
+      if (episode.ongoing) tags.push(badge("now", "ac"));
+      if (episode.grade === "short") tags.push(badge("short", "muted"));
+      if (!episode.plausible) tags.push(badge("likely a drive", "muted"));
+      return `
+        <div class="row parked-row">
+          <div class="row-main">
+            <div class="row-title">${esc(stamp(episode.started_at))} · ${esc(duration(episode.seconds))} ${tags.join("")}</div>
+            <div class="row-sub">${missing(episode.soc_start) ? "" : `${esc(num(episode.soc_start))}% → ${esc(num(episode.soc_end))}%`}${missing(episode.drain_kwh) ? "" : ` · ${esc(num(episode.drain_kwh, 2))} kWh`}${episode.wakes ? ` · ${esc(num(episode.wakes))} wake${episode.wakes === 1 ? "" : "s"}` : untracked ? " · wakes not recorded" : ""}${missing(episode.cabin_max_c) ? "" : ` · cabin max ${esc(num(episode.cabin_max_c, 1))} °C`}</div>
+          </div>
+          <div class="row-side">
+            <div class="row-value">${num(episode.rate_pct_per_day, 2)} <small>%/day</small></div>
+            <div class="row-sub">${missing(episode.rate_kwh_per_day) ? "" : `${esc(num(episode.rate_kwh_per_day, 2))} kWh/day`}</div>
+          </div>
+        </div>`;
+    }
+
     _import(data) {
       if (!data || data.enabled === false) {
         return `<div class="card empty-state"><h2>Backfill is unavailable</h2>
@@ -654,7 +828,7 @@
           </section>
 
           <section class="card">
-            <div class="card-head"><h2>Watched folder</h2><span class="muted">${busy ? "parsing…" : `${num(data.pending)} waiting`}</span></div>
+            <div class="card-head"><h2>Watched folder</h2><span class="muted">${busy ? `importing ${esc(data.current || "…")}…` : `${num(data.pending)} waiting`}</span></div>
             <code class="path">${esc(data.directory || "")}</code>
             <button class="chip" data-scan>Scan now</button>
             <button class="link" data-edit-folder>Change folder</button>
@@ -665,7 +839,7 @@
         </div>
 
         <section class="card">
-          <div class="card-head"><h2>Imported</h2><span class="muted">${num(data.imported_trips)} trips · ${num(data.imported_charges)} charges · ${num(data.archive_samples)} archive rows</span></div>
+          <div class="card-head"><h2>Imported</h2><span class="muted">${num(data.imports ?? history.length)} files · ${num(data.imported_trips)} trips · ${num(data.imported_charges)} charges · ${num(data.archive_samples)} archive rows</span></div>
           ${data.last_error ? `<div class="error">${esc(data.last_error)}</div>` : ""}
           ${history.length ? `<table class="months imports">
             <thead><tr><th>File</th><th>When</th><th>Trips</th><th>Charges</th><th>Archive</th><th>Skipped</th><th>Seconds</th></tr></thead>
@@ -678,7 +852,9 @@
               <td>${num(row.skipped)}</td>
               <td>${num(row.seconds, 1)}</td>
             </tr>`).join("")}</tbody>
-          </table>` : `<div class="empty">No ZIP imported yet. Backfilled rows appear in Trips and Charging alongside live ones.</div>`}
+          </table>${(data.imports || 0) > history.length
+            ? `<p class="muted small-note">Showing the latest ${num(history.length)} of ${num(data.imports)} import runs; the others are already in the charts.</p>`
+            : ""}` : `<div class="empty">No ZIP imported yet. Backfilled rows appear in Trips and Charging alongside live ones.</div>`}
         </section>
 
         <section class="card">
@@ -853,7 +1029,11 @@
     async _pollImport() {
       this._tab = "import";
       this._cache[`import:${this._days}`] = null;
-      for (let attempt = 0; attempt < 20; attempt += 1) {
+      // A 23 MB export took about three minutes to parse on a real install.
+      // The old 20 x 3 s window gave up after a minute and left the page
+      // saying "parsing…" with no sign that the import had finished.
+      const deadline = Date.now() + 10 * 60 * 1000;
+      while (Date.now() < deadline) {
         await this._load(true);
         const data = this._cache[`import:${this._days}`];
         if (data && data.status !== "parsing" && !data.pending) return;
@@ -938,9 +1118,9 @@
             zoomControl: true,
             attributionControl: true,
           });
-          window.L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+          window.L.tileLayer(TILE_URL, {
             maxZoom: 19,
-            attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+            attribution: TILE_ATTRIBUTION,
           }).addTo(map);
           window.L.polyline(points, {
             color: "#4f46e5", weight: 4, opacity: 0.9, lineJoin: "round",
@@ -1019,6 +1199,13 @@
           ${lineChart(charge.curve || [], { valueKey: "power_kw", label: "kW" })}
         </section>
         <section class="card">
+          <div class="card-head"><h2>Cost</h2><span class="muted">${charge.manual_cost ? "saved total" : "energy × the configured rate"}</span></div>
+          <p class="muted small-note">What this charge actually cost you — enter 0 for a free charge. Leave it empty and save to go back to the configured rate.</p>
+          <input class="gps-device" type="number" inputmode="decimal" step="0.01" min="0" data-charge-cost value="${charge.manual_cost ? esc(charge.cost) : ""}" placeholder="${charge.cost === null ? "Total paid" : esc(charge.cost)}" aria-label="Total paid for this charge">
+          <button class="chip" data-save-cost>Save cost</button>
+          ${charge.manual_cost ? `<button class="link" data-clear-cost>Use the rate</button>` : ""}
+        </section>
+        <section class="card">
           <div class="pairs wide">
             <div><span>Battery</span><strong>${charge.soc_start === null ? "–" : `${num(charge.soc_start)}% → ${num(charge.soc_end)}%`}</strong></div>
             <div><span>Range</span><strong>${charge.range_start_km === null ? "–" : `${num(charge.range_start_km)} → ${num(charge.range_end_km)} km`}</strong></div>
@@ -1070,6 +1257,10 @@
       if (evcPull) evcPull.addEventListener("click", () => this._pullEvconduit());
       const evcClear = this.shadowRoot.querySelector("[data-evc-clear]");
       if (evcClear) evcClear.addEventListener("click", () => this._clearEvconduit());
+      const saveCost = this.shadowRoot.querySelector("[data-save-cost]");
+      if (saveCost) saveCost.addEventListener("click", () => this._saveChargeCost(false));
+      const clearCost = this.shadowRoot.querySelector("[data-clear-cost]");
+      if (clearCost) clearCost.addEventListener("click", () => this._saveChargeCost(true));
       const enable = this.shadowRoot.querySelector("[data-enable]");
       if (enable) enable.addEventListener("click", () => this._enableRecording());
       const disable = this.shadowRoot.querySelector("[data-disable]");
@@ -1212,6 +1403,14 @@
     .check { display: flex; align-items: center; gap: 8px; font-size: 13px; margin: 4px 0 10px; }
     .check input { width: auto; }
     .imports .file-cell { text-align: left; max-width: 260px; overflow-wrap: anywhere; }
+    .badge.warn { background: rgba(217, 119, 6, .14); color: #d97706; }
+    .findings { margin: 0 0 12px; padding-left: 18px; font-size: 13px; line-height: 1.6; }
+    .findings li { margin: 2px 0; }
+    .flag-on { color: #d97706; }
+    .flag-off { color: var(--xc-muted); }
+    .flag-unknown { color: var(--xc-muted); font-style: italic; font-weight: 500; }
+    .parked-row { cursor: default; }
+    .parked-row:hover { background: transparent; border-radius: 0; }
     @media (max-width: 860px) {
       .kpis, .kpis.small { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .grid-2 { grid-template-columns: 1fr; }

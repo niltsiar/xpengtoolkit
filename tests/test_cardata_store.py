@@ -46,7 +46,7 @@ class StoreTest(unittest.TestCase):
                     "SELECT name FROM sqlite_master WHERE type = 'table'"
                 )
             }
-        for table in ("samples", "trips", "trip_points", "charges", "charge_points", "daily", "vehicles", "meta"):
+        for table in ("samples", "wakes", "trips", "trip_points", "charges", "charge_points", "daily", "vehicles", "meta"):
             self.assertIn(table, names)
 
     def test_samples_are_deduplicated_on_vin_and_timestamp(self):
@@ -58,12 +58,98 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(len(held), 1)
         self.assertEqual(held[0]["soc"], 50.0, "the first row for an instant wins")
 
+    def test_wakes_round_trip_and_deduplicate(self):
+        row = {
+            "vin": VIN, "ts": 5000, "kind": "full", "bytes": 4909, "soc": 69.0,
+            "mode": 1, "source": "integration", "query_kind": "force_upload",
+            "gap_s": 8400,
+        }
+        with store.opened(self.path) as conn:
+            self.assertEqual(store.insert_wakes(conn, [row]), 1)
+            self.assertEqual(store.insert_wakes(conn, [dict(row, source="car")]), 0)
+            held = store.wakes_between(conn, VIN, 0, 6000)
+            self.assertEqual(store.wake_count(conn, VIN), 1)
+            self.assertEqual(store.oldest_wake(conn, VIN), 5000)
+        self.assertEqual(len(held), 1)
+        self.assertEqual(held[0]["source"], "integration", "the first row wins")
+        self.assertEqual(held[0]["gap_s"], 8400)
+
+    def test_wake_tracking_since_stays_at_the_install_time_after_a_wake(self):
+        with store.opened(self.path) as conn:
+            since = store.wake_tracking_since(conn, VIN)
+            self.assertIsNotNone(since, "a fresh store dates its wake recording")
+            store.insert_wakes(conn, [{"vin": VIN, "ts": since + 100, "kind": "full"}])
+            self.assertEqual(
+                store.wake_tracking_since(conn, VIN), since,
+                "the first wake must not move the start of the watched window",
+            )
+
+    def test_pruning_removes_old_wakes(self):
+        with store.opened(self.path) as conn:
+            store.insert_wakes(conn, [
+                {"vin": VIN, "ts": 1000, "kind": "full"},
+                {"vin": VIN, "ts": 9000, "kind": "full"},
+            ])
+            removed = store.delete_wakes_before(conn, VIN, 5000)
+            self.assertEqual(removed, 1)
+            self.assertEqual(store.wake_count(conn, VIN), 1)
+
     def test_samples_are_ordered_and_ranged(self):
         rows = [{"vin": VIN, "ts": ts, "soc": ts / 10, "source": "mqtt"} for ts in (300, 100, 200, 400)]
         with store.opened(self.path) as conn:
             store.insert_samples(conn, rows)
             held = store.samples_between(conn, VIN, 150, 350)
         self.assertEqual([row["ts"] for row in held], [200, 300])
+
+    def test_cause_signals_round_trip_and_since_is_the_first(self):
+        rows = [
+            {"vin": VIN, "ts": 1000, "soc": 50, "source": "mqtt"},
+            {"vin": VIN, "ts": 2000, "soc": 49, "xguard": 1, "trunk_power": 0,
+             "hvac": 1, "hvac_kind": "cool", "keep_warm": None, "source": "mqtt"},
+        ]
+        with store.opened(self.path) as conn:
+            store.insert_samples(conn, rows)
+            held = store.samples_between(conn, VIN, 0, 3000)
+            since = store.signals_since(conn, VIN)
+        self.assertIsNone(held[0]["xguard"], "an older frame reported nothing")
+        self.assertEqual(held[1]["xguard"], 1)
+        self.assertEqual(held[1]["hvac_kind"], "cool")
+        self.assertEqual(since, 2000)
+
+    def test_signals_since_is_none_when_nothing_was_reported(self):
+        with store.opened(self.path) as conn:
+            store.insert_samples(conn, [{"vin": VIN, "ts": 1000, "soc": 50}])
+            self.assertIsNone(store.signals_since(conn, VIN))
+
+    def test_a_schema_4_store_is_migrated_with_the_signal_columns(self):
+        conn = store.connect(self.path)
+        conn.executescript(
+            """
+            CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE samples(
+                vin TEXT NOT NULL, ts INTEGER NOT NULL, soc REAL, range_km REAL,
+                odometer_km REAL, speed_kmh REAL, power_kw REAL, lat REAL, lon REAL,
+                heading REAL, charging INTEGER, plugged INTEGER, shift TEXT,
+                cabin_c REAL, outside_c REAL, tyre_fl REAL, tyre_fr REAL,
+                tyre_rl REAL, tyre_rr REAL, source TEXT,
+                PRIMARY KEY (vin, ts)
+            ) WITHOUT ROWID;
+            INSERT INTO meta VALUES ('schema_version', '4');
+            INSERT INTO samples(vin, ts, soc) VALUES ('%s', 1000, 55);
+            """
+            % VIN
+        )
+        conn.commit()
+        conn.close()
+        with store.opened(self.path) as conn:
+            columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(samples)")
+            }
+            kept = store.samples_between(conn, VIN, 0, 2000)
+        for column in ("xguard", "trunk_power", "hvac", "hvac_kind", "keep_warm"):
+            self.assertIn(column, columns)
+        self.assertEqual(kept[0]["soc"], 55.0, "existing rows survive the migration")
+        self.assertIsNone(kept[0]["xguard"], "the new columns start unknown")
 
     def test_replacing_trips_removes_the_old_window_only(self):
         def trip(ts: int) -> dict:
@@ -137,7 +223,20 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(removed, 1)
         self.assertEqual([row["ts"] for row in remaining], [500, 900])
 
+    def test_import_history_can_report_what_the_cap_left_out(self):
+        with store.opened(self.path) as conn:
+            self.assertEqual(store.imports_total(conn), 0)
+            for index in range(3):
+                store.record_import(
+                    conn, filename=f"2026-12-0{index + 1}-1400-abc.zip",
+                    imported_at=1000 + index, trips=1, charges=0, skipped=0,
+                    seconds=1.0,
+                )
+            self.assertEqual(store.imports_total(conn), 3)
+            self.assertEqual(len(store.imports_recent(conn, 2)), 2)
+
     def test_vehicle_keeps_fields_it_is_not_given(self):
+
         with store.opened(self.path) as conn:
             store.upsert_vehicle(conn, VIN, name="G6", capacity_kwh=87.5)
             store.upsert_vehicle(conn, VIN, model="G6 Performance")
@@ -145,6 +244,72 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(held["name"], "G6")
         self.assertEqual(held["model"], "G6 Performance")
         self.assertEqual(held["capacity_kwh"], 87.5)
+
+
+def _charge(charge_id="charge:L1NNSGHA0SB000000:2000", started=2000, **overrides):
+    row = {
+        "id": charge_id, "vin": VIN, "started_at": started, "ended_at": started + 3600,
+        "energy_kwh": 20.0, "soc_start": 40, "soc_end": 70, "range_start_km": 200,
+        "range_end_km": 350, "peak_power_kw": 7.0, "avg_power_kw": 6.5,
+        "duration_s": 3600, "is_dc": 0, "odometer_km": 12000.0, "cost": None,
+        "currency": None, "start_lat": None, "start_lon": None, "estimated": 0,
+    }
+    row.update(overrides)
+    return row
+
+
+class ChargeCostTest(unittest.TestCase):
+    """Issue #58: what one charge actually cost, saved and kept across rebuilds."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = f"{self.tmp.name}/cardata.db"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _get(self, charge_id="charge:L1NNSGHA0SB000000:2000"):
+        with store.opened(self.path) as conn:
+            return store.charge(conn, VIN, charge_id)
+
+    def test_setting_and_clearing_the_total(self):
+        with store.opened(self.path) as conn:
+            store.replace_charges(conn, VIN, 0, 2**40, [_charge()], {})
+            self.assertTrue(
+                store.set_charge_cost(conn, VIN, "charge:L1NNSGHA0SB000000:2000", 12.5, "EUR")
+            )
+            self.assertFalse(store.set_charge_cost(conn, VIN, "charge:nope", 1.0, "EUR"))
+        row = self._get()
+        self.assertEqual(row["cost"], 12.5)
+        self.assertEqual(row["currency"], "EUR")
+        with store.opened(self.path) as conn:
+            self.assertTrue(
+                store.set_charge_cost(conn, VIN, "charge:L1NNSGHA0SB000000:2000", None)
+            )
+        self.assertIsNone(self._get()["cost"])
+        self.assertIsNone(self._get()["currency"])
+
+    def test_a_rebuild_keeps_the_saved_total(self):
+        with store.opened(self.path) as conn:
+            store.replace_charges(conn, VIN, 0, 2**40, [_charge(cost=12.5, currency="EUR")], {})
+            # The rebuild re-derives the charge with cost None, same id.
+            store.replace_charges(conn, VIN, 0, 2**40, [_charge()], {})
+        self.assertEqual(self._get()["cost"], 12.5)
+        self.assertEqual(self._get()["currency"], "EUR")
+
+    def test_a_free_charge_keeps_its_zero(self):
+        with store.opened(self.path) as conn:
+            store.replace_charges(conn, VIN, 0, 2**40, [_charge()], {})
+            store.set_charge_cost(conn, VIN, "charge:L1NNSGHA0SB000000:2000", 0.0, "EUR")
+            store.replace_charges(conn, VIN, 0, 2**40, [_charge()], {})
+        self.assertEqual(self._get()["cost"], 0.0)
+
+    def test_clearing_returns_the_charge_to_the_rate(self):
+        with store.opened(self.path) as conn:
+            store.replace_charges(conn, VIN, 0, 2**40, [_charge(cost=12.5, currency="EUR")], {})
+            store.set_charge_cost(conn, VIN, "charge:L1NNSGHA0SB000000:2000", None)
+            store.replace_charges(conn, VIN, 0, 2**40, [_charge()], {})
+        self.assertIsNone(self._get()["cost"])
 
 
 if __name__ == "__main__":
