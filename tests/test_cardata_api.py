@@ -189,6 +189,12 @@ class SettingsSaveTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.entry.options[CONST.CONF_CARDATA_RATE], 0.3)
         self.assertEqual(self.hass.config_entries.reloads, ["E1"])
 
+    async def test_a_public_http_address_for_evconduit_is_refused(self):
+        with self.assertRaises(api.web.HTTPBadRequest) as caught:
+            await self.view.post(_Request({"evconduit_url": "http://backend.evconduit.com"}))
+        self.assertIn("https://", caught.exception.reason)
+        self.assertEqual(self.hass.config_entries.reloads, [])
+
     async def test_an_unchanged_save_leaves_the_next_options_change_its_reload(self):
         await self.view.post(_Request({"enabled": True}))
         await _settle()

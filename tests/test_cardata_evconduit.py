@@ -88,6 +88,16 @@ class UrlTest(unittest.TestCase):
         self.assertEqual(evc.normalize_base("https://x.test/"), "https://x.test")
         self.assertEqual(evc.normalize_base("x.test"), "https://x.test")
 
+    def test_plain_http_is_only_for_a_local_host(self):
+        for host in ("localhost", "127.0.0.1", "192.168.1.5:8000", "100.64.0.9",
+                     "[fd00::5]:8000", "evconduit", "nas.local", "nas.lan"):
+            with self.subTest(host=host):
+                self.assertEqual(evc.normalize_base(f"http://{host}/"), f"http://{host}")
+        for host in ("backend.evconduit.com", "8.8.8.8", "[2001:4860:4860::8888]",
+                     "[::ffff:8.8.8.8]", "local.example.com", "[broken"):
+            with self.subTest(host=host), self.assertRaises(evc.EvconduitError):
+                evc.normalize_base(f"http://{host}")
+
     def test_url_carries_the_window_and_cursor(self):
         url = evc.export_files_url(
             "https://x.test/", updated_since="2026-10-01T00:00:00Z", cursor="abc"

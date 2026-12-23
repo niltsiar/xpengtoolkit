@@ -205,7 +205,12 @@ windows already recorded (including the newest day) and windows after the start
 of local recording that hold no live charge to replace, downloads the rest through the returned signed URL,
 imports them and deletes each downloaded ZIP after a successful import. A ZIP
 whose import fails stays in the `failed/` folder, like a failed folder import.
-An export that fails to download or to import is tried again on the next pull.
+An export that fails to download or to import is tried again on the next pull. If
+its file cannot be read a second time, the panel says so and it is not fetched
+again; `failed/` holds one copy of it. Move that file back to the folder to retry.
+The base URL must be `https://`, because each listing carries the key. Plain
+`http://` is only for a local server: a private address, or a name without a dot
+or under `.local`, `.lan`, `.internal` or `.home.arpa`.
 Only that read-only listing is called; the signed download needs no key, and the
 key is not sent on to a redirect target. The key is stored in the config entry
 and can be removed from the panel.

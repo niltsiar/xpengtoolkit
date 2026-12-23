@@ -30,6 +30,7 @@ import os
 import queue
 import re
 import shutil
+import sqlite3
 import threading
 import time
 import zipfile
@@ -59,6 +60,8 @@ EVCONDUIT_INTERVAL_SECONDS = 6 * 3600
 #: Meta keys in the store.
 _WATERMARK_KEY = "evconduit_watermark"
 _SEEN_KEY = "evconduit_seen"
+#: Ids of exports that could not be read once. The second time is the last.
+_UNREADABLE_KEY = "evconduit_unreadable"
 
 #: Two export sessions that start within this of each other are the same event
 #: seen in two overlapping rolling-window exports.
@@ -291,6 +294,7 @@ def import_zip(
     except Exception as err:  # noqa: BLE001 - a bad file is a recorded failure
         result["error"] = f"{type(err).__name__}: {err}"
         result["error_type"] = type(err).__name__
+        result["unreadable"] = _is_unreadable(err)
         result["seconds"] = round(time.time() - started, 2)
         with cardata_store.opened(store_path) as conn:
             cardata_store.record_import(
@@ -360,6 +364,7 @@ def import_zip(
                 break
             except Exception as err:  # noqa: BLE001 - a replaced/truncated file
                 result["archive_error"] = f"{type(err).__name__}: {err}"
+                result["unreadable"] = _is_unreadable(err)
                 break
             batch.append((
                 vin, ts, dataset,
@@ -389,6 +394,11 @@ def import_zip(
             error=result.get("archive_error"), digest=digest,
         )
     return result
+
+
+def _is_unreadable(err: Exception) -> bool:
+    """Whether the file caused *err*, not the store, the disk or the memory."""
+    return not isinstance(err, (sqlite3.Error, OSError, MemoryError))
 
 
 def _check_unpacked_size(path: str) -> None:
@@ -454,6 +464,8 @@ class CardataImporter:
         self.evconduit_key = (evconduit_key or "").strip() or None
         self.user_agent = user_agent or cardata_evconduit.DEFAULT_USER_AGENT
         self._evconduit_last: dict[str, Any] | None = None
+        #: Whether the last file failed because of its own content.
+        self._last_unreadable = False
         self._queue: queue.Queue[str | None] = queue.Queue()
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -568,11 +580,18 @@ class CardataImporter:
         result: dict[str, Any] = {
             "checked": 0, "downloaded": 0, "skipped": 0, "error": None,
         }
-        base = cardata_evconduit.normalize_base(self.evconduit_url)
+        try:
+            base = cardata_evconduit.normalize_base(self.evconduit_url)
+        except cardata_evconduit.EvconduitError as err:
+            result.update(error=str(err), at=int(time.time()))
+            self._evconduit_last = result
+            _LOGGER.warning("XPENG cardata EVConduit pull: %s", err)
+            return result
         try:
             with cardata_store.opened(self.store_path) as conn:
                 watermark = cardata_store.get_meta(conn, _WATERMARK_KEY)
                 raw_seen = cardata_store.get_meta(conn, _SEEN_KEY) or "[]"
+                raw_unreadable = cardata_store.get_meta(conn, _UNREADABLE_KEY) or "[]"
             if not watermark:
                 start = datetime.now(tz=timezone.utc) - timedelta(
                     days=cardata_evconduit.INITIAL_LOOKBACK_DAYS
@@ -583,6 +602,10 @@ class CardataImporter:
                 seen = dict.fromkeys(json.loads(raw_seen))
             except (TypeError, ValueError):
                 seen = {}
+            try:
+                unreadable = dict.fromkeys(json.loads(raw_unreadable))
+            except (TypeError, ValueError):
+                unreadable = {}
         except Exception as err:  # noqa: BLE001 - store trouble is reported
             result["error"] = f"{type(err).__name__}: {err}"
             self._evconduit_last = {**result, "at": int(time.time())}
@@ -659,8 +682,24 @@ class CardataImporter:
                 # The normal import path, with GPS. EVConduit keeps the source.
                 if not self._process(final, keep_imported=False):
                     result["error"] = self._last_error or f"Import of {item.id} failed"
-                    failed.append(item)
+                    if not self._last_unreadable:
+                        failed.append(item)
+                    elif item.id not in unreadable:
+                        unreadable[item.id] = None
+                        failed.append(item)
+                    else:
+                        del unreadable[item.id]
+                        seen[item.id] = None
+                        # A damaged ZIP can still wait in the folder for a retry.
+                        if self._held_failures.pop(final, None):
+                            self._move(final, "failed")
+                        result["error"] = (
+                            f"Export {item.id} could not be read twice and is not "
+                            f"fetched again. The file is in {self.directory}/failed. "
+                            f"Last error: {self._last_error}"
+                        )
                     continue
+                unreadable.pop(item.id, None)
                 seen[item.id] = None
                 result["downloaded"] += 1
 
@@ -684,6 +723,9 @@ class CardataImporter:
                     cardata_store.set_meta(conn, _WATERMARK_KEY, new_watermark)
                 cardata_store.set_meta(
                     conn, _SEEN_KEY, json.dumps(list(seen)[-500:])
+                )
+                cardata_store.set_meta(
+                    conn, _UNREADABLE_KEY, json.dumps(list(unreadable)[-500:])
                 )
         except Exception as err:  # noqa: BLE001
             result["error"] = result["error"] or f"{type(err).__name__}: {err}"
@@ -732,6 +774,10 @@ class CardataImporter:
             imported_trips, imported_charges, archive_samples = 0, 0, 0
             gps_tracks = 0
         try:
+            evconduit_url = cardata_evconduit.normalize_base(self.evconduit_url)
+        except cardata_evconduit.EvconduitError:
+            evconduit_url = self.evconduit_url
+        try:
             pending = len(self._pending_files())
         except OSError:
             pending = 0
@@ -754,7 +800,7 @@ class CardataImporter:
             "evconduit": {
                 "enabled": self.evconduit_enabled,
                 "configured": bool(self.evconduit_key),
-                "url": cardata_evconduit.normalize_base(self.evconduit_url),
+                "url": evconduit_url,
                 "last": self._evconduit_last,
             },
             "last_error": self._last_error,
@@ -888,6 +934,7 @@ class CardataImporter:
 
     def _process(self, path: str, *, keep_imported: bool = True) -> bool:
         """Import one file; True when it is imported (a duplicate counts)."""
+        self._last_unreadable = False
         if not os.path.isfile(path):
             return False
         try:
@@ -930,6 +977,7 @@ class CardataImporter:
             )
             if result.get("error") or result.get("archive_error"):
                 self._last_error = result.get("error") or result.get("archive_error")
+                self._last_unreadable = bool(result.get("unreadable"))
                 if fresh and result.get("error_type") in (
                     "EOFError", "BadZipFile", "LargeZipFile"
                 ):
@@ -976,7 +1024,13 @@ class CardataImporter:
         target_dir = os.path.join(self.directory, folder)
         try:
             os.makedirs(target_dir, exist_ok=True)
-            target = os.path.join(target_dir, os.path.basename(path))
+            name = os.path.basename(path)
+            target = os.path.join(target_dir, name)
+            if folder == "failed" and name.startswith("evconduit-"):
+                # The same export again: keep only this copy.
+                copies = re.compile(rf"(\d{{8}}-\d{{6}}-)?{re.escape(name)}")
+                for old in filter(copies.fullmatch, os.listdir(target_dir)):
+                    os.unlink(os.path.join(target_dir, old))
             if os.path.exists(target):
                 stamp = datetime.now(tz=self.tz).strftime("%Y%m%d-%H%M%S")
                 target = os.path.join(target_dir, f"{stamp}-{os.path.basename(path)}")

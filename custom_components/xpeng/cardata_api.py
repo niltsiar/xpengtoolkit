@@ -26,6 +26,7 @@ from homeassistant.core import HomeAssistant
 
 from . import cardata_analytics as analytics
 from . import cardata_derive, cardata_store
+from .cardata_evconduit import EvconduitError, normalize_base
 from .const import (
     CONF_CARDATA_CURRENCY,
     CONF_CARDATA_ENABLED,
@@ -726,6 +727,10 @@ class CardataSettingsView(_CardataView):
                 raise web.HTTPBadRequest(
                     reason="evconduit_url must be an http(s) origin"
                 )
+            try:
+                normalize_base(url)
+            except EvconduitError as err:
+                raise web.HTTPBadRequest(reason=str(err)) from None
             options[CONF_CARDATA_EVCONDUIT_URL] = url.rstrip("/")
         if body.get("evconduit_clear_key"):
             options.pop(CONF_CARDATA_EVCONDUIT_KEY, None)
