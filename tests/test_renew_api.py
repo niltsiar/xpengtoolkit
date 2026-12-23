@@ -179,6 +179,25 @@ class TestToolProcess(ApiCase):
         with mock.patch.dict(self.server.os.environ, environ or {}):
             return self.server._mint_pair()
 
+    def test_the_tool_gets_its_two_secrets_and_no_others(self):
+        self.server.SOLVER_URL = "http://solver:8080"
+        self.server.SOLVER_TOKEN = "solver-secret"
+        self._mint(
+            "open(%r, 'w').write(json.dumps(dict(os.environ)))"
+            % str(self.folder / "env.json"),
+            {
+                "PASSWORD": "secret-password", "RENEW_TOKEN": "renew-secret",
+                "SUPERVISOR_TOKEN": "ha", "HASSIO_TOKEN": "ha", "HA_TOKEN": "ha",
+                "https_proxy": "http://proxy:3128",
+            },
+        )
+        seen = json.loads((self.folder / "env.json").read_text())
+        self.assertEqual(seen["XPENG_PASSWORD"], "secret-password")
+        self.assertEqual(seen["XPENG_CAPTCHA_SOLVER_TOKEN"], "solver-secret")
+        self.assertEqual(seen["https_proxy"], "http://proxy:3128")
+        for name in ("PASSWORD", "RENEW_TOKEN", "SUPERVISOR_TOKEN", "HASSIO_TOKEN", "HA_TOKEN"):
+            self.assertNotIn(name, seen)
+
     def test_a_login_does_not_depend_on_the_extra_mqtt_call(self):
         ok, _detail = self._mint("sys.exit('--mqtt' in sys.argv)")
         self.assertTrue(ok)

@@ -58,6 +58,8 @@ INVALID_GRACE_SECONDS = 1800
 STARTUP_SETTLE_SECONDS = 60
 #: The onboarding tool's exit code for "XPENG refused this login".
 LOGIN_REFUSED_EXIT = 3
+#: The image's unprivileged account, which runs the browser.
+BROWSER_USER = "pwuser"
 
 
 def _options() -> dict:
@@ -348,6 +350,16 @@ def _write_run_log(stdout: str, stderr: str) -> None:
         _log("could not write %s: %s" % (path, exc))
 
 
+#: What the onboarding tool and its browser may see of this app's environment.
+_TOOL_ENV = frozenset({
+    "PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR",
+    "PLAYWRIGHT_BROWSERS_PATH", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+    "XPENG_CHROME", "XPENG_GUARDIAN_CHROME", "XPENG_GUARDIAN_TIMEOUT_MS",
+    "XPENG_CAPTCHA_SOLVER", "XPENG_CAPTCHA_SOLVER_TOKEN",
+})
+
+
 class LoginRefused(Exception):
     """XPENG answered the login with a refusal that is not the captcha."""
 
@@ -373,6 +385,8 @@ def _mint_pair() -> tuple[bool, str]:
         "--guardian-headless",
         "--save",
     ]
+    if os.geteuid() == 0:
+        cmd += ["--browser-user", BROWSER_USER]
     device_id = _device_id()
     if device_id:
         cmd += ["--device-id", device_id]
@@ -381,8 +395,9 @@ def _mint_pair() -> tuple[bool, str]:
 
     # The child runs a browser on XPENG's and NetEase's live JavaScript. It
     # never calls Core, so it gets no Supervisor token: a browser exploit must
-    # not be able to reach Home Assistant's API with it.
-    env = {k: v for k, v in os.environ.items() if k not in ("SUPERVISOR_TOKEN", "HASSIO_TOKEN")}
+    # not be able to reach Home Assistant's API with it. The tool removes the two
+    # secrets below from its environment before it starts the browser.
+    env = {k: v for k, v in os.environ.items() if k.upper() in _TOOL_ENV}
     env["XPENG_PASSWORD"] = PASSWORD
     if SOLVER_URL and SOLVER_TOKEN:
         env["XPENG_CAPTCHA_SOLVER_TOKEN"] = SOLVER_TOKEN
@@ -1269,6 +1284,11 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT") or OPTIONS.get("port") or 8090)
+    try:
+        # The browser runs as another user, and a mounted file can be open to all.
+        os.chmod(os.environ.get("OPTIONS_PATH", "/data/options.json"), 0o600)
+    except OSError:
+        pass
     if SOLVER_URL_NOTE:
         # Startup, not first renewal: a corrected address is worth seeing before
         # the run that would have failed cryptically three hours later.
