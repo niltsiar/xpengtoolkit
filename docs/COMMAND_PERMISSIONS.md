@@ -105,10 +105,17 @@ The event carries `what` (service or entity id), `group`, `group_label`, `mode`,
 ## Allow wake
 
 Waking a sleeping car costs a little of its 12V battery, so it is a separate toggle
-rather than part of any group. With it off the integration is strictly passive: it
-sends queries only, and the sensors are staler for it. The watchdog honours it too,
-degrading to a passive query instead of a force-upload. Charge and drive polls are
-unaffected - the car is already awake.
+rather than part of any group. With it off the integration never wakes a parked car by
+itself, and the sensors are staler for it. The watchdog honours it too, degrading to a
+passive query instead of a force-upload. The **Wake vehicle** and **Force update**
+buttons and the `xpeng.force_update` service are refused.
+
+Two force-uploads stay:
+
+* A car that charges or drives is still asked at the normal interval. It is already
+  awake.
+* A lock, unlock or X-Guard command from the entity is followed by one refresh. The
+  command itself already reaches the car.
 
 ## Importing credentials
 

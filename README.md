@@ -1253,10 +1253,12 @@ lists which services and entities fall in each - the table there is generated fr
 code and a test fails if the two disagree.
 
 **Allow wake** is a separate toggle. Waking a sleeping car costs a little of its 12V
-battery and is only used to pull a fresh full state; with it off the integration is
-strictly passive and sends queries only, at the price of staler sensors. The internal
-watchdog honours it too, degrading to a passive query instead of a force-upload, and
-a lock schedules no `parked_lock` force-upload and no query for it.
+battery and is only used to pull a fresh full state; with it off the integration never
+wakes a parked car by itself, at the price of staler sensors. It still asks a car that
+charges or drives, and refreshes the state once after a lock or X-Guard command that
+you send from the entity. The internal watchdog honours the toggle too, degrading to a
+passive query instead of a force-upload, and a lock schedules no `parked_lock`
+force-upload and no query for it.
 
 **Window and charge-port controls are separate.** Window opening vents. The
 0.6.26 release uses the official app's service-12 close command. A P7+ owner
@@ -1299,7 +1301,7 @@ on rather than discovered later. The event fields and a ready-made automation ar
   integration's `certs/` folder)
 - **Command permissions** - the presets (Safe Plus by default for a new entry, Full
   access for an entry that predates the option) or the per-group matrix described above
-- **Allow wake** - whether the integration may wake a sleeping car
+- **Allow wake** - whether the integration may wake a sleeping car by itself
 - **Motorized charge-port controls** - on by default. Turn it off for a car with a
   manual charge flap: the open/close charge-port buttons and services are then not
   offered, because the car cannot act on them; the charge-port state sensor is

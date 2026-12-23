@@ -24,7 +24,7 @@
           "email_code": "6-cijferige code die naar je e-mail is gestuurd",
           "usable_battery_kwh": "Stel dit in op de batterij van je auto, aan de hand van het getal waaronder die bekend is. Een VIN geeft alleen de modelfamilie, dus niets kan dit voor je invullen. Bruikbare kWh: G6 66,0-batterij = 65,3 | G6 68,5 = 67,8 | G6 80,8 = 80,0 | G6 87,5 (MY24 NMC) = 87,5 | G9 78,2 = 75,8 | G9 79,0 = 78,2 | G9 93,1 (LFP, MY25 en later) = 92,2 | G9 98,0 (NMC, MY23-24) = 93,1. Alleen de schatting van het verbruik bij stilstand gebruikt dit.",
           "command_mode": "Safe Plus is de standaard voor een nieuwe installatie: status, klimaat, verlichting, vergrendelen en laden, waarbij ontgrendelen, de kofferbak en de ramen, OTA en ruwe commando's uitgeschakeld blijven. Read only en Safe zijn beperkter; Full access omvat ontgrendelen. Custom wordt aangeboden onder Configureren.",
-          "allow_wake": "Een slapende auto wekken kost een beetje van de 12V-batterij en wordt alleen gebruikt om een verse volledige status op te halen. Laad- en ritpeilingen worden niet beïnvloed."
+          "allow_wake": "Een slapende auto wekken kost een beetje van de 12V-batterij. Als dit uit staat, wekt de integratie een geparkeerde auto nooit uit zichzelf, waardoor de sensoren ouder kunnen zijn. Ze vraagt een auto die laadt of rijdt nog steeds om updates en ververst de status één keer na een vergrendel- of X-Guard-opdracht die je verstuurt."
         }
       },
       "reauth_confirm": {
@@ -63,7 +63,7 @@
           "vin": "Het VIN van 17 tekens van je voertuig - het bepaalt de entiteits-ID's van deze vermelding.",
           "usable_battery_kwh": "Stel dit in op de batterij van je auto, aan de hand van het getal waaronder die bekend is. Een VIN geeft alleen de modelfamilie, dus niets kan dit voor je invullen. Bruikbare kWh: G6 66,0-batterij = 65,3 | G6 68,5 = 67,8 | G6 80,8 = 80,0 | G6 87,5 (MY24 NMC) = 87,5 | G9 78,2 = 75,8 | G9 79,0 = 78,2 | G9 93,1 (LFP, MY25 en later) = 92,2 | G9 98,0 (NMC, MY23-24) = 93,1. Alleen de schatting van het verbruik bij stilstand gebruikt dit.",
           "command_mode": "Safe Plus is de standaard voor een nieuwe installatie: status, klimaat, verlichting, vergrendelen en laden, waarbij ontgrendelen, de kofferbak en de ramen, OTA en ruwe commando's uitgeschakeld blijven. Read only en Safe zijn beperkter; Full access omvat ontgrendelen. Custom wordt aangeboden onder Configureren.",
-          "allow_wake": "Een slapende auto wekken kost een beetje van de 12V-batterij en wordt alleen gebruikt om een verse volledige status op te halen. Laad- en ritpeilingen worden niet beïnvloed."
+          "allow_wake": "Een slapende auto wekken kost een beetje van de 12V-batterij. Als dit uit staat, wekt de integratie een geparkeerde auto nooit uit zichzelf, waardoor de sensoren ouder kunnen zijn. Ze vraagt een auto die laadt of rijdt nog steeds om updates en ververst de status één keer na een vergrendel- of X-Guard-opdracht die je verstuurt."
         }
       },
       "email_password": {
@@ -99,7 +99,7 @@
           "vin": "Wordt uit het tokenbestand gelezen als daar een VIN in staat, dus laat dit meestal leeg",
           "usable_battery_kwh": "Stel dit in op de batterij van je auto, aan de hand van het getal waaronder die bekend is. Een VIN geeft alleen de modelfamilie, dus niets kan dit voor je invullen. Bruikbare kWh: G6 66,0-batterij = 65,3 | G6 68,5 = 67,8 | G6 80,8 = 80,0 | G6 87,5 (MY24 NMC) = 87,5 | G9 78,2 = 75,8 | G9 79,0 = 78,2 | G9 93,1 (LFP, MY25 en later) = 92,2 | G9 98,0 (NMC, MY23-24) = 93,1. Alleen de schatting van het verbruik bij stilstand gebruikt dit.",
           "command_mode": "Safe Plus is de standaard voor een nieuwe installatie: status, klimaat, verlichting, vergrendelen en laden, waarbij ontgrendelen, de kofferbak en de ramen, OTA en ruwe commando's uitgeschakeld blijven. Read only en Safe zijn beperkter; Full access omvat ontgrendelen. Custom wordt aangeboden onder Configureren.",
-          "allow_wake": "Een slapende auto wekken kost een beetje van de 12V-batterij en wordt alleen gebruikt om een verse volledige status op te halen. Laad- en ritpeilingen worden niet beïnvloed."
+          "allow_wake": "Een slapende auto wekken kost een beetje van de 12V-batterij. Als dit uit staat, wekt de integratie een geparkeerde auto nooit uit zichzelf, waardoor de sensoren ouder kunnen zijn. Ze vraagt een auto die laadt of rijdt nog steeds om updates en ververst de status één keer na een vergrendel- of X-Guard-opdracht die je verstuurt."
         }
       },
       "command_mode": {
@@ -111,7 +111,7 @@
         },
         "data_description": {
           "command_mode": "Safe Plus is de standaard voor een nieuwe installatie: status, klimaat, verlichting, vergrendelen en laden, waarbij ontgrendelen, de kofferbak en de ramen, OTA en ruwe commando's uitgeschakeld blijven. Read only en Safe zijn beperkter; Full access is wat de integratie deed voordat deze optie bestond, en omvat ontgrendelen. Kies Custom om in plaats daarvan per capaciteitsgroep te kiezen.",
-          "allow_wake": "Een slapende auto wekken kost een beetje van de 12V-batterij en wordt alleen gebruikt om een verse volledige status op te halen. Zet je dit uit, dan is de integratie strikt passief, ten koste van verouderde sensoren."
+          "allow_wake": "Een slapende auto wekken kost een beetje van de 12V-batterij. Als dit uit staat, wekt de integratie een geparkeerde auto nooit uit zichzelf, waardoor de sensoren ouder kunnen zijn. Ze vraagt een auto die laadt of rijdt nog steeds om updates en ververst de status één keer na een vergrendel- of X-Guard-opdracht die je verstuurt."
         }
       }
     },
@@ -182,7 +182,7 @@
         },
         "data_description": {
           "command_mode": "Read only, Safe, Safe Plus en Full access zijn presets; Custom opent een tweede scherm waarin je elke capaciteitsgroep op Full, Read only of Disabled kunt zetten. Een installatie die nooit is geconfigureerd blijft op Full access, dus dit wijzigen kan een automatisering niet plotseling een mogelijkheid ontnemen.",
-          "allow_wake": "Beïnvloedt alleen het wekken van een slapende auto voor een volledige statusupdate. Laad- en ritpeilingen worden niet beïnvloed, omdat de auto dan al wakker is.",
+          "allow_wake": "Een slapende auto wekken kost een beetje van de 12V-batterij. Als dit uit staat, wekt de integratie een geparkeerde auto nooit uit zichzelf, waardoor de sensoren ouder kunnen zijn. Ze vraagt een auto die laadt of rijdt nog steeds om updates en ververst de status één keer na een vergrendel- of X-Guard-opdracht die je verstuurt.",
           "scan_interval": "Hoe vaak de voertuigstatus via MQTT wordt opgevraagd (10-3600 seconden). De query dwingt alleen uploaden af terwijl de auto laadt of rijdt, dus hij wekt nooit een slapende auto; een laadhint verhoogt de peiling naar dit ritme.",
           "parked_scan_interval": "Passief query-interval tijdens stilstand (60-7200 seconden). Vertraagt ook de REST-peiling tijdens stilstand. Wekt de auto nooit.",
           "mqtt_refresh_interval": "Ritme voor opnieuw proberen bij een losgekoppelde MQTT-client, en de leeftijdsgrens achter de inloggegevenssensor (10-300 seconden). Inloggegevens worden op aanvraag aangemaakt vóór een verbinding; dit roteert nooit een actieve sessie.",

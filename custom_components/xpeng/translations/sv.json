@@ -24,7 +24,7 @@
           "email_code": "6-siffrig kod som skickades till din e-post",
           "usable_battery_kwh": "Ställ in detta efter bilens batteripaket, utifrån den siffra det är känt som. Ett VIN anger bara modellfamiljen, så inget kan välja detta åt dig. Användbar kWh: G6 66.0 paket = 65.3 | G6 68.5 = 67.8 | G6 80.8 = 80.0 | G6 87.5 (MY24 NMC) = 87.5 | G9 78.2 = 75.8 | G9 79.0 = 78.2 | G9 93.1 (LFP, MY25 och framåt) = 92.2 | G9 98.0 (NMC, MY23-24) = 93.1. Endast uppskattningen av parkeringsförbrukning använder den.",
           "command_mode": "Safe Plus är standard för en ny installation: status, klimat, ljus, låsning och laddning, medan upplåsning, bagageutrymme och fönster, OTA och råa kommandon är avstängda. Read only och Safe är snävare; Full access omfattar upplåsning. Custom erbjuds under Konfigurera.",
-          "allow_wake": "Att väcka en sovande bil kostar lite av dess 12V-batteri och används bara för att hämta ett färskt fullständigt tillstånd. Avfrågningar vid laddning och körning påverkas inte."
+          "allow_wake": "Att väcka en sovande bil drar lite av dess 12V-batteri. När detta är avstängt väcker integrationen aldrig en parkerad bil på egen hand, så sensorerna kan vara äldre. Den frågar fortfarande en bil som laddar eller kör efter uppdateringar, och den uppdaterar tillståndet en gång efter ett lås- eller X-Guard-kommando som du skickar."
         }
       },
       "reauth_confirm": {
@@ -63,7 +63,7 @@
           "vin": "Ditt fordons 17 tecken långa VIN – det avgör vilka entitets-ID:n den här posten får.",
           "usable_battery_kwh": "Ställ in detta efter bilens batteripaket, utifrån den siffra det är känt som. Ett VIN anger bara modellfamiljen, så inget kan välja detta åt dig. Användbar kWh: G6 66.0 paket = 65.3 | G6 68.5 = 67.8 | G6 80.8 = 80.0 | G6 87.5 (MY24 NMC) = 87.5 | G9 78.2 = 75.8 | G9 79.0 = 78.2 | G9 93.1 (LFP, MY25 och framåt) = 92.2 | G9 98.0 (NMC, MY23-24) = 93.1. Endast uppskattningen av parkeringsförbrukning använder den.",
           "command_mode": "Safe Plus är standard för en ny installation: status, klimat, ljus, låsning och laddning, medan upplåsning, bagageutrymme och fönster, OTA och råa kommandon är avstängda. Read only och Safe är snävare; Full access omfattar upplåsning. Custom erbjuds under Konfigurera.",
-          "allow_wake": "Att väcka en sovande bil kostar lite av dess 12V-batteri och används bara för att hämta ett färskt fullständigt tillstånd. Avfrågningar vid laddning och körning påverkas inte."
+          "allow_wake": "Att väcka en sovande bil drar lite av dess 12V-batteri. När detta är avstängt väcker integrationen aldrig en parkerad bil på egen hand, så sensorerna kan vara äldre. Den frågar fortfarande en bil som laddar eller kör efter uppdateringar, och den uppdaterar tillståndet en gång efter ett lås- eller X-Guard-kommando som du skickar."
         }
       },
       "email_password": {
@@ -99,7 +99,7 @@
           "vin": "Läses från tokenfilen när den innehåller ett, så lämna oftast detta tomt",
           "usable_battery_kwh": "Ställ in detta efter bilens batteripaket, utifrån den siffra det är känt som. Ett VIN anger bara modellfamiljen, så inget kan välja detta åt dig. Användbar kWh: G6 66.0 paket = 65.3 | G6 68.5 = 67.8 | G6 80.8 = 80.0 | G6 87.5 (MY24 NMC) = 87.5 | G9 78.2 = 75.8 | G9 79.0 = 78.2 | G9 93.1 (LFP, MY25 och framåt) = 92.2 | G9 98.0 (NMC, MY23-24) = 93.1. Endast uppskattningen av parkeringsförbrukning använder den.",
           "command_mode": "Safe Plus är standard för en ny installation: status, klimat, ljus, låsning och laddning, medan upplåsning, bagageutrymme och fönster, OTA och råa kommandon är avstängda. Read only och Safe är snävare; Full access omfattar upplåsning. Custom erbjuds under Konfigurera.",
-          "allow_wake": "Att väcka en sovande bil kostar lite av dess 12V-batteri och används bara för att hämta ett färskt fullständigt tillstånd. Avfrågningar vid laddning och körning påverkas inte."
+          "allow_wake": "Att väcka en sovande bil drar lite av dess 12V-batteri. När detta är avstängt väcker integrationen aldrig en parkerad bil på egen hand, så sensorerna kan vara äldre. Den frågar fortfarande en bil som laddar eller kör efter uppdateringar, och den uppdaterar tillståndet en gång efter ett lås- eller X-Guard-kommando som du skickar."
         }
       },
       "command_mode": {
@@ -111,7 +111,7 @@
         },
         "data_description": {
           "command_mode": "Safe Plus är standard för en ny installation: status, klimat, ljus, låsning och laddning, medan upplåsning, bagageutrymme och fönster, OTA och råa kommandon är avstängda. Read only och Safe är snävare; Full access är vad integrationen gjorde innan det här alternativet fanns, och omfattar upplåsning. Välj Custom för att i stället välja per kapabilitetsgrupp.",
-          "allow_wake": "Att väcka en sovande bil kostar lite av dess 12V-batteri och används bara för att hämta ett färskt fullständigt tillstånd. Stänger du av detta blir integrationen helt passiv, till priset av mer föråldrade sensorer."
+          "allow_wake": "Att väcka en sovande bil drar lite av dess 12V-batteri. När detta är avstängt väcker integrationen aldrig en parkerad bil på egen hand, så sensorerna kan vara äldre. Den frågar fortfarande en bil som laddar eller kör efter uppdateringar, och den uppdaterar tillståndet en gång efter ett lås- eller X-Guard-kommando som du skickar."
         }
       }
     },
@@ -182,7 +182,7 @@
         },
         "data_description": {
           "command_mode": "Read only, Safe, Safe Plus och Full access är förval; Custom öppnar en andra skärm där du ställer in varje kapabilitetsgrupp till Full, Read only eller Disabled. En installation som aldrig har konfigurerats ligger kvar på Full access, så en ändring här kan inte oväntat ta bort en funktion från en automatisering.",
-          "allow_wake": "Påverkar bara väckning av en sovande bil för en fullständig tillståndsuppdatering. Avfrågningar vid laddning och körning påverkas inte eftersom bilen redan är vaken.",
+          "allow_wake": "Att väcka en sovande bil drar lite av dess 12V-batteri. När detta är avstängt väcker integrationen aldrig en parkerad bil på egen hand, så sensorerna kan vara äldre. Den frågar fortfarande en bil som laddar eller kör efter uppdateringar, och den uppdaterar tillståndet en gång efter ett lås- eller X-Guard-kommando som du skickar.",
           "scan_interval": "Hur ofta fordonsstatusen efterfrågas via MQTT (10–3600 sekunder). Förfrågan tvingar bara fram en uppladdning medan bilen laddar eller kör, så den väcker aldrig en sovande bil; en laddningsindikation höjer avfrågningstakten till det här intervallet.",
           "parked_scan_interval": "Passivt förfrågningsintervall när bilen är parkerad (60–7200 sekunder). Saktar även ned REST-avfrågningen när bilen är parkerad. Väcker aldrig bilen.",
           "mqtt_refresh_interval": "Hur ofta en frånkopplad MQTT-klient försöker igen, och åldersgränsen bakom sensorn för inloggningsuppgifter (10–300 sekunder). Inloggningsuppgifter skapas vid behov före en anslutning; detta roterar aldrig en aktiv session.",

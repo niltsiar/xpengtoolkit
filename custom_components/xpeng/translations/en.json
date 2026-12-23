@@ -24,7 +24,7 @@
           "email_code": "6-digit code sent to your email",
           "usable_battery_kwh": "Set this to your car's pack, from the figure it is known by. A VIN gives the model family only, so nothing can pick this for you. Usable kWh: G6 66.0 pack = 65.3 | G6 68.5 = 67.8 | G6 80.8 = 80.0 | G6 87.5 (MY24 NMC) = 87.5 | G9 78.2 = 75.8 | G9 79.0 = 78.2 | G9 93.1 (LFP, MY25 on) = 92.2 | G9 98.0 (NMC, MY23-24) = 93.1. Only the parked-consumption estimate uses it.",
           "command_mode": "Safe Plus is the default for a new install: status, climate, lights, locking and charging, with unlocking, the trunk and windows, OTA and raw commands left off. Read only and Safe are narrower; Full access includes unlocking. Custom is offered under Configure.",
-          "allow_wake": "Waking a sleeping car costs a little of its 12V battery and is only used to fetch a fresh full state. Charge and drive polls are unaffected."
+          "allow_wake": "Waking a sleeping car uses a little of its 12V battery. When this is off, the integration never wakes a parked car by itself, so the sensors can be older. It still asks a car that charges or drives for updates, and it refreshes the state once after a lock or X-Guard command that you send."
         }
       },
       "reauth_confirm": {
@@ -63,7 +63,7 @@
           "vin": "The 17-character VIN of your vehicle - it decides this entry's entity ids.",
           "usable_battery_kwh": "Set this to your car's pack, from the figure it is known by. A VIN gives the model family only, so nothing can pick this for you. Usable kWh: G6 66.0 pack = 65.3 | G6 68.5 = 67.8 | G6 80.8 = 80.0 | G6 87.5 (MY24 NMC) = 87.5 | G9 78.2 = 75.8 | G9 79.0 = 78.2 | G9 93.1 (LFP, MY25 on) = 92.2 | G9 98.0 (NMC, MY23-24) = 93.1. Only the parked-consumption estimate uses it.",
           "command_mode": "Safe Plus is the default for a new install: status, climate, lights, locking and charging, with unlocking, the trunk and windows, OTA and raw commands left off. Read only and Safe are narrower; Full access includes unlocking. Custom is offered under Configure.",
-          "allow_wake": "Waking a sleeping car costs a little of its 12V battery and is only used to fetch a fresh full state. Charge and drive polls are unaffected."
+          "allow_wake": "Waking a sleeping car uses a little of its 12V battery. When this is off, the integration never wakes a parked car by itself, so the sensors can be older. It still asks a car that charges or drives for updates, and it refreshes the state once after a lock or X-Guard command that you send."
         }
       },
       "email_password": {
@@ -99,7 +99,7 @@
           "vin": "Read from the token file when it carries one, so usually leave this blank",
           "usable_battery_kwh": "Set this to your car's pack, from the figure it is known by. A VIN gives the model family only, so nothing can pick this for you. Usable kWh: G6 66.0 pack = 65.3 | G6 68.5 = 67.8 | G6 80.8 = 80.0 | G6 87.5 (MY24 NMC) = 87.5 | G9 78.2 = 75.8 | G9 79.0 = 78.2 | G9 93.1 (LFP, MY25 on) = 92.2 | G9 98.0 (NMC, MY23-24) = 93.1. Only the parked-consumption estimate uses it.",
           "command_mode": "Safe Plus is the default for a new install: status, climate, lights, locking and charging, with unlocking, the trunk and windows, OTA and raw commands left off. Read only and Safe are narrower; Full access includes unlocking. Custom is offered under Configure.",
-          "allow_wake": "Waking a sleeping car costs a little of its 12V battery and is only used to fetch a fresh full state. Charge and drive polls are unaffected."
+          "allow_wake": "Waking a sleeping car uses a little of its 12V battery. When this is off, the integration never wakes a parked car by itself, so the sensors can be older. It still asks a car that charges or drives for updates, and it refreshes the state once after a lock or X-Guard command that you send."
         }
       },
       "command_mode": {
@@ -111,7 +111,7 @@
         },
         "data_description": {
           "command_mode": "Safe Plus is the default for a new install: status, climate, lights, locking and charging, with unlocking, the trunk and windows, OTA and raw commands left off. Read only and Safe are narrower; Full access is what the integration did before this option existed, and includes unlocking. Pick Custom to choose per capability group instead.",
-          "allow_wake": "Waking a sleeping car costs a little of its 12V battery and is only used to fetch a fresh full state. Turning this off makes the integration strictly passive, at the price of staler sensors."
+          "allow_wake": "Waking a sleeping car uses a little of its 12V battery. When this is off, the integration never wakes a parked car by itself, so the sensors can be older. It still asks a car that charges or drives for updates, and it refreshes the state once after a lock or X-Guard command that you send."
         }
       }
     },
@@ -182,7 +182,7 @@
         },
         "data_description": {
           "command_mode": "Read only, Safe, Safe Plus and Full access are presets; Custom opens a second screen and lets you set each capability group to Full, Read only or Disabled. An install that has never been configured stays at Full access, so changing this cannot take a capability away from an automation by surprise.",
-          "allow_wake": "Only affects waking a sleeping car for a full state update. Charge and drive polls are unaffected because the car is already awake.",
+          "allow_wake": "Waking a sleeping car uses a little of its 12V battery. When this is off, the integration never wakes a parked car by itself, so the sensors can be older. It still asks a car that charges or drives for updates, and it refreshes the state once after a lock or X-Guard command that you send.",
           "scan_interval": "How often to query the vehicle state via MQTT (10-3600 seconds). The query force-uploads only while the car is charging or driving, so it never wakes a sleeping car; a charging hint raises polling to this cadence.",
           "parked_scan_interval": "Passive query interval while parked (60-7200 seconds). Also slows the REST poll while parked. Never wakes the car.",
           "mqtt_refresh_interval": "Retry cadence for a disconnected MQTT client, and the age bound behind the credentials sensor (10-300 seconds). Credentials are minted on demand before a connection; this never rotates a live session.",
