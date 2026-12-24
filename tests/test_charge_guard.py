@@ -32,8 +32,8 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _component  # noqa: E402
+import _real_component as rc  # noqa: E402
 
-COMPONENT = _component.component_dir()
 MODULE_PATH = _component.module_path("charge_guard.py")
 
 _spec = importlib.util.spec_from_file_location("charge_guard_under_test", MODULE_PATH)
@@ -157,37 +157,29 @@ class OddPayloadsAreLeftAlone(unittest.TestCase):
         self.assertTrue(charge_guard.is_placeholder("-1"))
 
 
-class TheIntegrationActuallyUsesIt(unittest.TestCase):
-    """Pinned at the call site, so the module cannot become dead code."""
+class TheIntegrationActuallyUsesIt(rc.CarCase):
+    def soc(self, coordinator):
+        return coordinator.last_full_data["msg_content"]["instant"]["charge"].get("battery_soc")
 
-    def test_the_coordinator_repairs_charge_placeholders_before_storing(self):
-        coordinator = (COMPONENT / "coordinator.py").read_text(encoding="utf-8")
-        self.assertIn("from .charge_guard import with_previous_charge", coordinator)
-        self.assertIn(
-            "data = with_previous_charge(data, self._last_full_data)", coordinator
-        )
-        # Before the state is adopted, not after: nothing downstream may see -1.
-        call = coordinator.index(
-            "data = with_previous_charge(data, self._last_full_data)"
-        )
-        adopted = coordinator.index("self._last_full_data = data", call)
-        self.assertLess(call, adopted)
+    async def test_the_push_and_the_widget_merge_keep_the_last_real_reading(self):
+        _, data, client = await self.start()
+        coordinator = data["coordinator"]
+        await self.push(client, **REAL["msg_content"])
+        await self.push(client, **_state(-1, -1, range_km=160)["msg_content"])
+        self.assertEqual(self.soc(coordinator), 23)
+        coordinator.last_energy_data_timestamp = None
+        coordinator.set_rest_data({"widget_state": {"charge": {"battery_soc": -1}}})
+        self.assertEqual(self.soc(coordinator), 23)
+        # The baseline that the next partial frame is merged onto.
+        self.assertEqual(client._last_full_content["instant"]["charge"]["battery_soc"], 23)
 
-    def test_both_ingest_paths_and_the_restore_are_repaired(self):
-        """The push, the REST widget merge, and a cache written before this."""
-        coordinator = (COMPONENT / "coordinator.py").read_text(encoding="utf-8")
-        self.assertIn(
-            "data = with_previous_charge(data, self._last_full_data)", coordinator
-        )
-        self.assertIn(
-            "merged = with_previous_charge(merged, self._last_full_data)", coordinator
-        )
-        self.assertIn("data = with_previous_charge(data, None)", coordinator)
-        # The widget merge must hand the repaired content to the MQTT client's
-        # baseline, or the next partial merges onto the -1 and pushes it back.
-        self.assertIn(
-            'msg_content = merged.get("msg_content", msg_content)', coordinator
-        )
+    async def test_a_cache_that_holds_the_placeholder_is_restored_without_it(self):
+        entry = rc.entry()
+        hass = rc.Hass(entry)
+        hass.stored[f"xpeng_state_{rc.VIN}"] = {"data": PARKED, "ts": None}
+        _, data, _ = await self.start(hass, entry)
+        self.assertTrue(data["coordinator"].state_is_restored)
+        self.assertIsNone(self.soc(data["coordinator"]))
 
 
 if __name__ == "__main__":

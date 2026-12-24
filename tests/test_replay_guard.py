@@ -30,8 +30,8 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _component  # noqa: E402
+import _real_component as rc  # noqa: E402
 
-COMPONENT = _component.component_dir()
 MODULE_PATH = _component.module_path("replay_guard.py")
 
 _spec = importlib.util.spec_from_file_location("replay_guard_under_test", MODULE_PATH)
@@ -115,13 +115,6 @@ class ASentinelIsNotAReplay(unittest.TestCase):
         self.assertTrue(replay_guard.is_replay(-1.0, 6482.0))
         self.assertTrue(replay_guard.is_sentinel_odometer(-1.0))
 
-    def test_the_coordinator_asks_about_the_sentinel_first(self):
-        """Pinned at the call site: order is the fix, not the helper."""
-        coordinator = (COMPONENT / "coordinator.py").read_text(encoding="utf-8")
-        sentinel_at = coordinator.index("if is_sentinel_odometer(widget_odometer):")
-        replay_at = coordinator.index("if is_replay(widget_odometer, self.max_odometer):")
-        self.assertLess(sentinel_at, replay_at)
-
 
 class TheReadersUnderstandBothShapes(unittest.TestCase):
     def test_state_path(self):
@@ -142,27 +135,43 @@ class TheReadersUnderstandBothShapes(unittest.TestCase):
             self.assertIsNone(replay_guard.odometer_from_state(payload))
         self.assertIsNone(replay_guard.odometer_from_widget({}))
 
-    def test_the_integration_actually_consults_it(self):
-        """Pinned at the call sites, so the module cannot become dead code.
 
-        Both directions matter: a rejected push must not replace the state, and
-        a rejected push must not stamp the watchdog's "data arrived" clock.
-        The decision that reaches that clock has to be made on the MQTT thread
-        (``__init__._on_vehicle_state``), not deferred to the event loop, so it
-        is pinned separately from the coordinator's own check.
-        """
-        coordinator = (COMPONENT / "coordinator.py").read_text(encoding="utf-8")
-        self.assertIn("from .replay_guard import", coordinator)
-        self.assertIn("is_replay(odometer, self.max_odometer)", coordinator)
-        self.assertIn("is_replay(widget_odometer, self.max_odometer)", coordinator)
+class TheIntegrationConsultsIt(rc.CarCase):
+    async def car_at(self, odometer):
+        _, data, client = await self.start()
+        await self.push(client, **_state(odometer)["msg_content"])
+        client._last_meaningful_state_ts = 1.0
+        return data["coordinator"], client
 
-        init = (COMPONENT / "__init__.py").read_text(encoding="utf-8")
-        self.assertIn("from .replay_guard import", init)
-        self.assertIn("if is_replay(odometer, coordinator.max_odometer):", init)
-        self.assertIn("def _on_vehicle_state(data: dict[str, Any]) -> bool:", init)
+    def odometer(self, coordinator):
+        return replay_guard.odometer_from_state(coordinator.last_full_data)
 
-        mqtt = (COMPONENT / "mqtt_client.py").read_text(encoding="utf-8")
-        self.assertIn("self._state_callback(vehicle_data) is not False", mqtt)
+    async def test_a_replayed_push_is_not_stored_and_is_not_data_for_the_watchdog(self):
+        coordinator, client = await self.car_at(62234)
+        for full in (False, True):
+            with self.subTest(full=full):
+                extra = {"ext": {"vehicleMode": 0}, "charge": {"battery_soc": 52}}
+                await self.push(client, **_state(
+                    62210, instant_extra=extra if full else None)["msg_content"])
+                self.assertEqual(self.odometer(coordinator), 62234)
+                self.assertEqual(client.last_meaningful_state_ts, 1.0)
+        # The coordinator refuses it too, whoever hands it over.
+        self.assertFalse(coordinator.set_vehicle_data(_state(62210)))
+        self.assertEqual(self.odometer(coordinator), 62234)
+        await self.push(client, **_state(62235)["msg_content"])
+        self.assertEqual(self.odometer(coordinator), 62235)
+        self.assertGreater(client.last_meaningful_state_ts, 1.0)
+
+    async def test_a_replayed_widget_is_evidence_of_a_cloud_stall_and_a_sentinel_is_not(self):
+        """That evidence can wake the car, so "no data" must not count as it."""
+        for odometer, behind in ((-1.0, False), (62210, True)):
+            with self.subTest(odometer=odometer):
+                coordinator, _ = await self.car_at(62234)
+                coordinator.last_energy_data_timestamp = None
+                coordinator.set_rest_data(
+                    {"widget_state": {"odometer": {"total_mileage": odometer}}})
+                self.assertEqual(self.odometer(coordinator), 62234)
+                self.assertEqual(coordinator.last_widget_behind_at > 0, behind)
 
 
 if __name__ == "__main__":

@@ -18,16 +18,18 @@ installed on this host, but it does not import Home Assistant.
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import pathlib
-import re
 import sys
 import types
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _component  # noqa: E402
+import _real_component as rc  # noqa: E402
 
 MODULE_PATH = _component.module_path("mqtt_client.py")
 
@@ -208,7 +210,7 @@ class TestRefusedConnectResyncs(unittest.TestCase):
         self.assertFalse(c.credentials_superseded)
 
 
-class TestReconnectBackoffBeatsRotation(unittest.TestCase):
+class TestReconnectBackoffBeatsRotation(rc.CarCase):
     """paho's reconnect backoff must not outrun the credential rotation.
 
     paho retries a CONNECT with the password the client was built with. The
@@ -222,42 +224,25 @@ class TestReconnectBackoffBeatsRotation(unittest.TestCase):
     rotation lands between the sync and the packet, so paho's max backoff is
     capped below one rotation.
 
-    Asserted against the source because the value is handed to paho during
-    `connect()`, and this test deliberately runs without a broker.
     """
 
-    #: mqtt_refresh_interval default, from const.py.
-    ROTATION_SECONDS = 45
-
     def test_max_delay_is_below_one_rotation(self):
-        source = MODULE_PATH.read_text()
-        m = re.search(
-            r"reconnect_delay_set\(\s*min_delay\s*=\s*([0-9.]+)\s*,"
-            r"\s*max_delay\s*=\s*([0-9.]+)\s*\)",
-            source,
-        )
-        self.assertIsNotNone(m, "reconnect_delay_set(...) not found in mqtt_client.py")
-        min_delay, max_delay = float(m.group(1)), float(m.group(2))
-
-        self.assertLess(
-            max_delay, self.ROTATION_SECONDS,
-            f"max_delay={max_delay}s is not below the {self.ROTATION_SECONDS}s "
-            "rotation; a retry this far out presents a retired password",
-        )
-        self.assertGreaterEqual(min_delay, 1.0, "a zero first retry would spin")
-        self.assertLess(min_delay, max_delay, "min_delay must be below max_delay")
-
-    def test_rotation_interval_matches_this_test(self):
-        """If the default rotation moves, this bound must move with it."""
-        const = (_component.component_dir() / "const.py").read_text()
-        m = re.search(
-            r"DEFAULT_MQTT_REFRESH_INTERVAL\s*[:=][^=]*=\s*([0-9.]+)", const
-        )
-        self.assertIsNotNone(m, "DEFAULT_MQTT_REFRESH_INTERVAL not found")
-        self.assertEqual(
-            float(m.group(1)), float(self.ROTATION_SECONDS),
-            "the rotation default changed; re-check the reconnect backoff cap",
-        )
+        module, const = (importlib.import_module(f"custom_components.xpeng.{name}")
+                         for name in ("mqtt_client", "const"))
+        client = module.XPengMQTTClient(
+            client_id="xmart:app:12345678:abcdef", password="P1",
+            server="broker.example:8885", user_id="12345678")
+        with mock.patch.object(module, "mqtt") as paho, \
+                mock.patch.object(module, "build_tls_context"), \
+                mock.patch("time.sleep"):
+            client.connect()
+        (delay,), rotation = (
+            [call.kwargs for call in paho.Client.return_value.reconnect_delay_set.mock_calls],
+            const.DEFAULT_MQTT_REFRESH_INTERVAL)
+        self.assertLess(delay["max_delay"], rotation,
+                        "a retry this far out presents a retired password")
+        self.assertGreaterEqual(delay["min_delay"], 1.0, "a zero first retry would spin")
+        self.assertLess(delay["min_delay"], delay["max_delay"])
 
 
 class TestStageCredentials(unittest.TestCase):
