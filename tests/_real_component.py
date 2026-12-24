@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import enum
 import importlib
 import sys
 import types
@@ -167,10 +168,20 @@ _MODULES = {
     "homeassistant.components.binary_sensor": {
         "BinarySensorEntityDescription": _Description},
     "homeassistant.components.button": {},
+    "homeassistant.components.calendar": {},
+    "homeassistant.components.climate": {"ClimateEntityFeature": enum.IntFlag(
+        "ClimateEntityFeature",
+        "TARGET_TEMPERATURE PRESET_MODE TURN_OFF TURN_ON")},
+    "homeassistant.components.climate.const": {},
+    "homeassistant.components.cover": {},
+    "homeassistant.components.device_tracker": {},
+    "homeassistant.components.device_tracker.const": {},
     "homeassistant.components.http": {},
+    "homeassistant.components.image": {},
     "homeassistant.components.lock": {},
     "homeassistant.components.number": {},
     "homeassistant.components.repairs": {"RepairsFlow": _Flow},
+    "homeassistant.components.select": {},
     "homeassistant.components.sensor": {"SensorEntityDescription": _Description},
     "homeassistant.components.switch": {},
     "homeassistant.config_entries": {
