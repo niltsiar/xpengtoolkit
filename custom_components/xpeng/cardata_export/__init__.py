@@ -16,11 +16,65 @@ Modules:
     archive     - every column of all three datasets at one row per minute
 """
 
-from .archive import iter_archive_samples, parse_archive
-from .parse import ChargingSession, parse_export, parse_export_bytes
-from .trips import Trip, parse_trips, parse_trips_bytes
+import zipfile
+from typing import Callable
+
+from .archive import ArchiveStage, iter_archive_samples, parse_archive
+from .parse import (
+    POWER_ENERGY_MARKER,
+    ChargingSession,
+    find_charging_sessions,
+    iter_power_samples,
+    own_rows,
+    parse_export,
+    parse_export_bytes,
+)
+from .trips import (
+    OPERATION_MARKER,
+    Trip,
+    TripEnergy,
+    find_trips,
+    iter_motion_samples,
+    parse_trips,
+    parse_trips_bytes,
+)
+
+#: The dataset that has only archive rows.
+STATUS_MARKER = "driving_status"
+
+
+def parse_sessions(
+    path: str, vin: str, stage: ArchiveStage
+) -> tuple[list[Trip], list[ChargingSession], Callable[[str | None], bool]]:
+    """The trips and charges of the car ``vin``, and which rows are its own.
+
+    Reads the operation and the power dataset once each, and gives their rows to
+    ``stage``.
+    """
+    vins: set[str] = set()
+    with zipfile.ZipFile(path) as source:
+        trips = find_trips(
+            iter_motion_samples(source, vins, stage.reader(OPERATION_MARKER))
+        )
+        energy = TripEnergy(trips)
+        archive = stage.reader(POWER_ENERGY_MARKER)
+
+        def power_row(ts: int, row: dict[str, str | None]) -> None:
+            energy.add(ts, row)
+            archive(ts, row)
+
+        charges = find_charging_sessions(iter_power_samples(source, vins, power_row))
+    energy.finish()
+    own = own_rows(vins, vin)
+    return (
+        [trip for trip in trips if own(trip.vin)],
+        [charge for charge in charges if own(charge.vin)],
+        own,
+    )
+
 
 __all__ = [
+    "ArchiveStage",
     "ChargingSession",
     "Trip",
     "parse_export",
@@ -29,4 +83,6 @@ __all__ = [
     "parse_trips_bytes",
     "iter_archive_samples",
     "parse_archive",
+    "parse_sessions",
+    "STATUS_MARKER",
 ]

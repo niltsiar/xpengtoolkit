@@ -236,6 +236,39 @@ class ImportTest(unittest.TestCase):
         for masked in ("L1N****A3SB800783", "L1NXXXXA3SB800783", "L1NNSGHA3SB******", "DEMO"):
             self.assertTrue(package.cardata_export.parse.own_rows({masked}, VIN)(masked), masked)
 
+    def test_an_import_unpacks_each_file_once(self):
+        opened = []
+        real_open = zipfile.ZipFile.open
+
+        def counted(archive, member, *args, **kwargs):
+            opened.append(getattr(member, "filename", member))
+            return real_open(archive, member, *args, **kwargs)
+
+        with mock.patch.object(zipfile.ZipFile, "open", counted):
+            result = importer.import_zip(
+                self.zip_path, store_path=self.store_path, vin=VIN, tz=timezone.utc
+            )
+        self.assertIsNone(result["error"])
+        self.assertEqual(len(opened), 3)
+        self.assertEqual(len(set(opened)), 3)
+
+    def test_rows_without_a_vin_do_not_take_the_energy_of_a_drive(self):
+        with zipfile.ZipFile(self.zip_path) as archive:
+            members = {name: archive.read(name).decode() for name in archive.namelist()}
+        drive = [START + 7200 + offset for offset in range(300, 1200, 100)]
+        with zipfile.ZipFile(self.zip_path, "w") as archive:
+            for name, text in members.items():
+                if "operation" in name:
+                    for ts in drive:
+                        text = text.replace(f"{ts},{VIN}", f"{ts},")
+                archive.writestr(name, text)
+        importer.import_zip(
+            self.zip_path, store_path=self.store_path, vin=VIN, tz=timezone.utc
+        )
+        trips, _ = self._rows()
+        whole = next(trip for trip in trips if trip["started_at"] == START + 7200)
+        self.assertAlmostEqual(whole["energy_kwh"], 2.0, places=1)
+
     def test_a_charge_keeps_its_curve(self):
         importer.import_zip(
             self.zip_path, store_path=self.store_path, vin=VIN, tz=timezone.utc

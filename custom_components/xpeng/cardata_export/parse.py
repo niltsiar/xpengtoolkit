@@ -56,6 +56,9 @@ from . import model_codes
 
 logger = logging.getLogger(__name__)
 
+#: Gets the timestamp and the CSV row of each dated row of a dataset.
+RowReader = Callable[[int, dict[str, str | None]], None]
+
 # The dataset holding voltage, current, charge power, SoC and temperatures.
 POWER_ENERGY_MARKER = "driving_power_energy"
 
@@ -304,10 +307,21 @@ def _iso(ts: int) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
 
 
-def read_rows(handle: IO[bytes]) -> csv.DictReader:
-    """The rows of one CSV member, never holding more than a line's worth of it."""
+def read_rows(handle: IO[bytes]) -> Iterator[dict[str, str | None]]:
+    """The rows of one CSV member, never holding more than a line's worth of it.
+
+    ``csv.DictReader`` takes about twice as long per row, and an export has
+    millions of them.
+    """
     text = io.TextIOWrapper(handle, "utf-8-sig", errors="replace")
-    return csv.DictReader(iter(partial(text.readline, MAX_LINE_CHARS), ""))
+    reader = csv.reader(iter(partial(text.readline, MAX_LINE_CHARS), ""))
+    header = next(reader, [])
+    empty = dict.fromkeys(header)
+    for values in reader:
+        if len(values) == len(header):
+            yield dict(zip(header, values))
+        elif values:
+            yield {**empty, **dict(zip(header, values))}
 
 
 def _normal_vin(vin: str | None) -> str:
@@ -316,7 +330,7 @@ def _normal_vin(vin: str | None) -> str:
 
 def note_vin(vins: set[str] | None, vin: str | None) -> None:
     """Remember a VIN that the export has rows for."""
-    if vins is not None and (vin := _normal_vin(vin)):
+    if vins is not None and vin not in vins and (vin := _normal_vin(vin)):
         vins.add(vin)
 
 
@@ -346,13 +360,16 @@ def own_rows(vins: set[str], vin: str) -> Callable[[str | None], bool]:
 
 
 def iter_power_samples(
-    source: zipfile.ZipFile, vins: set[str] | None = None
+    source: zipfile.ZipFile,
+    vins: set[str] | None = None,
+    also: RowReader | None = None,
 ) -> Iterator[PowerSample]:
     """
     Stream the power/energy dataset out of an export.
 
     Reads member by member so the export's ~624 MB of CSV never lands in memory
-    at once.
+    at once. ``also`` gets each dated row too, so another reader of this dataset
+    needs no pass of its own.
     """
     members = [
         info
@@ -371,6 +388,8 @@ def iter_power_samples(
                     undated += 1
                     continue
                 note_vin(vins, row.get("vin"))
+                if also is not None:
+                    also(ts, row)
                 current = read_signal(row.get("bms_battcurr"))
                 if current is not None and abs(current) > CURRENT_ABS_MAX:
                     current = None
@@ -625,13 +644,10 @@ def find_charging_sessions(samples: Iterable[PowerSample]) -> list[ChargingSessi
     return sessions
 
 
-def parse_export(path: str, vins: set[str] | None = None) -> list[ChargingSession]:
-    """Read an export zip from disk and return its charging sessions.
-
-    Every VIN of the power dataset is added to ``vins``.
-    """
+def parse_export(path: str) -> list[ChargingSession]:
+    """Read an export zip from disk and return its charging sessions."""
     with zipfile.ZipFile(path) as source:
-        return find_charging_sessions(iter_power_samples(source, vins))
+        return find_charging_sessions(iter_power_samples(source))
 
 
 def parse_export_bytes(data: bytes) -> list[ChargingSession]:

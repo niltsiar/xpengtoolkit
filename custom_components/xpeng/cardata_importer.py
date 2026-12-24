@@ -31,11 +31,13 @@ import queue
 import re
 import shutil
 import sqlite3
+import tempfile
 import threading
 import time
 import zipfile
 from datetime import date, datetime, timedelta, timezone
-from typing import Any
+from itertools import chain
+from typing import IO, Any
 
 from . import (
     cardata_analytics,
@@ -44,9 +46,13 @@ from . import (
     cardata_gps,
     cardata_store,
 )
-from .cardata_export import parse_archive, parse_export, parse_trips
+from .cardata_export import (
+    STATUS_MARKER,
+    ArchiveStage,
+    parse_archive,
+    parse_sessions,
+)
 from .cardata_export.isotime import parse_iso
-from .cardata_export.parse import own_rows
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -275,6 +281,23 @@ def import_zip(
     live_since: int | None = None,
 ) -> dict[str, Any]:
     """Import one ZIP. Blocking; the runner calls it on its own thread."""
+    folder = os.path.dirname(os.path.abspath(store_path))
+    os.makedirs(folder, exist_ok=True)
+    with tempfile.TemporaryFile("w+", encoding="utf-8", dir=folder) as waiting:
+        return _import_zip(
+            path, waiting, store_path=store_path, vin=vin, tz=tz, live_since=live_since
+        )
+
+
+def _import_zip(
+    path: str,
+    waiting: IO[str],
+    *,
+    store_path: str,
+    vin: str,
+    tz: timezone,
+    live_since: int | None,
+) -> dict[str, Any]:
     started = time.time()
     filename = os.path.basename(path)
     digest = _digest(path)
@@ -288,12 +311,11 @@ def import_zip(
                 result["seconds"] = round(time.time() - started, 2)
                 result["duplicate_of"] = filename
                 return result
+            if live_since is None:
+                live_since = cardata_store.oldest_sample(conn, vin)
         _check_unpacked_size(path)
-        vins: set[str] = set()
-        charges = parse_export(path, vins)
-        trips = parse_trips(path, vin, vins)
-        own = own_rows(vins, vin)
-        charges = [charge for charge in charges if own(charge.vin)]
+        stage = ArchiveStage(waiting, live_since)
+        trips, charges, own = parse_sessions(path, vin, stage)
     except Exception as err:  # noqa: BLE001 - a bad file is a recorded failure
         result["error"] = f"{type(err).__name__}: {err}"
         result["error_type"] = type(err).__name__
@@ -308,8 +330,6 @@ def import_zip(
         return result
 
     with cardata_store.opened(store_path) as conn:
-        if live_since is None:
-            live_since = cardata_store.oldest_sample(conn, vin)
         trip_rows: list[dict[str, Any]] = []
         skipped = 0
         for trip in trips:
@@ -359,7 +379,10 @@ def import_zip(
         # CSV row, so no field is lost to a schema decision made today.
         archive = 0
         batch: list[tuple[str, int, str, str]] = []
-        archive_stream = parse_archive(path, cutoff=live_since, own=own)
+        archive_stream = chain(
+            stage.samples(own),
+            parse_archive(path, live_since, own, markers=(STATUS_MARKER,)),
+        )
         while True:
             try:
                 dataset, ts, row = next(archive_stream)
