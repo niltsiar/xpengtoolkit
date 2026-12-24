@@ -198,7 +198,8 @@ _MODULES = {
         "ClimateEntityFeature",
         "TARGET_TEMPERATURE PRESET_MODE TURN_OFF TURN_ON")},
     "homeassistant.components.climate.const": {},
-    "homeassistant.components.cover": {},
+    "homeassistant.components.cover": {
+        "CoverEntityFeature": enum.IntFlag("CoverEntityFeature", "OPEN CLOSE")},
     "homeassistant.components.device_tracker": {},
     "homeassistant.components.device_tracker.const": {},
     "homeassistant.components.http": {},
@@ -402,6 +403,46 @@ async def running(package, hass, entry, client=None):
         assert await package.async_setup_entry(hass, entry)
         await settle(hass)
         yield hass.data["xpeng"][entry.entry_id]
+
+
+async def live(test, package, **options):
+    """A running entry: the cloud takes the login, the car accepts every command."""
+    api = importlib.import_module(f"{package.__name__}.xpeng_api")
+    for name, answer in (("create_mqtt_account", account()), ("get_vehicles", {}),
+                         ("get_authenticated_data", None)):
+        test.enterContext(mock.patch.object(api, name, return_value=answer))
+    car = entry(**{"command_mode": "full", "legacy_entities": True, **options})
+    hass = Hass(car)
+    data = await test.enterAsyncContext(running(package, hass, car))
+    data["mqtt_client"].send_command_wait.side_effect = (
+        lambda vin, service_type, content, msg_type=2: {
+            "service_type": service_type, "msg_type": 1, "msg_content": {"code": 200}})
+    return hass, data
+
+
+async def platform_entities(package, hass, platform):
+    """What the real setup of a platform adds, by unique id without ``xpeng_<vin>_``."""
+    module = importlib.import_module(f"{package.__name__}.{platform}")
+    (car,) = hass.config_entries.async_entries("xpeng")
+    registry = types.SimpleNamespace(async_get_entity_id=lambda *args: None)
+    added = []
+    with mock.patch("homeassistant.helpers.entity_registry.async_get",
+                    return_value=registry):
+        await module.async_setup_entry(hass, car, added.extend)
+    for entity in added:
+        entity.hass, entity.entity_id = hass, "xpeng.entity"
+        entity.unique_id = entity._attr_unique_id
+    return {entity.unique_id.removeprefix(f"xpeng_{VIN}_"): entity for entity in added}
+
+
+async def call_service(hass, service, **data):
+    await hass.services.handlers[service](types.SimpleNamespace(
+        data=data, context=types.SimpleNamespace(user_id=None)))
+
+
+def commands(data):
+    """The (service type, content) of each confirmed command that the car got."""
+    return [call.args[1:3] for call in data["mqtt_client"].send_command_wait.call_args_list]
 
 
 async def settle(hass):
