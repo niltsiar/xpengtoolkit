@@ -18,10 +18,16 @@ Anything that is not a panel URL is left exactly as given.
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
+import json
+import os
 import pathlib
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _component  # noqa: E402
@@ -29,13 +35,13 @@ import _component  # noqa: E402
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
-def _load_server():
-    """Import the app; it only starts serving under `__main__`."""
-    path = ROOT / "xpeng_renew" / "renew_server.py"
-    spec = importlib.util.spec_from_file_location("renew_server_solver_url", path)
+def _load(name, relative):
+    """Import a script by path; under the name `__main__` it also starts."""
+    spec = importlib.util.spec_from_file_location(name, ROOT / relative)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
-    sys.modules["renew_server_solver_url"] = module
+    if name != "__main__":
+        sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -45,7 +51,7 @@ class SolverUrlTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.server = _load_server()
+        cls.server = _load("renew_server_solver_url", "xpeng_renew/renew_server.py")
 
     def test_the_sidebar_panel_url_becomes_the_container_hostname(self):
         """The exact value from the report, which produced the 405."""
@@ -89,30 +95,48 @@ class SolverUrlTests(unittest.TestCase):
         self.assertEqual(self.server._solver_url("   "), ("", ""))
 
     def test_the_app_uses_the_corrected_url_and_reports_what_it_did(self):
-        source = (ROOT / "xpeng_renew" / "renew_server.py").read_text(encoding="utf-8")
-        self.assertIn(
-            'SOLVER_URL, SOLVER_URL_NOTE = _solver_url(_setting("solver_url"))', source
-        )
-        # the tool is handed the corrected value...
-        self.assertIn('cmd += ["--captcha-solver", SOLVER_URL]', source)
-        # ...and the correction is visible before the first renewal, not only after
-        self.assertIn('_log("[!] " + SOLVER_URL_NOTE)', source)
-        self.assertIn('"solver_url_note": SOLVER_URL_NOTE', source)
+        fixed = "http://571f4c18-xpeng-slider-solver:8080"
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.dict(os.environ, {
+                    "SOLVER_URL": "http://ha:8123/app/571f4c18_xpeng_slider_solver",
+                    "PAIR_DIR": folder, "RENEW_INTERVAL": "0", "RENEW_TOKEN": "token",
+                    "OPTIONS_PATH": "/nonexistent"}), \
+                mock.patch("http.server.ThreadingHTTPServer"), \
+                contextlib.redirect_stdout(io.StringIO()) as log:
+            app = _load("__main__", "xpeng_renew/renew_server.py")
+            app._SCHEDULER_THREAD.join(5)
+            # the correction is visible before the first renewal, not only after
+            self.assertIn("instead: " + fixed, log.getvalue())
+            answer = mock.Mock(path="/healthz")
+            app.Handler.do_GET(answer)
+            # the tool is handed the corrected value
+            app.TOOL = os.path.join(folder, "tool.py")
+            pathlib.Path(app.TOOL).write_text("import json, sys; print(json.dumps(sys.argv))")
+            minted, printed = app._mint_pair()
+        configured = answer._json.call_args.args[1]["configured"]
+        self.assertEqual(configured["solver_url"], fixed)
+        self.assertIn(fixed, configured["solver_url_note"])
+        self.assertTrue(minted)
+        arguments = json.loads(printed)
+        self.assertEqual(arguments[arguments.index("--captcha-solver") + 1], fixed)
 
     def test_the_tool_refuses_a_panel_url_as_well(self):
         """For a manual `--captcha-solver`, which the app cannot correct for you.
 
-        Checked in the source because the guard must run *before* the request: the
-        point is not to describe the 405 after waiting for it.
+        The guard must run *before* the request: the point is not to describe the 405
+        after waiting for it.
         """
-        source = (ROOT / "tools" / "onboard_email_login.py").read_text(encoding="utf-8")
-        start = source.index("def solve_via_service(")
-        body = source[start:start + 1600]
-        self.assertIn('"/app/" in url', body)
-        self.assertIn("only answers GET", body)
-        self.assertLess(
-            body.index('"/app/" in url'), body.index("urllib.request.Request(")
-        )
+        try:
+            tool = _load("onboard_tool_solver_url", "tools/onboard_email_login.py")
+        except ImportError as exc:
+            self.skipTest(f"the tool could not be imported: {exc}")
+        with mock.patch.object(tool.urllib.request, "urlopen") as request:
+            for route in ("app/571f4c18_xpeng_slider_solver", "api/hassio_ingress/token/panel"):
+                with self.subTest(route):
+                    result = tool.solve_via_service("http://homeassistant.local:8123/" + route)
+                    self.assertFalse(result["ok"])
+                    self.assertIn("only answers GET", result["error"])
+        request.assert_not_called()
 
 
 if __name__ == "__main__":
