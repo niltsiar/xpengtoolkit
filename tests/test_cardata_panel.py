@@ -25,15 +25,25 @@ static paths must still be registered exactly once.
 
 from __future__ import annotations
 
+from _import_isolation import ImportIsolation
+
+_IMPORTS = ImportIsolation()
+
+import importlib
 import importlib.util
-import pathlib
+import json
+import shutil
+import subprocess
 import sys
 import types
 import unittest
 from unittest import mock
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import _component  # noqa: E402
+import _component
+import _real_component as rc
+
+rc.install()
+cardata_api = importlib.import_module("custom_components.xpeng.cardata_api")
 
 _component.assert_is_default_target()
 PANEL_PATH = _component.module_path("cardata_panel.py")
@@ -61,23 +71,81 @@ class _Hass:
 PANEL_JS = PANEL_PATH.parent / "www" / "cardata-panel.js"
 
 
-class BasemapTests(unittest.TestCase):
-    """The map must not default to a tile server that blocks embedded apps."""
+#: Opens the detail pages of a trip and a charge, and prints what they did.
+PANEL_SCRIPT = r"""
+const vm = require("node:vm"), fs = require("node:fs");
+const calls = [], tiles = [], registry = new Map();
+class HTMLElement {
+  attachShadow() {
+    const found = {};
+    this.shadowRoot = {innerHTML: "", appendChild() {}, contains: () => true,
+      querySelectorAll: () => [], querySelector(selector) {
+        const name = selector.match(/data-[a-z-]+/)[0];
+        if (!this.innerHTML.includes(name)) return null;
+        return found[name] ??= {value: "", addEventListener(type, fn) { this[type] = fn; }};
+      }};
+  }
+}
+const layer = {addTo() {}, fitBounds() {}, invalidateSize() {}, remove() {}};
+const L = {map: () => layer, polyline: () => layer, circleMarker: () => layer,
+  tileLayer(url, options) { tiles.push([url, options.attribution]); return layer; }};
+vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), {
+  HTMLElement, URLSearchParams, setTimeout() {}, window: {L, alert() {}},
+  document: {createElement: () => ({dataset: {}})},
+  fetch: async () => ({ok: true, text: async () => ""}),
+  customElements: {get: k => registry.get(k), define: (k, v) => registry.set(k, v)}});
+(async () => {
+  const panel = new (registry.get("xpeng-cardata-panel"))();
+  panel._meta = {enabled: true};
+  panel._hass = {callApi: async (method, path, body) => {
+    if (method === "POST") calls.push([path, body]);
+    return path.includes("/trips") ? {track: [{lat: 1, lon: 2}, {lat: 3, lon: 4}]}
+      : {cost: 3, manual_cost: true};
+  }};
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  await panel._openDetail("trip", "trip-1");
+  await settle();
+  await panel._openDetail("charge", "charge-1");
+  for (const typed of ["12.5", "0", "-1", ""]) {
+    panel.shadowRoot.querySelector("[data-charge-cost]").value = typed;
+    panel.shadowRoot.querySelector("[data-save-cost]").click();
+    await settle();
+  }
+  panel.shadowRoot.querySelector("[data-charge-cost]").value = "9";
+  panel.shadowRoot.querySelector("[data-clear-cost]").click();
+  await settle();
+  console.log(JSON.stringify({calls, tiles}));
+})();
+"""
 
-    def test_the_osm_tile_server_is_not_the_default(self):
-        # Measured 2026-12-13: the route page showed "Access blocked - not
-        # following tile usage policy" from tile.openstreetmap.org. Their policy
-        # does not allow shipping it as an app's default tile source.
-        source = PANEL_JS.read_text()
-        self.assertNotIn("tile.openstreetmap.org", source)
-        self.assertIn("server.arcgisonline.com", source)
 
-    def test_the_basemap_carries_its_attribution(self):
-        # A licence condition, not decoration: OSM data needs its credit, and
-        # CARTO's basemap needs theirs.
-        source = PANEL_JS.read_text()
-        self.assertIn("openstreetmap.org/copyright", source)
-        self.assertIn("esri.com", source)
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class PanelScriptTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        run = subprocess.run(["node", "-e", PANEL_SCRIPT, str(PANEL_JS)],
+                             capture_output=True, text=True, timeout=30)
+        assert run.returncode == 0, run.stderr
+        cls.result = json.loads(run.stdout)
+
+    def test_the_route_map_uses_a_tile_server_that_allows_it_and_credits_it(self):
+        # Measured 2026-12-13: tile.openstreetmap.org answers an embedded page with
+        # "Access blocked". The credits are a licence condition.
+        ((url, attribution),) = self.result["tiles"]
+        self.assertTrue(url.startswith("https://server.arcgisonline.com/"), url)
+        self.assertIn("https://www.openstreetmap.org/copyright", attribution)
+        self.assertIn("https://www.esri.com/", attribution)
+
+    def test_the_charge_detail_saves_and_clears_the_real_cost(self):
+        """Issue #58. An empty field and "Use the rate" both go back to the rate."""
+        self.assertEqual([body for _, body in self.result["calls"]], [
+            {"id": "charge-1", "cost": cost} for cost in (12.5, 0, None, None)])
+        views = []
+        cardata_api.async_register_views(types.SimpleNamespace(
+            data={}, http=types.SimpleNamespace(register_view=views.append)))
+        for path in {path for path, _ in self.result["calls"]}:
+            self.assertTrue(hasattr(
+                {view.url: view for view in views}[f"/api/{path}"], "post"))
 
 
 class PanelLifecycleTests(unittest.IsolatedAsyncioTestCase):
@@ -183,21 +251,7 @@ class PanelLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls["remove"], 1)
 
 
-class ChargeCostPanelTests(unittest.TestCase):
-    """Issue #58: the charge detail can save what the charge actually cost."""
-
-    def test_the_charge_detail_has_a_cost_editor(self):
-        source = PANEL_JS.read_text()
-        self.assertIn("data-charge-cost", source)
-        self.assertIn("data-save-cost", source)
-        self.assertIn("data-clear-cost", source)
-        self.assertIn("/charge_cost", source)
-
-    def test_the_cost_endpoint_is_registered_in_the_api(self):
-        api = (PANEL_PATH.parent / "cardata_api.py").read_text()
-        self.assertIn('url = "/api/xpeng/cardata/charge_cost"', api)
-        self.assertIn("CardataChargeCostView", api)
-
+_IMPORTS.finish(globals())
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

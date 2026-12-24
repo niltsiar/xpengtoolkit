@@ -5,7 +5,10 @@ import asyncio
 from dataclasses import dataclass
 import hashlib
 import importlib.util
+import json
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 from types import ModuleType, SimpleNamespace
 import unittest
@@ -228,36 +231,103 @@ class CardRegistrationTests(unittest.IsolatedAsyncioTestCase):
         hass.http.async_register_static_paths.assert_awaited_once()
         self.assertEqual(len(resources.items), 1)
 
-    def test_card_formats_raw_exception_translation_keys(self):
-        card_source = (ROOT / "custom_components/xpeng/www/xpeng-vehicle-card.js").read_text(
-            encoding="utf-8"
-        )
-        self.assertIn("_formatError(error)", card_source)
-        self.assertIn("charging_start_rejected:", card_source)
-        self.assertIn("this._formatError(error)", card_source)
 
-    def test_card_exposes_quick_charging_ac_current_and_trunk_power(self):
-        card_source = (ROOT / "custom_components/xpeng/www/xpeng-vehicle-card.js").read_text(
-            encoding="utf-8"
-        )
-        for snippet in (
-            "charge_current_limit:",
-            "trunk_power:",
-            "data-current-preview",
-            "Start charging",
-            "Stop charging",
-            "Trunk power",
-        ):
-            self.assertIn(snippet, card_source)
+#: Draws the card for one car, uses its controls, and prints what it showed and sent.
+CARD_SCRIPT = r"""
+const vm = require("node:vm"), fs = require("node:fs");
+const registry = new Map(), preview = {}, sent = [];
+class HTMLElement {
+  attachShadow() {
+    this.shadowRoot = {innerHTML: "", listeners: {}, activeElement: null,
+      addEventListener(type, fn) { this.listeners[type] = fn; },
+      querySelector: selector => selector === "[data-current-preview]" ? preview : null};
+  }
+  toggleAttribute() {}
+}
+vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), {
+  HTMLElement, window: {}, console: {info() {}}, queueMicrotask, URL,
+  localStorage: {getItem: () => null},
+  customElements: {get: k => registry.get(k), define: (k, v) => registry.set(k, v)}});
+const card = new (registry.get("xpeng-vehicle-card"))();
+const entity = (state, attributes = {}) => ({state, attributes, last_updated: new Date().toISOString()});
+let refusal = null;
+const hass = {config: {unit_system: {}}, themes: {}, locale: {language: "en"},
+  services: {switch: {turn_on: {}, turn_off: {}}, number: {set_value: {}}},
+  states: {
+    "switch.xpeng_test_charging": entity("off"),
+    "switch.xpeng_test_trunk_power": entity("off"),
+    "number.xpeng_test_charge_current_limit": entity("16", {min: 6, max: 32, step: 1})},
+  callService: async (domain, service, data, target) => {
+    if (refusal) throw refusal;
+    sent.push([`${domain}.${service}`, data, target.entity_id]);
+  }};
+card.setConfig({entity_prefix: "xpeng_test"});
+card.hass = hass;
+const draw = tab => { card._tab = tab; card._render(); return card.shadowRoot.innerHTML; };
+const press = label => card._send([...card._actions.values()].find(a => a.label === label));
+(async () => {
+  const shown = {off: draw("controls")};
+  await press("Start charging");
+  hass.states["switch.xpeng_test_charging"].state = "on";
+  shown.on = draw("controls");
+  await press("Stop charging");
+  shown.charging = draw("charging");
+  const slider = {target: {dataset: {key: "charge_current_limit"}, value: "20"}};
+  card.shadowRoot.listeners.input(slider);
+  card.shadowRoot.listeners.change(slider);
+  await new Promise(resolve => setImmediate(resolve));
+  card._panel = "trunk_power";
+  shown.trunk = draw("controls");
+  await card._send([...card._actions.values()].find(
+    a => a.key === "trunk_power" && a.service === "switch.turn_on"));
+  const errors = [];
+  for (refusal of [{message: "charging_start_rejected"},
+                   {translation_key: "charging_start_rejected"}, {message: "No route"}]) {
+    draw("controls");
+    await press("Stop charging");
+    errors.push(card.shadowRoot.innerHTML);
+  }
+  hass.locale.language = "sk";
+  shown.slovak = draw("controls");
+  console.log(JSON.stringify({shown, errors, sent, preview: preview.textContent}));
+})();
+"""
 
-    def test_card_supports_i18n_and_slovak_labels(self):
-        card_source = (ROOT / "custom_components/xpeng/www/xpeng-vehicle-card.js").read_text(
-            encoding="utf-8"
-        )
-        self.assertIn("const I18N = {", card_source)
-        self.assertIn('"Controls": "Ovládanie"', card_source)
-        self.assertIn('"Charging": "Nabíjanie"', card_source)
-        self.assertIn("_t(text", card_source)
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class CardScriptTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        run = subprocess.run(["node", "-e", CARD_SCRIPT, str(frontend.CARD_PATH)],
+                             capture_output=True, text=True, encoding="utf-8", timeout=30)
+        assert run.returncode == 0, run.stderr
+        cls.result = json.loads(run.stdout)
+
+    def test_a_refusal_shows_a_sentence_and_not_its_translation_key(self):
+        by_message, by_key, plain = self.result["errors"]
+        for shown in (by_message, by_key):
+            self.assertIn("Charging could not be started.", shown)
+            self.assertNotIn("charging_start_rejected", shown)
+        self.assertIn("No route", plain)
+
+    def test_the_card_controls_charging_ac_current_and_trunk_power(self):
+        shown = self.result["shown"]
+        self.assertIn("Start charging", shown["off"])
+        self.assertIn("Stop charging", shown["on"])
+        self.assertIn("Trunk power", shown["trunk"])
+        self.assertIn('data-key="charge_current_limit"', shown["charging"])
+        self.assertEqual(self.result["preview"], "20")
+        self.assertEqual(self.result["sent"], [
+            ["switch.turn_on", {}, "switch.xpeng_test_charging"],
+            ["switch.turn_off", {}, "switch.xpeng_test_charging"],
+            ["number.set_value", {"value": 20}, "number.xpeng_test_charge_current_limit"],
+            ["switch.turn_on", {}, "switch.xpeng_test_trunk_power"]])
+
+    def test_the_card_speaks_the_language_of_the_user(self):
+        shown = self.result["shown"]
+        for english, slovak in (("Controls", "Ovl\u00e1danie"), ("Charging", "Nab\u00edjanie")):
+            self.assertIn(f">{english}<", shown["on"])
+            self.assertIn(f">{slovak}<", shown["slovak"])
 
 
 if __name__ == "__main__":
