@@ -22,28 +22,17 @@ Run from the repo root:
 
 from __future__ import annotations
 
-import importlib.util
-import pathlib
-import re
-import sys
+from _import_isolation import ImportIsolation
+
+_IMPORTS = ImportIsolation()
+
+import importlib
 import unittest
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import _component  # noqa: E402
+import _real_component as rc
 
-ROOT = Path(__file__).resolve().parent.parent
-
-
-def _load(name: str, path: pathlib.Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-port = _load("xpengtest.charge_port", _component.component_dir() / "charge_port.py")
+xpeng = rc.install()
+port = importlib.import_module("custom_components.xpeng.charge_port")
 
 #: ``msg_content.instant.charge`` as the car reported it, unplugged, 2026-10-17.
 UNPLUGGED = {
@@ -135,30 +124,61 @@ class TestCarsWithoutThePhysicalFields(unittest.TestCase):
         self.assertIsNone(port.charge_port_state(None))
 
 
-class TestTheDescriptionsUseTheMapping(unittest.TestCase):
+class TestTheEntitiesUseTheMapping(unittest.IsolatedAsyncioTestCase):
     """Otherwise the helpers are correct and unused."""
 
-    SOURCE = (_component.component_dir() / "const.py").read_text(encoding="utf-8")
+    PLUGGED = {**UNPLUGGED, "charge_gun_status": 4, "charging_state": 2}
+    #: Plugged, waiting for an armed plan: the payload does not mention the cable.
+    WAITING = {**UNPLUGGED, "repeat_type": 2, "reserve_charge_start_time": "22:00"}
 
-    def test_plugged_in_reads_the_charge_section_through_the_helper(self):
-        block = self.SOURCE[self.SOURCE.index('key="plugged_in"'):]
-        block = block[: block.index("XPengBinarySensorEntityDescription", 10)]
-        self.assertIn('value_path="msg_content.instant.charge"', block)
-        self.assertIn("value_fn=charge_cable_state", block)
-        self.assertNotIn("slow_charge_port_status ==", block)
+    async def asyncSetUp(self):
+        hass, data = await rc.live(self, xpeng)
+        self.coordinator = data["coordinator"]
+        self.sensors = await rc.platform_entities(xpeng, hass, "sensor")
+        self.binary = await rc.platform_entities(xpeng, hass, "binary_sensor")
+        self.covers = await rc.platform_entities(xpeng, hass, "cover")
 
-    def test_the_port_sensor_reads_through_its_helper(self):
-        block = self.SOURCE[self.SOURCE.index('key="slow_charge_port"'):]
-        block = block[: block.index("XPengSensorEntityDescription", 10)]
-        self.assertIn("value_fn=charge_port_state", block)
-        self.assertIn('value_path="msg_content.instant.charge"', block)
+    def report(self, charge, silent=60, vehicle_type="FA"):
+        self.coordinator.data = {"msg_content": {"instant": {"charge": charge}}}
+        self.coordinator.poll_status = {"meaningful_silence_seconds": silent}
+        self.coordinator.vehicle_type_code = vehicle_type
 
-    def test_the_session_energy_sensor_reads_the_inlet_counter_without_a_state_class(self):
-        block = self.SOURCE[self.SOURCE.index('key="charge_session_energy"'):]
-        block = block[: block.index("XPengSensorEntityDescription", 10)]
-        self.assertIn('value_path="msg_content.instant.charge.charge_capacity"', block)
-        self.assertIn("value_fn=session_energy_kwh", block)
-        self.assertNotIn("state_class", block)
+    async def test_the_entities_show_what_the_helpers_decide(self):
+        for charge, plugged, port_state, charging in (
+                (UNPLUGGED, False, "Closed", "Disconnected"),
+                (self.PLUGGED, True, "Connected", "Charging"),
+                (self.WAITING, False, "Closed", "Scheduled")):
+            with self.subTest(charging):
+                self.report(charge)
+                self.assertIs(self.binary["plugged_in"].is_on, plugged)
+                self.assertEqual(self.sensors["slow_charge_port"].native_value, port_state)
+                self.assertEqual(self.sensors["charging_state"].native_value, charging)
+
+    async def test_the_session_energy_reads_the_inlet_counter_without_a_state_class(self):
+        energy = self.sensors["charge_session_energy"]
+        self.report({**UNPLUGGED, "charge_capacity": 26.64})
+        self.assertEqual(energy.native_value, 26.6)
+        self.assertIsNone(energy.entity_description.state_class)
+
+    async def test_the_sensor_and_the_cover_decode_the_port_of_their_vehicle_type(self):
+        for vehicle_type, value, shown in (
+                ("FA", 0, "Closed"), ("FA", 1, "Open"), ("FF", 0, "Open"), ("FF", 2, "Closed")):
+            with self.subTest(vehicle_type, value=value):
+                self.report({**UNPLUGGED, "slow_charge_port_status": value},
+                            vehicle_type=vehicle_type)
+                cover = self.covers["charge_port_cover"]
+                self.assertEqual(self.sensors["slow_charge_port"].native_value, shown)
+                self.assertEqual(cover.extra_state_attributes["port_state"], shown)
+                self.assertIs(cover.is_closed, shown == "Closed")
+
+    async def test_a_waiting_car_that_went_quiet_is_unknown(self):
+        plugged_in = self.binary["plugged_in"]
+        for silent, shown in ((60, False), (3 * 3600, None), (None, None)):
+            with self.subTest(silent=silent):
+                self.report(self.WAITING, silent)
+                self.assertIs(plugged_in.is_on, shown)
+        # The car sends nothing when it crosses the threshold, so Home Assistant asks.
+        self.assertTrue(plugged_in.should_poll)
 
 
 class TestTheSessionEnergy(unittest.TestCase):
@@ -239,15 +259,6 @@ class TestThePerVehicleEncoding(unittest.TestCase):
     def test_a_cable_still_wins_over_the_port_field(self):
         plugged = {**UNPLUGGED, "slow_charge_port_status": 0, "charge_gun_status": 4}
         self.assertEqual(port.charge_port_state_for(plugged, "FF"), "Connected")
-
-    def test_the_sensor_and_cover_use_the_vehicle_type_aware_helper(self):
-        sensor = (_component.component_dir() / "sensor.py").read_text(encoding="utf-8")
-        cover = (_component.component_dir() / "cover.py").read_text(encoding="utf-8")
-        self.assertIn("class XPengChargePortSensor(XPengSensor)", sensor)
-        self.assertIn("charge_port_state_for(", sensor)
-        self.assertIn('description.key != "slow_charge_port"', sensor)
-        self.assertIn("charge_port_state_for(", cover)
-        self.assertNotIn("charge_port_state(instant.get", cover)
 
 
 class TestTheChargingState(unittest.TestCase):
@@ -337,14 +348,6 @@ class TestTheChargingState(unittest.TestCase):
         self.assertIn("Scheduled", port.CHARGE_STATE_OPTIONS)
         self.assertIn("Charging", port.CHARGE_STATE_OPTIONS)
 
-    def test_the_description_uses_the_label(self):
-        source = (_component.component_dir() / "const.py").read_text(encoding="utf-8")
-        block = source[source.index('translation_key="charging_state"') :]
-        block = block[: block.index("XPengSensorEntityDescription", 10)]
-        self.assertIn("value_fn=charging_state_label", block)
-        self.assertIn('value_path="msg_content.instant.charge"', block)
-        self.assertIn("options=list(CHARGE_STATE_OPTIONS)", block)
-
 
 class TestTheBinarySensorRefusesToGuess(unittest.TestCase):
     """Plugged, waiting for an armed plan: the car says nothing, so say nothing.
@@ -420,31 +423,7 @@ class TestTheBinarySensorRefusesToGuess(unittest.TestCase):
         )
 
 
-class TestTheEntitySuppliesTheSilence(unittest.TestCase):
-    """The custom class is only used because the generic one cannot see silence."""
-
-    BINARY_SOURCE = (_component.component_dir() / "binary_sensor.py").read_text(
-        encoding="utf-8"
-    )
-
-    def test_the_class_passes_the_meaningful_silence(self):
-        self.assertIn("class XPengPluggedInBinarySensor", self.BINARY_SOURCE)
-        self.assertIn("silent_seconds=self._silent_seconds()", self.BINARY_SOURCE)
-        self.assertIn('status.get("meaningful_silence_seconds")', self.BINARY_SOURCE)
-
-    def test_it_polls_because_the_answer_changes_with_the_clock(self):
-        # A car crossing the silence threshold sends nothing to notice it by, so an
-        # unpolled entity would keep reporting whatever it said before.
-        self.assertIn(
-            "class XPengPluggedInBinarySensor(_PolledHealthBinarySensor, XPengBinarySensor)",
-            self.BINARY_SOURCE,
-        )
-
-    def test_the_generic_entity_does_not_build_it(self):
-        # ...or the payload-only answer would win half the time, depending on which
-        # entity was added first.
-        self.assertIn("if description is not plugged_in_description", self.BINARY_SOURCE)
-
+_IMPORTS.finish(globals())
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

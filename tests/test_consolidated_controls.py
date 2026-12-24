@@ -508,13 +508,25 @@ class ChargingTests(unittest.IsolatedAsyncioTestCase):
         await e.async_turn_off()
         send_fn.assert_not_called()
 
-    def test_entity_device_info_passes_model_id_via_constructor(self):
-        entity_source = (
-            Path(__file__).resolve().parents[1] / "custom_components/xpeng/entity.py"
-        ).read_text(encoding="utf-8")
-        self.assertNotIn('device["model_id"] =', entity_source)
-        self.assertIn('kwargs["model_id"] = info.model_family', entity_source)
-        self.assertIn("DeviceInfo(**kwargs)", entity_source)
+    def test_the_device_carries_the_model_family(self):
+        module("homeassistant.helpers.device_registry", DeviceInfo=dict)
+        module(
+            "homeassistant.helpers.update_coordinator",
+            CoordinatorEntity=type("CoordinatorEntity", (), {
+                "__class_getitem__": classmethod(lambda cls, item: cls),
+                "__init__": lambda self, c: setattr(self, "coordinator", c),
+            }),
+        )
+        module("custom_components.xpeng.command_gate", guard_entity=None)
+        real = load("custom_components.xpeng.real_entity", "entity.py")
+        c = coordinator()
+        c.series_name = None
+        for family in ("G6", None):
+            with self.subTest(family=family):
+                c.vin_info = SimpleNamespace(model_name="G6 AWD", model_family=family)
+                info = real.XPengEntity(c).device_info
+                self.assertEqual(info["model"], "G6 AWD")
+                self.assertEqual(info.get("model_id"), family)
 
 
 class LayoutTests(unittest.TestCase):

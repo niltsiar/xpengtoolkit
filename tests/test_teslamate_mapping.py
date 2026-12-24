@@ -24,23 +24,28 @@ here is a rule read out of teslamate 4.4.0's code:
   `power` means "fake online" to TeslaMate.
 
 The duplicated shift/charging tables are pinned against the integration's own
-`const.py` and `charge_port.py` by parsing them as literals, so this test needs
-no Home Assistant install.
+`const.py` and `charge_port.py`.
 """
 
 from __future__ import annotations
 
-import ast
+from _import_isolation import ImportIsolation
+
+_IMPORTS = ImportIsolation()
+
+import importlib
 import importlib.util
-import re
 import json
 import pathlib
 import sys
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import _component  # noqa: E402
+import _component
+import _real_component as rc
+
+xpeng = rc.install()
+const = importlib.import_module("custom_components.xpeng.const")
 
 ROOT = Path(__file__).resolve().parent.parent
 PKG = _component.component_dir()
@@ -59,21 +64,6 @@ _load("xpengtest.door_guard", PKG / "door_guard.py")
 _load("xpengtest.energy_guard", PKG / "energy_guard.py")
 mapping = _load("xpengtest.teslamate_mapping", PKG / "teslamate_mapping.py")
 charge_port = _load("xpengtest.charge_port", PKG / "charge_port.py")
-
-
-def _literal_assignment(path: pathlib.Path, name: str):
-    """A module-level literal assignment out of a file, without importing it."""
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == name:
-                    return ast.literal_eval(node.value)
-        if isinstance(node, ast.AnnAssign):
-            target = node.target
-            if isinstance(target, ast.Name) and target.id == name:
-                return ast.literal_eval(node.value)
-    raise AssertionError(f"{name} not found in {path}")
 
 
 #: A complete merged MQTT snapshot, shaped like mqtt_client.py produces it.
@@ -162,16 +152,14 @@ class TestTheDuplicatedTables(unittest.TestCase):
     def test_shift_states_match_const(self):
         self.assertEqual(
             dict(mapping.SHIFT_STATES),
-            _literal_assignment(PKG / "const.py", "SHIFT_STATES"),
+            const.SHIFT_STATES,
         )
 
     def test_vehicle_modes_are_used_by_mode_fallback(self):
-        modes = _literal_assignment(PKG / "const.py", "VEHICLE_MODES")
-        self.assertEqual(modes[2], "Driving")
+        self.assertEqual(const.VEHICLE_MODES[2], "Driving")
         self.assertEqual(mapping.VEHICLE_MODE_DRIVING, 2)
 
     def test_charging_codes_match_charge_port(self):
-        states = _literal_assignment(PKG / "charge_port.py", "CHARGING_STATES")
         self.assertEqual(mapping.CHARGING_STATE_CHARGING, 2)
         self.assertEqual(mapping.CHARGING_STATE_UNLABELLED, charge_port.CHARGING_STATE_UNLABELLED)
         self.assertEqual(
@@ -180,7 +168,7 @@ class TestTheDuplicatedTables(unittest.TestCase):
         )
         self.assertEqual(mapping.CHARGE_PORT_CONNECTED,
                          charge_port.CHARGE_PORT_CONNECTED)
-        self.assertEqual(states[2], "Charging")
+        self.assertEqual(charge_port.CHARGING_STATES[2], "Charging")
 
     def test_cable_attachment_agrees_with_charge_port(self):
         cases = [
@@ -652,38 +640,23 @@ class TestPartialPayloads(unittest.TestCase):
         )
 
 
-class TestCoordinatorAdapter(unittest.TestCase):
+class TestCoordinatorAdapter(unittest.IsolatedAsyncioTestCase):
     """snapshot_from_coordinator reads real coordinator attributes only."""
 
-    #: Attributes the adapter reads off the coordinator.
-    NEEDED = (
-        "vin",
-        "data",
-        "last_data_timestamp",
-        "poll_status",
-        "widget_awake_at",
-        "weather",
-        "vehicle_appearance",
-        "usable_battery_kwh",
-        "xos_version",
-        "nick_name",
-        "series_name",
-        "vehicle_type_name",
-    )
+    async def test_the_real_coordinator_has_every_attribute_that_is_read(self):
+        """The adapter falls back to a default, so a rename would fail silently."""
+        _, data = await rc.live(self, xpeng)
+        coordinator, missing = data["coordinator"], []
 
-    def test_coordinator_still_defines_every_attribute_read(self):
-        # Cheap but decisive: the adapter is duck-typed, so a coordinator rename
-        # would otherwise degrade silently to defaults (wrong name, no weather,
-        # no silence) with nothing failing.
-        source = (PKG / "coordinator.py").read_text(encoding="utf-8")
-        assigned = set(
-            re.findall(
-                r"self\.([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=\n]*)?=",
-                source,
-            )
-        )
-        for attribute in self.NEEDED:
-            self.assertIn(attribute, assigned, f"coordinator no longer sets {attribute}")
+        class Recorder:
+            def __getattr__(self, name):
+                if not hasattr(coordinator, name):
+                    missing.append(name)
+                return getattr(coordinator, name)
+
+        snapshot = mapping.snapshot_from_coordinator(Recorder())
+        self.assertEqual(snapshot.vin, rc.VIN)
+        self.assertEqual(missing, [])
 
     def test_snapshot_reads_the_live_values(self):
         from datetime import datetime, timedelta, timezone
@@ -758,7 +731,7 @@ class TestCoordinatorAdapter(unittest.TestCase):
         self.assertIsNone(snapshot.data_age_seconds)
         self.assertTrue(snapshot.mqtt_connected)
 
-
+_IMPORTS.finish(globals())
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

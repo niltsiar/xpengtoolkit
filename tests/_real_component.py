@@ -222,6 +222,7 @@ _MODULES = {
         "UnknownUser": type("UnknownUser", (Unauthorized,), {}),
     },
     "homeassistant.helpers": {},
+    "homeassistant.helpers.aiohttp_client": {},
     "homeassistant.helpers.config_validation": {},
     "homeassistant.helpers.device_registry": {},
     "homeassistant.helpers.dispatcher": {
@@ -432,7 +433,9 @@ async def platform_entities(package, hass, platform):
     for entity in added:
         entity.hass, entity.entity_id = hass, "xpeng.entity"
         entity.unique_id = entity._attr_unique_id
-    return {entity.unique_id.removeprefix(f"xpeng_{VIN}_"): entity for entity in added}
+    entities = {entity.unique_id.removeprefix(f"xpeng_{VIN}_"): entity for entity in added}
+    assert len(entities) == len(added), "two entities share one unique id"
+    return entities
 
 
 async def call_service(hass, service, **data):
