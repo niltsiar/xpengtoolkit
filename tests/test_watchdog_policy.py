@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Tests for the silence watchdog's escalation policy. Standard library only.
+"""Tests for the silence watchdog's escalation policy.
 
     python3 tests/test_watchdog_policy.py
     python3 -m unittest discover -s tests -v
@@ -14,11 +14,12 @@ interesting assertions are the ones that say "no".
 
 from __future__ import annotations
 
-import ast
 import importlib.util
 import pathlib
 import sys
+import time
 import unittest
+from unittest import mock
 
 # Loaded by path, not imported as `custom_components.xpeng.watchdog_policy`:
 # that would execute the package's __init__, which imports Home Assistant, which
@@ -26,6 +27,7 @@ import unittest
 # deliberately free of HA imports — that is the point of it existing.
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _component  # noqa: E402
+import _real_component as rc  # noqa: E402
 
 _MODULE_PATH = _component.module_path("watchdog_policy.py")
 _spec = importlib.util.spec_from_file_location("watchdog_policy", _MODULE_PATH)
@@ -165,7 +167,19 @@ class TestRecovery(unittest.TestCase):
         self.assertTrue(policy.should_escalate(2.5 * HOUR, last, now))
 
 
-class TestTheEscalationIsReachable(unittest.TestCase):
+class ParkedCar(rc.CarCase):
+    """The watchdog of the real entry; ``requests()`` counts what the car gets."""
+
+    async def parked(self, hass=None):
+        hass, data, client = await self.start(hass)
+        await self.push(client, instant={
+            "drive": {"shift_state": 4, "speed": 0}, "ext": {"vehicleMode": 0},
+            "charge": {"battery_soc": 60}, "odometer": {"total_mileage": 100}})
+        self.sent.clear()
+        return hass, client
+
+
+class TestTheEscalationIsReachable(ParkedCar):
     """The policy is only as good as the tick that consults it.
 
     Measured 2026-10-16 on a live install: `stale` climbed past the half-hour
@@ -174,123 +188,53 @@ class TestTheEscalationIsReachable(unittest.TestCase):
     reaching the escalation block. A parked car answers every query with a stub,
     so that branch returned on every single tick - the escalation was
     unreachable in exactly the case it exists for.
-
-    Checked statically: the tick lives in __init__.py, which imports Home
-    Assistant.
     """
 
-    SOURCE = (_component.component_dir() / "__init__.py").read_text(encoding="utf-8")
+    async def test_a_car_that_answers_only_stubs_is_woken_once_in_twelve_hours(self):
+        hass, client = await self.parked()
 
-    def _silence_branch(self) -> ast.If:
-        tree = ast.parse(self.SOURCE)
+        def stub():
+            client._last_state_msg_ts = time.time()
 
-        def tests_silence(node: ast.AST) -> bool:
-            """Whether the condition compares `silence` with a `<`.
-
-            A BoolOp is allowed: the condition has since grown a second term
-            (`and not cloud_stall_reconnect`, issue #34), and the property this
-            class pins is that the branch falls through, not its exact shape.
-            """
-            return any(
-                isinstance(sub, ast.Compare)
-                and isinstance(sub.left, ast.Name)
-                and sub.left.id == "silence"
-                and any(isinstance(op, ast.Lt) for op in sub.ops)
-                for sub in ast.walk(node)
-            )
-
-        for node in ast.walk(tree):
-            if not (
-                isinstance(node, ast.AsyncFunctionDef)
-                and node.name == "_silence_watchdog"
-            ):
-                continue
-            for sub in ast.walk(node):
-                if isinstance(sub, ast.If) and tests_silence(sub.test):
-                    return sub
-        raise AssertionError("the silence branch is gone from _silence_watchdog")
-
-    def test_the_silence_branch_falls_through(self):
-        branch = self._silence_branch()
-        self.assertFalse(
-            any(isinstance(stmt, ast.Return) for stmt in branch.body),
-            "stepping out of the tick here skips the escalation a stubbing car needs",
-        )
-
-    def test_the_escalation_still_follows_it(self):
-        """The wake is still decided in the tick, and after the branch - not before it."""
-        tree = ast.parse(self.SOURCE)
-        nodes = {
-            node.name: ast.unparse(node)
-            for node in ast.walk(tree)
-            if isinstance(node, ast.AsyncFunctionDef)
-            and node.name in ("_silence_watchdog", "_motion_arm", "_force_upload")
-        }
-        tick, arm = nodes["_silence_watchdog"], nodes["_motion_arm"]
-        self.assertIn("sending ONE", arm, "the force-upload escalation is gone")
-        self.assertIn("_force_upload(reason)", arm, "the escalation no longer sends")
-        self.assertIn("send_command", nodes["_force_upload"])
-        self.assertIn("_motion_arm('watchdog', reconnected=reconnected)", tick, "the tick no longer escalates")
-        self.assertLess(
-            tick.index("if silence < SILENCE_THRESHOLD"),
-            tick.index("_motion_arm('watchdog', reconnected=reconnected)"),
-            "the escalation must not sit before the silence branch",
-        )
+        for minutes, wakes in ((29, 0), (2, 1), (12 * 60 - 3, 1), (3, 2)):
+            await self.watch(hass, minutes, before=stub)
+            self.assertEqual(self.requests(), ["wake"] * wakes)
 
 
-class TestTheBackoffSurvivesAReload(unittest.TestCase):
+class TestTheBackoffSurvivesAReload(ParkedCar):
     """The 12h gap is a promise about the car, so it cannot live in memory only.
 
     Measured 2026-10-16: an options change rebuilt the watchdog state at 22:43, and
-    the escalation fired again at 23:13 — one hour after the previous wake, not
-    twelve. A wake is physical, so the clock that bounds it is stored now. Checked
-    statically: the watchdog lives in __init__.py, which imports Home Assistant.
+    the escalation fired again at 23:13 - one hour after the previous wake, not
+    twelve. A wake is physical, so the clock that bounds it is stored now.
     """
 
-    SOURCE = (_component.component_dir() / "__init__.py").read_text(encoding="utf-8")
+    async def test_a_reload_does_not_buy_a_second_wake(self):
+        """Also when the send failed: the clock is stored before the send."""
+        for send_fails in (False, True):
+            with self.subTest(send_fails=send_fails):
+                hass, client = await self.parked()
+                await self.watch(hass, 28)
+                self.sent.clear()
+                if send_fails:
+                    client._client.publish = mock.Mock(side_effect=OSError("closed"))
+                with self.assertLogs("custom_components.xpeng", "WARNING"):
+                    await self.watch(hass, 4)
+                self.assertEqual(self.requests(), [] if send_fails else ["wake"])
+                await self.parked(hass)
+                await self.watch(hass, 60)
+                self.assertNotIn("wake", self.requests())
 
-    def test_the_clock_is_read_back_at_setup(self):
-        self.assertIn("_WATCHDOG_STORE_VERSION", self.SOURCE)
-        self.assertIn("watchdog_store.async_load()", self.SOURCE)
-        self.assertIn(
-            '"last_escalation": float(saved_watchdog.get("last_escalation") or 0.0)',
-            self.SOURCE,
-        )
+    async def test_a_broken_store_does_not_block_setup(self):
+        class Broken(dict):
+            def get(self, key):
+                raise OSError("unreadable")
 
-    def test_the_clock_is_written_where_it_is_spent(self):
-        save = next(
-            node
-            for node in ast.walk(ast.parse(self.SOURCE))
-            if isinstance(node, ast.AsyncFunctionDef)
-            and node.name == "_save_watchdog_state"
-        )
-        shapes = [
-            sorted(k.value for k in node.keys)
-            for node in ast.walk(save)
-            if isinstance(node, ast.Dict)
-        ]
-        self.assertEqual(shapes, [["counts", "day", "last_escalation"]])
-        arm = self.SOURCE[self.SOURCE.index("async def _motion_arm(") :]
-        self.assertLess(
-            arm.index('watchdog_state["last_escalation"] = now_ts'),
-            arm.index("await _save_watchdog_state()"),
-            "the clock must be stored where the wake is sent, not later",
-        )
-        self.assertLess(
-            arm.index("await _save_watchdog_state()"),
-            arm.index("await _force_upload(reason)"),
-            "the clock must be stored before the send, not after it",
-        )
-
-    def test_a_broken_store_does_not_block_setup(self):
-        node = ast.parse(self.SOURCE)
-        for sub in ast.walk(node):
-            if isinstance(sub, ast.AsyncFunctionDef) and sub.name == "async_setup_entry":
-                text = ast.unparse(sub)
-                self.assertIn("except Exception", text)
-                self.assertIn("saved_watchdog = {}", text)
-                return
-        raise AssertionError("async_setup_entry not found")
+        hass = rc.Hass(rc.entry())
+        hass.stored = Broken()
+        await self.parked(hass)
+        await self.watch(hass, 32)
+        self.assertEqual(self.requests().count("wake"), 1)
 
 
 class TestMotionEscalation(unittest.TestCase):
@@ -604,30 +548,6 @@ class TestTheUploadAfterLocking(unittest.TestCase):
         self.assertEqual(
             policy.lock_settle_step(True, False, restored=False), (False, "cancel")
         )
-
-
-class TestTheCallSiteAsksEveryQuestion(unittest.TestCase):
-    def test_the_watchdog_asks_every_question_it_has(self):
-        """Pinned at the call site: the sleeping-car rule is never replaced.
-
-        Three reasons can authorise a wake, and each has to be asked separately:
-        a stall within the 12 h budget, motion the pushes never delivered (#3),
-        and a widget that came back behind what we hold (#34). An `or` that
-        dropped one of them would still read fine, which is why the assignment
-        is pinned.
-        """
-        source = (_component.component_dir() / "__init__.py").read_text(encoding="utf-8")
-        self.assertIn("should_escalate(", source)
-        self.assertIn("motion_refusal(", source)
-        self.assertIn("should_escalate_cloud_stall(", source)
-        start = source.index("escalation_allowed = (")
-        block = source[start : source.index(")", start) + 1]
-        for reason in (
-            "pending_escalation",
-            "motion_escalation",
-            "cloud_stall_escalation",
-        ):
-            self.assertIn(reason, block)
 
 
 if __name__ == "__main__":

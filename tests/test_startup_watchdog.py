@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import importlib
 import importlib.util
 import json
 import logging
@@ -13,10 +14,11 @@ import threading
 from datetime import datetime, timedelta, timezone
 from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _component
+import _real_component as rc
 
 SOURCE = (_component.component_dir() / "__init__.py").read_text(encoding="utf-8")
 TREE = ast.parse(SOURCE)
@@ -115,13 +117,48 @@ class IdentityIOTests(unittest.IsolatedAsyncioTestCase):
                 self.tokens.write_text(contents, encoding="utf-8")
             self.assertEqual(await self.resolve(), "minted-device")
 
-    def test_setup_awaits_the_identity_resolver(self):
-        setup = next(node for node in TREE.body if isinstance(node, ast.AsyncFunctionDef)
-                     and node.name == "async_setup_entry")
-        self.assertTrue(any(isinstance(node, ast.Await) and isinstance(node.value, ast.Call)
-                            and isinstance(node.value.func, ast.Name)
-                            and node.value.func.id == "_async_resolve_configured_device_id"
-                            for node in ast.walk(setup)))
+
+class TheRealEntry(rc.CarCase):
+    async def test_setup_keeps_the_resolved_identity_in_the_options(self):
+        entry = rc.entry()
+        del entry.options["configured_device_id"]
+        await self.start(entry_=entry)
+        self.assertEqual(entry.options["configured_device_id"], rc.DEVICE_ID)
+
+    async def test_only_a_start_of_home_assistant_wakes_the_car_within_the_cap(self):
+        entry = rc.entry()
+        hass = rc.Hass(entry)
+        starts = []
+        for running, allow_wake in (
+            (True, True), (False, False), (False, True), (False, True), (False, True),
+        ):
+            hass.is_running, entry.options["allow_wake"] = running, allow_wake
+            self.sent.clear()
+            _, data, _ = await self.start(hass, entry)
+            starts.append((self.requests(), data["coordinator"].poll_status["parked_wakes_today"]))
+        self.assertEqual(starts, [
+            (["query"], 0), (["query"], 0), (["wake"], 1), (["wake"], 2), (["query"], 2)])
+
+    async def test_the_button_the_switch_and_the_lock_count_as_user(self):
+        hass, data, client = await self.start(entry_=rc.entry(command_mode="full"))
+        button, lock, switch = (importlib.import_module(f"custom_components.xpeng.{name}")
+                                for name in ("button", "lock", "switch"))
+        buttons = []
+        await button.async_setup_entry(hass, data["entry"], buttons.extend)
+        coordinator = data["coordinator"]
+        for count, (entity, action) in enumerate((
+            (next(b for b in buttons if b._attr_unique_id.endswith("_wake_vehicle")), "async_press"),
+            (switch.XPengSentinelSwitch(coordinator, client), "async_turn_on"),
+            (lock.XPengLock(coordinator, client), "async_lock"),
+        ), 1):
+            with self.subTest(type(entity).__name__), \
+                    patch("asyncio.sleep", AsyncMock()):
+                entity.hass, entity.entity_id = hass, "xpeng.entity"
+                entity.async_write_ha_state = lambda: None
+                await getattr(entity, action)()
+                self.assertEqual(self.requests().count("wake"), count)
+                self.assertEqual(coordinator.poll_status["force_uploads_today"], count)
+                self.assertEqual(coordinator.poll_status["last_force_upload_reason"], "user")
 
 
 ARM_FUNCTIONS = ("_motion_arm", "_force_upload", "_counts_today",
@@ -576,23 +613,6 @@ class TheForceUploadsAreCountedAndCapped(WatchdogHarness):
         )
         self.assertEqual(ns["watchdog_state"]["last_escalation"], self.NOW)
         self.assertEqual(ns["watchdog_state"]["counts"], {"cloud_stall": 1})
-
-    def test_the_cold_start_is_counted_and_capped_after_the_store_loads(self):
-        setup = SOURCE[SOURCE.index("async def async_setup_entry"):]
-        self.assertLess(setup.index("await watchdog_store.async_load()"), setup.index("# 5. Initial query."))
-        self.assertEqual(setup.count("await watchdog_store.async_load()"), 1)
-        cold = setup[setup.index("# 5. Initial query."):setup.index("# 6. Periodic MQTT query")]
-        self.assertIn('daily_cap_allows("cold_start", _counts_today())', cold)
-        self.assertIn('await _force_upload("cold_start")', cold)
-        self.assertNotIn("send_command", cold)
-
-    def test_the_button_the_switch_and_the_lock_count_as_user(self):
-        for name in ("button.py", "switch.py", "lock.py"):
-            with self.subTest(module=name):
-                text = (_component.component_dir() / name).read_text(encoding="utf-8")
-                self.assertIn('self.coordinator.force_upload("user")', text)
-                self.assertNotIn('{"cmd_type": 2}, 2', text)
-        self.assertIn("coordinator.force_upload = _force_upload", SOURCE)
 
     def test_no_other_site_sends_the_force_upload(self):
         self.assertEqual(SOURCE.count('{"cmd_type": 2}, 2'), 1)

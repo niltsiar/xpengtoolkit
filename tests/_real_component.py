@@ -12,6 +12,7 @@ import enum
 import importlib
 import json
 import sys
+import time
 import types
 import unittest
 from datetime import datetime, timezone
@@ -486,7 +487,8 @@ class CarCase(unittest.IsolatedAsyncioTestCase):
         cls.api = importlib.import_module("custom_components.xpeng.xpeng_api")
 
     def setUp(self):
-        self.sent, self.connects = [], 0
+        self.sent, self.connects, self.later, now = [], 0, 0.0, time.time
+        self.enterContext(mock.patch("time.time", lambda: now() + self.later))
         self.mint = self.enterContext(mock.patch.object(
             self.api, "create_mqtt_account", side_effect=lambda *args: account()))
         self.rest = self.enterContext(mock.patch.object(
@@ -525,6 +527,13 @@ class CarCase(unittest.IsolatedAsyncioTestCase):
                 "service_type": 19, "msg_type": 1, "target_id": VIN,
                 "msg_content": {"code": 200, **content}}).encode()))
         await asyncio.sleep(0)
+
+    async def watch(self, hass, minutes, before=lambda: None):
+        """One watchdog tick a minute, on a clock that runs ahead."""
+        for _ in range(minutes):
+            self.later += 60
+            before()
+            await timer(hass, "_silence_watchdog_locked")(None)
 
     def requests(self):
         """The state requests so far: "wake" (a forced upload) or "query" (passive)."""
