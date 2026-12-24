@@ -18,7 +18,13 @@ replaced by a later re-onboard that did not record it.
 
 from __future__ import annotations
 
+from _import_isolation import ImportIsolation
+
+_IMPORTS = ImportIsolation()
+
+import importlib
 import importlib.util
+import json
 import pathlib
 import sys
 import types
@@ -27,6 +33,7 @@ import unittest
 COMPONENT = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(COMPONENT))
 import _component  # noqa: E402
+import _real_component as rc  # noqa: E402
 
 COMPONENT = _component.component_dir()
 _SRC = _component.module_path("sensor.py")
@@ -156,36 +163,48 @@ class TestAccountSensor(unittest.TestCase):
         )
 
 
-class TestDurableStorage(unittest.TestCase):
+xpeng = rc.install()
+config_flow = importlib.import_module("custom_components.xpeng.config_flow")
+
+
+class TestDurableStorage(unittest.IsolatedAsyncioTestCase):
     """The email must live on the entry, not only in the token file."""
 
-    def test_entry_data_persists_it(self):
-        setup = (_component.component_dir() / "__init__.py").read_text()
-        self.assertIn("entry.data.get(CONF_XPENG_EMAIL)", setup,
-                      "entry data must be the primary source")
-        # entry first, token file only as a fallback
-        self.assertLess(
-            setup.index("entry.data.get(CONF_XPENG_EMAIL)"),
-            setup.index('(_identity_tokens or {}).get("account_email")'),
-            "entry data must be consulted before the token file",
-        )
+    def setUp(self):
+        rc.sign_in(self)
 
-    def test_import_persists_it_on_the_entry(self):
-        flow = (_component.component_dir() / "config_flow.py").read_text()
-        self.assertIn("data[CONF_XPENG_EMAIL] = account_email", flow)
+    async def shown(self, entry):
+        async with rc.running(xpeng, rc.Hass(entry), entry) as live:
+            return XPengAccountSensor(live["coordinator"]).native_value
 
-    def test_import_never_blanks_an_existing_email(self):
-        flow = (_component.component_dir() / "config_flow.py").read_text()
-        self.assertIn("if account_email:", flow,
-                      "a re-import without an email must not clear the entry")
+    async def imported(self, entry, answers=None, **tokens):
+        flow = config_flow.XPengConfigFlow()
+        flow.hass = rc.Hass(*([entry] if entry else []))
+        flow.context = {"entry_id": entry.entry_id} if entry else {}
+        form = await (flow.async_step_reauth() if entry else flow.async_step_import_tokens())
+        return await flow.async_step_import_tokens(rc.submit(form, {
+            "tokens_json": json.dumps(rc.tokens(**tokens)),
+            "tenant_json": json.dumps(rc.tenant()), **(answers or {})}))
 
-    def test_the_tool_records_it_when_saving(self):
-        tool = _component.ROOT / "tools" / "onboard_email_login.py"
-        if not tool.is_file():
-            tool = _component.ROOT / "xpeng-google" / "tools" / "onboard_email_login.py"
-        self.assertTrue(tool.is_file(), "onboarding tool not found")
-        self.assertIn('tokens["account_email"] = args.email', tool.read_text())
+    async def test_the_entry_wins_over_the_token_file(self):
+        entry = rc.entry(rc.tokens(account_email="file@example.com"))
+        self.assertEqual(await self.shown(entry), "file@example.com")
+        entry.data["xpeng_email"] = "entry@example.com"
+        self.assertEqual(await self.shown(entry), "entry@example.com")
 
+    async def test_import_persists_it_on_the_entry(self):
+        created = await self.imported(None, account_email="a@b.c")
+        self.assertEqual(created["data"]["xpeng_email"], "a@b.c")
+
+    async def test_import_never_blanks_an_existing_email(self):
+        entry = rc.entry()
+        entry.data["xpeng_email"] = "a@b.c"
+        done = await self.imported(entry, {"xpeng_email": ""})
+        self.assertEqual(done["reason"], "reauth_successful")
+        self.assertEqual(entry.data["xpeng_email"], "a@b.c")
+
+
+_IMPORTS.finish(globals())
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

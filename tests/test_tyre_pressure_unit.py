@@ -13,32 +13,27 @@ busywork of editing four tyres by hand, so the contract is:
 3. the option reaches the options form and the four sensors set the attribute;
 4. every language carries the two new strings.
 
-The mapping is pure (`display_units.py`), so it is tested directly; the wiring is
-checked structurally, the same way the config-flow tests pin the rest of the form.
-
     python3 tests/test_tyre_pressure_unit.py
 """
 
 from __future__ import annotations
 
-import importlib.util
+from _import_isolation import ImportIsolation
+
+_IMPORTS = ImportIsolation()
+
+import importlib
 import json
-import pathlib
-import sys
 import unittest
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import _component  # noqa: E402
+import _component
+import _real_component as rc
 
-_spec = importlib.util.spec_from_file_location(
-    "display_units", _component.module_path("display_units.py"))
-assert _spec and _spec.loader
-display = importlib.util.module_from_spec(_spec)
-sys.modules["display_units"] = display
-_spec.loader.exec_module(display)
+xpeng = rc.install()
+config_flow = importlib.import_module("custom_components.xpeng.config_flow")
+const = importlib.import_module("custom_components.xpeng.const")
+display = importlib.import_module("custom_components.xpeng.display_units")
 
-CONFIG_FLOW = (_component.component_dir() / "config_flow.py").read_text(encoding="utf-8")
-SENSOR = (_component.component_dir() / "sensor.py").read_text(encoding="utf-8")
 TRANSLATIONS = _component.component_dir() / "translations"
 
 
@@ -82,25 +77,33 @@ class TestMapping(unittest.TestCase):
             self.assertTrue(option["label"])
 
 
-class TestWiring(unittest.TestCase):
-    def test_the_options_form_offers_it(self):
-        self.assertIn("CONF_TYRE_PRESSURE_UNIT,", CONFIG_FLOW)
-        self.assertIn("TYRE_PRESSURE_UNIT_OPTIONS", CONFIG_FLOW)
-        self.assertIn("SelectSelectorConfig(", CONFIG_FLOW)
+class TestWiring(unittest.IsolatedAsyncioTestCase):
+    async def test_the_options_form_offers_it(self):
+        for stored, shown in (({}, "system"), ({"tyre_pressure_unit": "bar"}, "bar")):
+            with self.subTest(stored=stored):
+                flow = config_flow.XPengOptionsFlow()
+                flow.config_entry = rc.Entry({"vin": rc.VIN}, stored)
+                form = await flow.async_step_init()
+                marker = rc.form_fields(form)["tyre_pressure_unit"]
+                self.assertEqual(marker.default, shown)
+                self.assertEqual(form["data_schema"].schema[marker].options,
+                                 display.TYRE_PRESSURE_UNIT_OPTIONS)
 
-    def test_the_sensor_platform_reads_the_option(self):
-        self.assertIn("suggested_tyre_pressure_unit(", SENSOR)
-        self.assertIn("entry.options.get(CONF_TYRE_PRESSURE_UNIT)", SENSOR)
-
-    def test_only_the_tyre_sensors_get_the_suggestion(self):
-        self.assertIn('description.key.startswith("tyre_pressure_")', SENSOR)
-        self.assertIn("self._attr_suggested_unit_of_measurement = tyre_pressure_unit", SENSOR)
-
-    def test_the_entity_description_keeps_kpa_as_the_native_unit(self):
-        const = (_component.component_dir() / "const.py").read_text(encoding="utf-8")
-        start = const.index('key="tyre_pressure_fl"')
-        block = const[start:const.index('key="tyre_pressure_rr"', start) + 200]
-        self.assertIn("native_unit_of_measurement=UnitOfPressure.KPA", block)
+    async def test_only_the_tyre_sensors_get_the_suggestion(self):
+        tyres = {f"tyre_pressure_{wheel}" for wheel in ("fl", "fr", "rl", "rr")}
+        for unit, suggested in (("bar", dict.fromkeys(tyres, "bar")), ("system", {})):
+            with self.subTest(unit=unit):
+                hass, _ = await rc.live(self, xpeng, tyre_pressure_unit=unit)
+                sensors = await rc.platform_entities(xpeng, hass, "sensor")
+                self.assertEqual(
+                    {key: vars(sensor)["_attr_suggested_unit_of_measurement"]
+                     for key, sensor in sensors.items()
+                     if "_attr_suggested_unit_of_measurement" in vars(sensor)},
+                    suggested)
+                for tyre in tyres:
+                    self.assertEqual(
+                        sensors[tyre].entity_description.native_unit_of_measurement,
+                        const.UnitOfPressure.KPA)
 
 
 class TestTranslationsCarryIt(unittest.TestCase):
@@ -116,6 +119,8 @@ class TestTranslationsCarryIt(unittest.TestCase):
                 self.assertTrue(init["data"]["tyre_pressure_unit"])
                 self.assertTrue(init["data_description"]["tyre_pressure_unit"])
 
+
+_IMPORTS.finish(globals())
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

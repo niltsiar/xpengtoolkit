@@ -17,6 +17,7 @@ import os
 import pathlib
 # Cache the stdlib extension before component select.py can shadow it.
 import select  # noqa: F401
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -426,13 +427,12 @@ class TestRoverApprovals(unittest.TestCase):
     def test_selftest_passes(self):
         self.assertTrue(xpeng_vin.selftest(verbose=False))
 
-    def test_module_has_no_third_party_imports(self):
+    def test_module_runs_alone_on_the_standard_library(self):
         """The module must stay copy-pasteable and stdlib-only."""
-        source = pathlib.Path(xpeng_vin.__file__).read_text(encoding="utf-8")
-        for forbidden in ("import homeassistant", "from homeassistant",
-                          "import requests", "import voluptuous"):
-            with self.subTest(forbidden=forbidden):
-                self.assertNotIn(forbidden, source)
+        run = subprocess.run(
+            [sys.executable, "-I", "-S", xpeng_vin.__file__, "--selftest"],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stderr)
 
 
 class TestRavRegister(unittest.TestCase):

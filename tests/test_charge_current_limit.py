@@ -28,6 +28,7 @@ from __future__ import annotations
 from _import_isolation import ImportIsolation
 _IMPORTS = ImportIsolation()
 
+import asyncio
 import importlib.util
 from pathlib import Path
 import sys
@@ -297,12 +298,13 @@ class ChargeCurrentLimitTests(unittest.IsolatedAsyncioTestCase):
 class PlatformRegistrationTests(unittest.TestCase):
     """The entity has to be constructed by the platform, not just defined."""
 
-    def source(self):
-        return (PKG / "number.py").read_text()
-
-    def test_it_is_instantiated_in_async_setup_entry(self):
-        src = self.source()
-        self.assertIn("XPengChargeCurrentLimit(coordinator, mqtt_client)", src)
+    def test_the_platform_adds_it(self):
+        c, added = coordinator(state(AFTER)), []
+        entry = SimpleNamespace(entry_id="entry", version=2, options={})
+        hass = SimpleNamespace(data={"xpeng": {"entry": {
+            "coordinator": c, "mqtt_client": client(), "command_policy": c.command_policy}}})
+        asyncio.run(number.async_setup_entry(hass, entry, added.extend))
+        self.assertIn(make()._attr_unique_id, [entity._attr_unique_id for entity in added])
 
     def test_translation_key_exists_in_every_language(self):
         import json

@@ -24,103 +24,168 @@ missing. These pin the three properties that make that safe:
 
 from __future__ import annotations
 
+import asyncio
+import importlib
+import json
 import pathlib
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest import mock
 from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import _component  # noqa: E402
+import _real_component as rc  # noqa: E402
 from test_startup_watchdog import functions  # noqa: E402
 
-COMP = _component.component_dir()
-INIT = (COMP / "__init__.py").read_text(encoding="utf-8")
+WIDGET = "/biz/v5/widget/vehicle/state"
+EXPIRED = {"code": 12010101, "msg": "Login status expired"}
 
 
-def _poll_body() -> str:
-    start = INIT.index("async def _poll_widget_fallback(")
-    end = INIT.index("\n        def cancel_widget_fallback_fn(", start)
-    return INIT[start:end]
+class TheRealEntryPollsTheWidget(rc.CarCase):
+    """The poll that the real setup builds: its REST calls, timers and messages."""
 
+    async def quiet(self, energy_age=600, hass=None, **options):
+        """A parked car with a known type whose stream has been silent for a while."""
+        hass, data, client = await self.start(hass, rc.entry(**options))
+        await self.push(client, instant={
+            "ext": {"vehicleMode": 0}, "drive": {"shift_state": 4, "speed": 0},
+            "charge": {"battery_soc": 60}, "odometer": {"total_mileage": 100}})
+        coord = data["coordinator"]
+        coord.vehicle_type_code = "TYPE"
+        coord.last_energy_data_timestamp -= timedelta(seconds=energy_age)
+        self.assertIs(coord.vehicle_parked, True)
+        self.rest.reset_mock()
+        self.sent.clear()
+        return hass, data
 
-class ThePollUsesTheFallbacksOwnRules(unittest.TestCase):
-    def test_it_asks_only_the_widget(self):
-        body = _poll_body()
-        self.assertIn("_fetch_widget_state_sync", body)
-        self.assertIn('coordinator.set_rest_data({"widget_state": widget})', body)
-        self.assertNotIn(
-            "_fetch_rest_data_sync",
-            body,
-            "the heavy REST poll must stay hourly while parked",
-        )
+    def delays(self, hass):
+        return [delay for delay, action in hass.timers
+                if action.__name__ == "_poll_widget_fallback"]
 
-    def test_it_only_runs_while_the_stream_is_silent(self):
-        body = _poll_body()
-        self.assertIn("coordinator.mqtt_energy_stale(", body)
-        self.assertLess(
-            body.index("mqtt_energy_stale"),
-            body.index("_fetch_widget_state_sync"),
-            "the gate must be checked before the request",
-        )
+    async def poll(self, hass):
+        action = rc.timer(hass, "_poll_widget_fallback")
+        hass.timers[:] = [timer for timer in hass.timers if timer[1] is not action]
+        await action(None)
+        await rc.settle(hass)
 
-    def test_it_runs_once_energy_is_two_minutes_old(self):
-        import test_energy_guard as eg
+    def asked(self):
+        return [call.args[3] for call in self.rest.call_args_list]
 
-        body = _poll_body()
-        self.assertIn("MOTION_ESCALATE_AFTER_SECONDS", body)
-        self.assertNotIn("WIDGET_MERGE_STALE_SECONDS", body)
-        policy = (COMP / "watchdog_policy.py").read_text(encoding="utf-8")
-        self.assertIn("MOTION_ESCALATE_AFTER_SECONDS: float = 2 * 60", policy)
-        coord = eg._coordinator_with(eg._state(60))
-        for age, stale in ((60, False), (180, True)):
+    async def test_it_asks_only_the_widget_and_never_the_car(self):
+        hass, data = await self.quiet()
+        self.rest.return_value = {"charge": {"battery_soc": 55},
+                                  "odometer": {"total_mileage": 100}}
+        await self.poll(hass)
+        self.assertEqual(self.asked(), [WIDGET])
+        self.assertEqual(json.loads(self.rest.call_args.args[5]),
+                         {"vin": rc.VIN, "vehicleTypeCode": "TYPE"})
+        self.assertEqual(self.sent, [])
+        held = data["coordinator"].last_full_data["msg_content"]["instant"]
+        self.assertEqual(held["charge"]["battery_soc"], 55)
+
+    async def test_it_asks_once_energy_is_two_minutes_old(self):
+        for age, asked in ((60, []), (115, []), (125, [WIDGET])):
             with self.subTest(energy_age_s=age):
-                coord.last_energy_data_timestamp = datetime.now(
-                    timezone.utc
-                ) - timedelta(seconds=age)
-                self.assertEqual(coord.mqtt_energy_stale(120), stale)
+                hass, _ = await self.quiet(energy_age=age)
+                await self.poll(hass)
+                self.assertEqual(self.asked(), asked)
 
-    def test_it_runs_at_the_rest_interval_not_the_parked_one(self):
-        body = _poll_body()
-        self.assertIn("widget_fallback_interval, _poll_widget_fallback", body)
-        self.assertIn(
-            "widget_fallback_interval = min(int(rest_scan_interval), 120)", body
-        )
-        self.assertNotIn("parked_scan_interval, _poll_widget_fallback", body)
+    async def test_it_runs_at_the_rest_interval_not_the_parked_one(self):
+        for configured, expected in ((90, 90), (300, 120)):
+            with self.subTest(rest_scan_interval=configured):
+                hass, _ = await self.quiet(rest_scan_interval=configured)
+                self.assertEqual(self.delays(hass), [expected])
+                await self.poll(hass)
+                self.assertEqual(self.delays(hass), [expected])
 
-    def test_it_skips_until_the_vehicle_type_code_is_known(self):
-        body = _poll_body()
-        self.assertIn("vehicle_type_code", body)
-        self.assertIn("Widget fallback poll skipped", body)
+    async def test_it_skips_until_the_vehicle_type_code_is_known(self):
+        hass, data = await self.quiet()
+        data["coordinator"].vehicle_type_code = None
+        await self.poll(hass)
+        self.assertEqual(self.asked(), [])
+        self.assertEqual(self.delays(hass), [120])
 
-    def test_a_running_tick_cannot_resurrect_a_stopped_timer(self):
-        body = _poll_body()
-        self.assertIn('if not widget_timer_state["stopped"]:', body)
-        start = INIT.index("def cancel_widget_fallback_fn(")
-        end = INIT.index("cancel_widget_fallback = cancel_widget_fallback_fn", start)
-        self.assertIn('widget_timer_state["stopped"] = True', INIT[start:end])
+    async def test_an_expired_answer_starts_no_refresh_and_no_rest_poll(self):
+        """A second refresher racing the credential loop is worse than a skip."""
+        hass, _ = await self.quiet()
+        hass.timers[:] = [timer for timer in hass.timers
+                          if timer[1].__name__ == "_poll_widget_fallback"]
+        self.mint.reset_mock()
+        self.rest.return_value = EXPIRED
+        with mock.patch.object(self.api, "refresh_login_tokens") as refresh:
+            await self.poll(hass)
+        refresh.assert_not_called()
+        self.mint.assert_not_called()
+        self.assertEqual(self.asked(), [WIDGET])
+        self.assertEqual([action.__name__ for _, action in hass.timers],
+                         ["_poll_widget_fallback"])
 
+    async def test_unloading_during_a_read_leaves_no_timer(self):
+        for during_a_read in (False, True):
+            with self.subTest(during_a_read=during_a_read):
+                hass, data = await self.quiet()
 
-class TheStatusReportsTheCadenceItActuallyUses(unittest.TestCase):
-    """Issue #34: the polling-status sensor read a field nobody wrote.
+                def unload(*args, **kwargs):
+                    asyncio.run_coroutine_threadsafe(
+                        self.xpeng.async_unload_entry(hass, data["entry"]), hass.loop
+                    ).result(10)
 
-    `rest_poll_interval_seconds` was always 0 because `sensor.py` reads
-    ``poll_status["rest_interval_seconds"]`` and no ``set_poll_status`` call
-    published it. A reporter diagnosing a silent fallback ("REST API polling is
-    configured to 300 seconds" against a diagnostic that said 0) had no way to
-    tell a misconfiguration from a bug.
-    """
+                if during_a_read:
+                    self.rest.side_effect = unload
+                    await self.poll(hass)
+                    self.rest.side_effect = None
+                else:
+                    await self.xpeng.async_unload_entry(hass, data["entry"])
+                self.assertEqual(self.delays(hass), [])
 
-    def test_the_interval_is_published(self):
-        body = _poll_body()
-        self.assertNotIn("rest_interval_seconds", body)
-        self.assertIn("rest_interval_seconds=", INIT)
+    async def test_a_second_setup_of_the_entry_replaces_the_poll(self):
+        hass, _ = await self.quiet()
+        await self.quiet(hass=hass)
+        self.assertEqual(self.delays(hass), [120])
 
-    def test_the_sensor_still_reads_it(self):
-        sensor = (COMP / "sensor.py").read_text(encoding="utf-8")
-        self.assertIn('"rest_poll_interval_seconds"', sensor)
-        self.assertIn('"rest_interval_seconds"', sensor)
+    async def test_new_tokens_are_announced_to_the_poll(self):
+        listeners = {}
+        with mock.patch.object(self.xpeng, "async_dispatcher_connect",
+                               lambda hass, signal, action: listeners.update({signal: action})):
+            hass, data = await self.quiet()
+        importer = importlib.import_module("custom_components.xpeng.credential_import")
+        errors = importlib.import_module("custom_components.xpeng.xpeng_errors")
+
+        async def imported():
+            await importer.async_import_credentials(
+                hass, data["entry"], tokens_json=json.dumps(rc.tokens(access="access-2")),
+                tenant_json=json.dumps(rc.tenant()))
+
+        async def renewed():
+            self.mint.side_effect = [errors.LoginExpiredError(12010101), rc.account()]
+            with mock.patch.object(self.api, "refresh_login_tokens",
+                                   return_value=rc.tokens(access="access-3")):
+                await hass.async_add_executor_job(
+                    self.xpeng._refresh_creds_sync, data["entry"])
+            await asyncio.sleep(0)
+
+        for source in (imported, renewed):
+            with self.subTest(source=source.__name__):
+                hass.signals.clear()
+                await source()
+                signal, = hass.signals
+                await listeners[signal]()
+                self.assertEqual(self.delays(hass), [0])
+                await self.poll(hass)
+
+    async def test_the_polling_status_reports_the_rest_interval(self):
+        """Issue #34: the sensor read a field nobody wrote, so it always said 0."""
+        sensor = importlib.import_module("custom_components.xpeng.sensor")
+        without_api = rc.entry()
+        del without_api.data["login_tokens"]
+        for entry, expected in ((rc.entry(rest_scan_interval=300), 300), (without_api, 0)):
+            with self.subTest(expected=expected):
+                _, data, _ = await self.start(entry_=entry)
+                status = sensor.XPengPollingStatusSensor(data["coordinator"])
+                self.assertEqual(
+                    status.extra_state_attributes["rest_poll_interval_seconds"], expected)
 
 
 class _PollHarness(unittest.IsolatedAsyncioTestCase):
@@ -187,10 +252,7 @@ class _PollHarness(unittest.IsolatedAsyncioTestCase):
         await self.poll()
         self.assertEqual(self.delays, [60, 120])
 
-    async def test_an_expired_answer_never_starts_the_rest_poll(self):
-        body = _poll_body()
-        for forbidden in ("_start_reauth_if_idle", "_poll_rest_data", "_refresh_creds_sync"):
-            self.assertNotIn(forbidden, body)
+    async def test_an_expired_answer_keeps_the_fast_window_of_a_drive_open(self):
         self.answers = [{"code": 12010101, "data": None}] * 2
         await self.poll()
         self.assertEqual(self.merged, [], "an error body is not a widget")
@@ -231,39 +293,6 @@ class _PollHarness(unittest.IsolatedAsyncioTestCase):
         ns["widget_timer_state"]["busy"] = True
         await ns["_on_tokens_updated"]()
         self.assertEqual(scheduled, [0], "a poll already running reschedules itself")
-        self.assertIn("tokens_updated_signal(entry.entry_id)", INIT)
-        self.assertIn("async_dispatcher_connect(", INIT)
-        importer = (COMP / "credential_import.py").read_text(encoding="utf-8")
-        self.assertIn("async_dispatcher_send(hass, tokens_updated_signal(entry.entry_id))", importer)
-
-
-class TheSingleReadIsCheap(unittest.TestCase):
-    def test_it_reads_the_widget_with_the_vehicle_type_code(self):
-        start = INIT.index("def _fetch_widget_state_sync(")
-        end = INIT.index("\ndef _fetch_rest_data_sync(", start)
-        body = INIT[start:end]
-        self.assertIn(
-            "get_vehicle_state(None, tenant, tokens, vin, vehicle_type_code", body
-        )
-        self.assertIn("_load_api_context(entry)", body)
-
-    def test_it_does_not_refresh_tokens_itself(self):
-        """A second refresher racing the credential loop is worse than a skip."""
-        start = INIT.index("def _fetch_widget_state_sync(")
-        end = INIT.index("\ndef _fetch_rest_data_sync(", start)
-        body = INIT[start:end]
-        for forbidden in ("refresh_login_tokens", "_refresh_creds_sync", "_start_reauth"):
-            self.assertNotIn(forbidden, body)
-
-
-class ItIsTornDownWithTheOtherTimers(unittest.TestCase):
-    def test_the_cancel_handle_is_registered(self):
-        self.assertIn('"cancel_widget_fallback": cancel_widget_fallback', INIT)
-
-    def test_the_replace_path_and_the_unload_path_both_cancel_it(self):
-        # One registration in the data dict plus one entry in each of the two
-        # cancel loops (setup replacing a live client, and unload).
-        self.assertEqual(INIT.count('"cancel_widget_fallback"'), 3)
 
 
 if __name__ == "__main__":

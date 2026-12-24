@@ -19,51 +19,40 @@ Run from the repo root:
 
 from __future__ import annotations
 
-import ast
-import pathlib
+import importlib
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _component  # noqa: E402
-
-ROOT = Path(__file__).resolve().parent.parent
-SENSOR_SOURCE = (_component.component_dir() / "sensor.py").read_text(encoding="utf-8")
+import _real_component as rc  # noqa: E402
 
 
-class TestTheEntityIsNoLongerCreated(unittest.TestCase):
-    def test_the_class_is_gone(self):
-        self.assertNotIn("XPengEnergyReportSensor", SENSOR_SOURCE)
-
+class TestTheEntityIsNoLongerCreated(rc.CarCase):
     def test_the_translation_is_gone(self):
         for name in ("strings.json", "translations/en.json"):
             path = _component.component_dir() / name
             self.assertNotIn('"energy_report"', path.read_text(encoding="utf-8"), name)
 
-
-class TestTheOldRegistryEntryIsRemoved(unittest.TestCase):
-    """Otherwise the upgrade leaves an unavailable ghost entity behind."""
-
-    def test_the_old_unique_id_is_listed(self):
-        self.assertIn('"xpeng_{vin}_energy_report"', SENSOR_SOURCE)
-
-    def test_the_prune_runs_during_setup(self):
-        tree = ast.parse(SENSOR_SOURCE)
-        setup = next(
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, ast.AsyncFunctionDef) and node.name == "async_setup_entry"
-        )
-        body = ast.unparse(setup)
-        self.assertIn("_prune_removed_entities", body)
-        # ...and it removes from the registry rather than only logging.
-        prune = next(
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, ast.FunctionDef) and node.name == "_prune_removed_entities"
-        )
-        self.assertIn("async_remove", ast.unparse(prune))
+    async def test_setup_creates_no_report_and_removes_the_old_registry_entry(self):
+        """Otherwise the upgrade leaves an unavailable ghost entity behind."""
+        sensor = importlib.import_module("custom_components.xpeng.sensor")
+        hass, data, _ = await self.start()
+        data["coordinator"].set_rest_data({"energy_report": {"avgEnergy": 0.0}})
+        report, kept = (f"xpeng_{rc.VIN}_{key}" for key in ("energy_report", "battery"))
+        registry = {report: "sensor.report", kept: "sensor.battery"}
+        created = []
+        with mock.patch.object(sensor.er, "async_get", return_value=SimpleNamespace(
+                async_get_entity_id=lambda platform, domain, unique_id: registry.get(unique_id),
+                async_remove=lambda entity_id: registry.pop(
+                    next(key for key, value in registry.items() if value == entity_id)))):
+            await sensor.async_setup_entry(hass, data["entry"], created.extend)
+        self.assertGreater(len(created), 20)
+        self.assertNotIn(report, [entity._attr_unique_id for entity in created])
+        self.assertEqual(registry, {kept: "sensor.battery"})
 
 
 if __name__ == "__main__":

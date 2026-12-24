@@ -22,7 +22,6 @@ All three came out of the 2026-11-25..29 reports:
 
 from __future__ import annotations
 
-import ast
 import importlib
 import importlib.util
 import pathlib
@@ -32,6 +31,7 @@ from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _component  # noqa: E402
+import _real_component as rc  # noqa: E402
 import test_command_state_merge as _csm  # noqa: E402
 import test_energy_guard as _eg  # noqa: E402
 import test_mqtt_state_delivery as _delivery  # noqa: E402
@@ -224,13 +224,6 @@ class TheEnergyAgeIsItsOwnClock(unittest.TestCase):
         coord.set_vehicle_data({**_eg._state(60), "has_fresh_energy_data": True})
         self.assertGreater(coord.energy_data_age_seconds(), 7000)
 
-    def test_the_polling_status_exposes_it(self):
-        sensor = (_component.component_dir() / "sensor.py").read_text(encoding="utf-8")
-        self.assertIn('"energy_data_age_seconds"', sensor)
-        self.assertIn("energy_data_age_seconds", (
-            _component.component_dir() / "coordinator.py"
-        ).read_text(encoding="utf-8"))
-
 
 class TheDataClockCanStartFromTheCache(unittest.TestCase):
     """Issue #36: a restored state is not "we have just started"."""
@@ -253,44 +246,42 @@ class TheDataClockCanStartFromTheCache(unittest.TestCase):
         client.seed_meaningful_state_clock(None)
         self.assertEqual(client.last_meaningful_state_ts, before)
 
-    def test_the_setup_seeds_only_an_ancient_cache(self):
-        """Pinned at the call site: a fresh cache (a reload) must not be seeded."""
-        source = (_component.component_dir() / "__init__.py").read_text(
-            encoding="utf-8"
-        )
-        self.assertIn("mqtt_client.seed_meaningful_state_clock(", source)
-        start = source.index("if coordinator.state_is_restored")
-        block = source[start : source.index("seed_meaningful_state_clock(", start)]
-        self.assertIn("restored_age", block)
-        self.assertIn("ESCALATE_BACKOFF_SECONDS", block)
 
-    def test_a_restored_cache_does_not_seed_the_wake_clock_at_ha_start(self):
-        """At HA start the cold-start force upload already asks for a fresh state.
+class ARestoredCacheInTheRealEntry(rc.CarCase):
+    async def restored(self, hours, running=True):
+        """The entry after a start from a cache of this age."""
+        entry = rc.entry()
+        hass = rc.Hass(entry)
+        hass.is_running = running
+        hass.stored[f"xpeng_state_{rc.VIN}"] = {
+            "data": _state(drive={"shift_state": 4, "speed": 0}),
+            "ts": (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()}
+        return await self.start(hass, entry)
 
-        A seed there makes the stall wake fire about a minute later, so both
-        parked wakes of the day go at once. A reload sends no wake and seeds.
-        """
-        tree = ast.parse(
-            (_component.component_dir() / "__init__.py").read_text(encoding="utf-8")
-        )
-        seeds = [
-            node for node in ast.walk(tree)
-            if isinstance(node, ast.If)
-            and "state_is_restored" in ast.unparse(node.test)
-            and "seed_meaningful_state_clock(" in ast.unparse(node)
-        ]
-        self.assertEqual(len(seeds), 1)
-        test = seeds[0].test
-        self.assertIsInstance(test, ast.BoolOp)
-        self.assertIsInstance(test.op, ast.And)
-        self.assertIn("hass.is_running", [ast.unparse(value) for value in test.values])
+    async def test_only_an_old_cache_wakes_the_car_at_once_and_only_after_a_reload(self):
+        """At Home Assistant start the cold-start wake already asks for a state."""
+        for hours, running, requests in (
+            (240, True, ["query", "wake"]), (1, True, ["query"]), (240, False, ["wake"]),
+        ):
+            with self.subTest(hours=hours, running=running):
+                self.sent.clear()
+                hass, _, _ = await self.restored(hours, running)
+                with self.assertLogs("custom_components.xpeng", "INFO"):
+                    await self.watch(hass, 2)
+                self.assertEqual(self.requests(), requests)
 
-
-class TheStatusSaysWhenItIsACache(unittest.TestCase):
-    def test_the_polling_status_reports_a_restored_state(self):
-        source = (_component.component_dir() / "sensor.py").read_text(encoding="utf-8")
-        self.assertIn('"state_restored"', source)
-        self.assertIn("state_is_restored", source)
+    async def test_the_polling_status_tells_a_cache_from_a_measurement(self):
+        sensor = importlib.import_module("custom_components.xpeng.sensor")
+        _, data, client = await self.restored(hours=1)
+        status = sensor.XPengPollingStatusSensor(data["coordinator"])
+        attributes = status.extra_state_attributes
+        self.assertIs(attributes["state_restored"], True)
+        self.assertNotIn("energy_data_age_seconds", attributes)
+        await self.push(client, **_state(odometer=15160, soc=49)["msg_content"])
+        data["coordinator"].last_energy_data_timestamp -= timedelta(hours=3)
+        attributes = status.extra_state_attributes
+        self.assertIs(attributes["state_restored"], False)
+        self.assertAlmostEqual(attributes["energy_data_age_seconds"], 3 * 3600, delta=5)
 
 
 class TheWidgetsNullsAreNotReadings(unittest.TestCase):

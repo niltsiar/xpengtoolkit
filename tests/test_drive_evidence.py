@@ -22,6 +22,7 @@ missing - that same mismatch is what the capture could not resolve.
 from __future__ import annotations
 
 import ast
+import importlib
 import importlib.util
 import logging
 import pathlib
@@ -31,6 +32,7 @@ from typing import Any
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _component  # noqa: E402
+import _real_component as rc  # noqa: E402
 
 COMPONENT = _component.component_dir()
 _MODULE_PATH = _component.module_path("drive_evidence.py")
@@ -475,34 +477,32 @@ class StopHintsAreDiagnosticOnly(unittest.TestCase):
         self.assertIn("'car_igon_state': 2", logs.output[0])
 
 
-class TheIntegrationActuallyUsesIt(unittest.TestCase):
-    """Pinned at the call sites, so the module cannot become dead code."""
-
-    def test_the_coordinator_classifies_and_tracks_the_fix_through_it(self):
-        coordinator = (COMPONENT / "coordinator.py").read_text(encoding="utf-8")
-        self.assertIn("view as drive_view", coordinator)
-        self.assertIn("FixTracker", coordinator)
-        self.assertIn("with_previous_fix", coordinator)
-        self.assertIn('return drive_view(self._last_full_data)["parked"]', coordinator)
-        self.assertIn("def parking_view", coordinator)
-        self.assertIn(
-            "self.note_drive_evidence(data, has_drive_data, has_interval_drive_data)",
-            coordinator,
-        )
-        self.assertIn("data = with_previous_fix(data, self._last_full_data)", coordinator)
-        self.assertIn("self.gps_fix.observe(data,", coordinator)
-
-    def test_the_tracker_exposes_fix_quality_and_the_log_records_it(self):
-        tracker = (COMPONENT / "device_tracker.py").read_text(encoding="utf-8")
-        self.assertIn("coordinator.gps_fix.position", tracker)
-        self.assertIn('"coord_valid"', tracker)
-        self.assertIn('"fix_age_s"', tracker)
-        init = (COMPONENT / "__init__.py").read_text(encoding="utf-8")
-        self.assertIn("Drive evidence: parked=%s", init)
-        self.assertIn("coord_valid=%r", init)
-        self.assertIn("motion_refusal(", init)
-        self.assertIn("coordinator.last_motion_at", init)
-        self.assertIn("Periodic query: kind=%s", init)
+class TheIntegrationActuallyUsesIt(rc.CarCase):
+    async def test_a_drive_moves_the_verdict_the_evidence_and_the_tracker(self):
+        hass, data, client = await self.start()
+        coordinator = data["coordinator"]
+        tracker = importlib.import_module(
+            "custom_components.xpeng.device_tracker").XPengDeviceTracker(coordinator)
+        fix = {"latitude": 41.5, "longitude": -4.5, "coordValid": 1, "speed": 0}
+        with self.assertLogs("custom_components.xpeng", "DEBUG") as logs:
+            await self.push(client, **_state({"shift_state": 4}, interval=fix)["msg_content"])
+            self.assertIs(coordinator.vehicle_parked, True)
+            self.assertEqual(coordinator.last_motion_at, 0.0)
+            coordinator.gps_fix.fixed_at -= 90
+            # The car drives on without a current fix.
+            lost = {"latitude": 1.0, "longitude": 2.0, "coordValid": 0, "speed": 40}
+            await self.push(client, **_state({"shift_state": 1}, interval=lost)["msg_content"])
+            self.later += 3600
+            await rc.timer(hass, "_send_periodic_query")(None)
+        self.assertIs(coordinator.vehicle_parked, False)
+        self.assertGreater(coordinator.last_motion_at, 0.0)
+        self.assertEqual((tracker.latitude, tracker.longitude), (41.5, -4.5))
+        attributes = tracker.extra_state_attributes
+        self.assertIs(attributes["coord_valid"], False)
+        self.assertAlmostEqual(attributes["fix_age_s"], 3690, delta=5)
+        text = "\n".join(logs.output)
+        self.assertRegex(text, r"Drive evidence: parked=False .*coord_valid=False")
+        self.assertIn("Periodic query: kind=", text)
 
 
 class VehicleModeFollowsTheGear(unittest.TestCase):

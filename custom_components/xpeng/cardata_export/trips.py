@@ -29,6 +29,7 @@ measurements that shape this module are:
 import bisect
 import io
 import logging
+import math
 import zipfile
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -41,8 +42,9 @@ from .parse import (
     SOC_INVALID,
     TEMP_INVALID,
     VOLT_INVALID,
+    RowReader,
+    iter_power_samples,
     note_vin,
-    own_rows,
     read_rows,
     read_signal,
 )
@@ -50,7 +52,6 @@ from .parse import (
 logger = logging.getLogger(__name__)
 
 OPERATION_MARKER = "driving_operation"
-POWER_ENERGY_MARKER = "driving_power_energy"
 
 # CAN invalid marker on the speed signal — 30.9% of real samples.
 SPEED_INVALID = 255.0
@@ -180,9 +181,14 @@ def _iso(ts: int) -> str:
 
 
 def iter_motion_samples(
-    source: zipfile.ZipFile, vins: set[str] | None = None
+    source: zipfile.ZipFile,
+    vins: set[str] | None = None,
+    also: RowReader | None = None,
 ) -> Iterator[MotionSample]:
-    """Stream the operation dataset, dropping speed sentinels."""
+    """Stream the operation dataset, dropping speed sentinels.
+
+    ``also`` gets each dated row, as in ``iter_power_samples``.
+    """
     members = [
         info
         for info in source.infolist()
@@ -200,6 +206,8 @@ def iter_motion_samples(
                     undated += 1
                     continue
                 note_vin(vins, row.get("vin"))
+                if also is not None:
+                    also(ts, row)
                 speed = read_signal(row.get("esp_vehspd"), SPEED_INVALID)
                 if speed is None:
                     continue
@@ -315,137 +323,124 @@ def find_trips(samples: Iterator[MotionSample]) -> list[Trip]:
     return trips
 
 
-def attach_energy(source: zipfile.ZipFile, trips: list[Trip]) -> list[Trip]:
+class TripEnergy:
     """
-    Fill in each trip's energy and SoC from the power/energy dataset.
+    Fill in each trip's energy and SoC from the rows of the power/energy dataset.
 
-    A second streaming pass, rather than joining 2.3 million rows in memory:
-    trips are few and sorted, so each power sample is placed by binary search on
-    trip start times.
+    The rows stream past instead of joining 2.3 million of them in memory: trips
+    are few, so each row is placed by binary search on trip start times. Trips of
+    different cars can overlap in time, so each VIN has its own search. A trip
+    without a VIN takes the rows of any car.
     """
+
+    def __init__(self, trips: list[Trip]) -> None:
+        self._trips = trips
+        # index -> (ts, volt, curr, soc, temp_max, temp_min), reduced at the end.
+        self._collected: list[
+            list[tuple[int, float | None, float | None, float | None, float | None, float | None]]
+        ] = [[] for _ in trips]
+        # vin -> (start, end, index) of its trips, by start.
+        self._windows: dict[str | None, list[tuple[int, int, int]]] = {}
+        for index, trip in enumerate(trips):
+            self._windows.setdefault(trip.vin, []).append((
+                int(datetime.fromisoformat(trip.started_at).timestamp()),
+                int(datetime.fromisoformat(trip.ended_at).timestamp()),
+                index,
+            ))
+        for windows in self._windows.values():
+            windows.sort()
+
+    def add(self, ts: int, row: dict[str, str | None]) -> None:
+        """Take one dated row of the power dataset."""
+        for vin in {row.get("vin") or None, None}:
+            windows = self._windows.get(vin)
+            if not windows:
+                continue
+            place = bisect.bisect_right(windows, (ts, math.inf)) - 1
+            if place < 0 or ts > windows[place][1]:
+                continue
+            current = read_signal(row.get("bms_battcurr"))
+            if current is not None and abs(current) > CURRENT_ABS_MAX:
+                current = None
+            self._collected[windows[place][2]].append(
+                (
+                    ts,
+                    read_signal(row.get("bms_battvolt"), VOLT_INVALID),
+                    current,
+                    read_signal(row.get("ldcu_bms_soc_disp"), SOC_INVALID),
+                    read_signal(row.get("bms_batttempmax_gb"), TEMP_INVALID),
+                    read_signal(row.get("bms_batttempmin_gb"), TEMP_INVALID),
+                )
+            )
+
+    def finish(self) -> None:
+        """Reduce the collected rows to the figures of each trip."""
+        for index, trip in enumerate(self._trips):
+            rows = sorted(self._collected[index], key=lambda r: r[0])
+            if not rows:
+                continue
+
+            socs = [r[3] for r in rows if r[3] is not None]
+            trip.soc_start = socs[0] if socs else None
+            trip.soc_end = socs[-1] if socs else None
+
+            energy = 0.0
+            regen = 0.0
+            covered = 0
+            for (ts, volt, curr, _soc, _tmax, _tmin), (next_ts, _, _, _, _, _) in zip(
+                rows, rows[1:]
+            ):
+                step = next_ts - ts
+                if step <= 0:
+                    continue
+                # A step longer than the integration clamp is a hole in the export,
+                # not time we measured. It contributes its clamped seconds to the
+                # integral (as it always has) but nothing to coverage, so a dropped
+                # hour cannot pass itself off as sampled.
+                if step <= MAX_INTEGRATION_STEP_SECONDS:
+                    covered += step
+                step = min(step, MAX_INTEGRATION_STEP_SECONDS)
+                if volt is None or curr is None:
+                    continue
+                # Positive current is energy leaving the pack; negative is regen.
+                delta = volt * curr / 1000.0 * step / 3600.0
+                energy += delta
+                if delta < 0:
+                    regen -= delta
+
+            trip.energy_kwh = round(energy, 3)
+            trip.regen_kwh = round(regen, 3)
+            trip.energy_seconds = covered
+
+            # Temperature rides along in the same pass. `mean` is the mean of each
+            # sample's own min/max midpoint, weighted by how many samples had one —
+            # a sleeping BMS reports nothing, and averaging over samples that
+            # existed is the only honest denominator.
+            temp_maxes = [r[4] for r in rows if r[4] is not None]
+            temp_mins = [r[5] for r in rows if r[5] is not None]
+            midpoints = [
+                (r[4] + r[5]) / 2.0 for r in rows if r[4] is not None and r[5] is not None
+            ]
+            trip.pack_temp_max = max(temp_maxes) if temp_maxes else None
+            trip.pack_temp_min = min(temp_mins) if temp_mins else None
+            trip.pack_temp_mean = sum(midpoints) / len(midpoints) if midpoints else None
+
+
+def attach_energy(source: zipfile.ZipFile, trips: list[Trip]) -> list[Trip]:
+    """Fill in each trip's energy and SoC with a pass over the power dataset."""
     if not trips:
         return trips
-
-    bounds = [
-        (
-            int(datetime.fromisoformat(t.started_at).timestamp()),
-            int(datetime.fromisoformat(t.ended_at).timestamp()),
-        )
-        for t in trips
-    ]
-    starts = [b[0] for b in bounds]
-
-    # index -> {ts: (volt, curr, soc, temp_max, temp_min)}, kept per trip and
-    # reduced at the end.
-    collected: dict[
-        int, list[tuple[int, float | None, float | None, float | None, float | None, float | None]]
-    ] = {i: [] for i in range(len(trips))}
-
-    members = [
-        info
-        for info in source.infolist()
-        if POWER_ENERGY_MARKER in info.filename and not info.is_dir()
-    ]
-    for info in members:
-        with source.open(info) as handle:
-            for row in read_rows(handle):
-                # An undatable row cannot match a trip window either, so it is
-                # dropped here without a second count — the window check below
-                # would have excluded it anyway.
-                ts = read_epoch(row.get("timer"))
-                if ts is None:
-                    continue
-                index = bisect.bisect_right(starts, ts) - 1
-                if index < 0 or ts > bounds[index][1]:
-                    continue
-                # Trips of different cars can overlap in time, so the VIN has to
-                # match as well as the window.
-                trip_vin = trips[index].vin
-                if trip_vin is not None and (row.get("vin") or None) != trip_vin:
-                    continue
-                current = read_signal(row.get("bms_battcurr"))
-                if current is not None and abs(current) > CURRENT_ABS_MAX:
-                    current = None
-                collected[index].append(
-                    (
-                        ts,
-                        read_signal(row.get("bms_battvolt"), VOLT_INVALID),
-                        current,
-                        read_signal(row.get("ldcu_bms_soc_disp"), SOC_INVALID),
-                        read_signal(row.get("bms_batttempmax_gb"), TEMP_INVALID),
-                        read_signal(row.get("bms_batttempmin_gb"), TEMP_INVALID),
-                    )
-                )
-
-    for index, trip in enumerate(trips):
-        rows = sorted(collected[index], key=lambda r: r[0])
-        if not rows:
-            continue
-
-        socs = [r[3] for r in rows if r[3] is not None]
-        trip.soc_start = socs[0] if socs else None
-        trip.soc_end = socs[-1] if socs else None
-
-        energy = 0.0
-        regen = 0.0
-        covered = 0
-        for (ts, volt, curr, _soc, _tmax, _tmin), (next_ts, _, _, _, _, _) in zip(
-            rows, rows[1:]
-        ):
-            step = next_ts - ts
-            if step <= 0:
-                continue
-            # A step longer than the integration clamp is a hole in the export,
-            # not time we measured. It contributes its clamped seconds to the
-            # integral (as it always has) but nothing to coverage, so a dropped
-            # hour cannot pass itself off as sampled.
-            if step <= MAX_INTEGRATION_STEP_SECONDS:
-                covered += step
-            step = min(step, MAX_INTEGRATION_STEP_SECONDS)
-            if volt is None or curr is None:
-                continue
-            # Positive current is energy leaving the pack; negative is regen.
-            delta = volt * curr / 1000.0 * step / 3600.0
-            energy += delta
-            if delta < 0:
-                regen -= delta
-
-        trip.energy_kwh = round(energy, 3)
-        trip.regen_kwh = round(regen, 3)
-        trip.energy_seconds = covered
-
-        # Temperature rides along in the same pass. `mean` is the mean of each
-        # sample's own min/max midpoint, weighted by how many samples had one —
-        # a sleeping BMS reports nothing, and averaging over samples that
-        # existed is the only honest denominator.
-        temp_maxes = [r[4] for r in rows if r[4] is not None]
-        temp_mins = [r[5] for r in rows if r[5] is not None]
-        midpoints = [
-            (r[4] + r[5]) / 2.0 for r in rows if r[4] is not None and r[5] is not None
-        ]
-        trip.pack_temp_max = max(temp_maxes) if temp_maxes else None
-        trip.pack_temp_min = min(temp_mins) if temp_mins else None
-        trip.pack_temp_mean = sum(midpoints) / len(midpoints) if midpoints else None
-
+    energy = TripEnergy(trips)
+    for _ in iter_power_samples(source, also=energy.add):
+        pass
+    energy.finish()
     return trips
 
 
-def parse_trips(
-    path: str, vin: str | None = None, vins: set[str] | None = None
-) -> list[Trip]:
-    """Read an export zip from disk and return its trips, energy included.
-
-    With ``vin``, only the trips of that car. The other car's trips go before
-    ``attach_energy``, which gives a power row to the last trip that started.
-    ``vins`` holds the VINs of the power dataset, and gets the motion ones.
-    """
-    vins = set() if vins is None else vins
+def parse_trips(path: str) -> list[Trip]:
+    """Read an export zip from disk and return its trips, energy included."""
     with zipfile.ZipFile(path) as source:
-        trips = find_trips(iter_motion_samples(source, vins))
-        if vin is not None:
-            own = own_rows(vins, vin)
-            trips = [trip for trip in trips if own(trip.vin)]
-        return attach_energy(source, trips)
+        return attach_energy(source, find_trips(iter_motion_samples(source)))
 
 
 def parse_trips_bytes(data: bytes) -> list[Trip]:

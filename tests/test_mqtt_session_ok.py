@@ -25,6 +25,7 @@ The fixes pinned here:
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import logging
 import pathlib
@@ -38,6 +39,7 @@ from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _component  # noqa: E402
+import _real_component as rc  # noqa: E402
 
 MODULE_PATH = _component.module_path("mqtt_client.py")
 
@@ -257,25 +259,30 @@ class TestConnectFailuresAreLogged(unittest.TestCase):
 
 
 class TestFirstConnectRetries(unittest.TestCase):
-    def test_connect_uses_connect_async(self):
-        """A synchronous connect() raises before loop_start() and paho never retries."""
-        source = MODULE_PATH.read_text(encoding="utf-8")
-        body = source[source.index("    def connect(self) -> None:"):]
-        body = body[: body.index("\n    def ", 10)]
-        self.assertIn("client.connect_async(", body)
-        self.assertNotIn("client.connect(host", body)
-        self.assertLess(
-            body.index("client.connect_async("), body.index("client.loop_start()")
-        )
+    def test_the_network_loop_starts_with_an_address_to_retry(self):
+        """The refused connect above proves the retry; paho needs the address first."""
+        client = mqtt_client.XPengMQTTClient(
+            client_id="xmart:app:1:a", password="P1", server="broker.example:8885", user_id="1")
+        with mock.patch.object(mqtt_client, "mqtt") as paho, \
+                mock.patch.object(mqtt_client, "build_tls_context"), \
+                mock.patch.object(mqtt_client, "time", _FastTime()):
+            network = paho.Client.return_value
+            network.loop_start.side_effect = lambda: client._on_connect(
+                network, None, {}, 0 if network.connect_async.called else 5)
+            client.connect()
+        self.assertTrue(client.connected)
+        network.connect_async.assert_called_once_with("broker.example", 8885, keepalive=60)
 
 
-class TestWiring(unittest.TestCase):
-    def test_setup_entry_records_session_ok_as_credential_success(self):
-        source = (MODULE_PATH.parent / "__init__.py").read_text(encoding="utf-8")
-        self.assertIn("mqtt_client.set_session_ok_callback(", source)
-        self.assertIn(
-            "call_soon_threadsafe(_record_credential_success, refresh_state)", source
-        )
+class TestWiring(rc.CarCase):
+    async def test_an_accepted_connect_counts_as_a_credential_success(self):
+        _, data, client = await self.start()
+        data["refresh_state"].update(last_success_at=None, last_error="mint failed")
+        client._on_connect(client._client, None, {}, 0)
+        self.assertIsNone(data["refresh_state"]["last_success_at"], "left to the event loop")
+        await asyncio.sleep(0)
+        self.assertIsNotNone(data["refresh_state"]["last_success_at"])
+        self.assertIsNone(data["refresh_state"]["last_error"])
 
 
 if __name__ == "__main__":

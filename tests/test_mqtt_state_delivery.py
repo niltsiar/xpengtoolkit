@@ -30,6 +30,7 @@ on this host) but no Home Assistant.
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import json
 import pathlib
@@ -39,9 +40,9 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _component  # noqa: E402
+import _real_component as rc  # noqa: E402
 
 MODULE_PATH = _component.module_path("mqtt_client.py")
-COMPONENT = _component.component_dir()
 VIN = "TESTVIN0000000000"
 USER_ID = "12345678"
 
@@ -260,32 +261,33 @@ class AFullFrameKeepsTheSectionsItLeavesOut(unittest.TestCase):
         self.assertTrue(calls[0]["has_interval_drive_data"])
 
 
-class UnsentCommandsAreReported(unittest.TestCase):
+class UnsentCommandsAreReported(rc.CarCase):
     """A command that never went out must raise, not return."""
 
-    def test_the_services_raise(self):
-        source = (COMPONENT / "services.py").read_text(encoding="utf-8")
-        self.assertIn("if not mqtt_client.send_command(", source)
-        self.assertIn("raise HomeAssistantError(COMMAND_NOT_SENT_MESSAGE)", source)
-
-    def test_the_buttons_raise(self):
-        source = (COMPONENT / "button.py").read_text(encoding="utf-8")
-        self.assertIn("if not sent:", source)
-        self.assertIn("raise HomeAssistantError(COMMAND_NOT_SENT_MESSAGE)", source)
-
-    def test_the_lock_raises(self):
-        source = (COMPONENT / "lock.py").read_text(encoding="utf-8")
-        self.assertIn("if not sent:", source)
-        self.assertIn("raise HomeAssistantError(COMMAND_NOT_SENT_MESSAGE)", source)
-
-    def test_the_message_is_defined_once(self):
-        for name in ("services.py", "button.py", "lock.py"):
-            text = (COMPONENT / name).read_text(encoding="utf-8")
-            self.assertIn("COMMAND_NOT_SENT_MESSAGE", text)
-            self.assertNotIn(
-                "Command not sent:", text, f"{name} should use the shared constant"
-            )
-        self.assertIn("Command not sent:", (COMPONENT / "const.py").read_text("utf-8"))
+    async def test_the_service_the_button_and_the_lock_raise_the_same_message(self):
+        hass, data, client = await self.start(entry_=rc.entry(command_mode="full"))
+        button, lock, const = (importlib.import_module(f"custom_components.xpeng.{name}")
+                               for name in ("button", "lock", "const"))
+        buttons = []
+        await button.async_setup_entry(hass, data["entry"], buttons.extend)
+        horn = next(b for b in buttons if b._service_type not in (3, 4, 12, 19))
+        wake = next(b for b in buttons if b._service_type == 19)
+        door = lock.XPengLock(data["coordinator"], client)
+        for entity in (horn, wake, door):
+            entity.hass, entity.entity_id = hass, "xpeng.entity"
+        call = types.SimpleNamespace(data={}, context=types.SimpleNamespace(user_id=None))
+        client._connected = False
+        self.sent.clear()
+        for name, send in (
+            ("service", lambda: hass.services.handlers["lock"](call)),
+            ("button", horn.async_press),
+            ("wake button", wake.async_press),
+            ("lock", door.async_lock),
+        ):
+            with self.subTest(name), self.assertRaises(rc.HomeAssistantError) as raised:
+                await send()
+            self.assertEqual(str(raised.exception), const.COMMAND_NOT_SENT_MESSAGE)
+        self.assertEqual(self.sent, [])
 
 
 class ARefusedStateIsNotData(unittest.TestCase):

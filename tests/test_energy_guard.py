@@ -39,6 +39,7 @@ from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _component  # noqa: E402
+import _real_component as rc  # noqa: E402
 
 PKG_DIR = _component.component_dir()
 _component.assert_is_default_target()
@@ -503,50 +504,25 @@ class TheWatchdogAnswerIsNotMarkedSpecial(unittest.TestCase):
     is the evidence that has to do the work.
     """
 
-    def source(self):
-        return (PKG_DIR / "mqtt_client.py").read_text()
-
     def test_the_response_carries_no_request_correlation(self):
         """The payload's keys are the state plus per-frame freshness flags.
 
         No msg_id, no command echo, nothing that would tie a state to the
-        request that produced it. Parsed from the AST rather than sliced out of
-        the source, so a reformat cannot quietly turn this into a test of
-        nothing.
+        request that produced it.
         """
-        import ast
+        import test_mqtt_state_delivery as delivery
 
-        tree = ast.parse(self.source())
-        shapes = set()
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Dict):
-                continue
-            keys = [
-                k.value
-                for k in node.keys
-                if isinstance(k, ast.Constant) and isinstance(k.value, str)
-            ]
-            if "has_fresh_energy_data" in keys:
-                shapes.add(tuple(sorted(keys)))
-        self.assertEqual(
-            shapes,
-            {
-                (
-                    "frame_bytes",
-                    "frame_kind",
-                    "frame_mode",
-                    "has_door_data",
-                    "has_drive_data",
-                    "has_fresh_energy_data",
-                    "has_interval_charge_data",
-                    "has_interval_drive_data",
-                    "has_window_data",
-                    "msg_content",
-                    "vin",
-                )
-            },
-            "the state payload gained or lost a key",
-        )
+        client, calls = delivery._client(delivery.HELD_FULL)
+        partial = delivery._state(instant={"charge": {"battery_soc": 88}})
+        for kind, frame in (("full", delivery.EXT_AND_CHARGE_ONLY), ("partial", partial)):
+            with self.subTest(kind):
+                client._on_message(None, None, delivery._Msg({**frame, "msg_id": "11"}))
+                self.assertEqual(calls[-1]["frame_kind"], kind)
+                self.assertEqual(set(calls[-1]), {
+                    "frame_bytes", "frame_kind", "frame_mode", "has_door_data",
+                    "has_drive_data", "has_fresh_energy_data", "has_interval_charge_data",
+                    "has_interval_drive_data", "has_window_data", "msg_content", "vin",
+                }, "the state payload gained or lost a key")
 
 
 class AFrameClearsMotionEvidenceOnlyWithItsOwnDriveBlock(unittest.TestCase):
@@ -708,16 +684,6 @@ class TheFallbackGateHasOneDefinition(unittest.TestCase):
 
     def test_nothing_accepted_yet_opens_it(self):
         self.assertTrue(_coordinator_with(None).mqtt_energy_stale())
-
-    def test_the_merge_uses_the_shared_decision(self):
-        source = (_component.component_dir() / "coordinator.py").read_text(
-            encoding="utf-8"
-        )
-        start = source.index("def _merge_widget_state_if_mqtt_stale(")
-        end = source.index("\n    def ", start + 10)
-        body = source[start:end]
-        self.assertIn("self.mqtt_energy_stale()", body)
-        self.assertNotIn("> 300", body, "the gate must not be re-hardcoded")
 
 
 class TheGateCountsMovementNotPresence(unittest.TestCase):
@@ -940,6 +906,14 @@ class TheRestFallbackIsMotionEvidence(unittest.TestCase):
         )
         self.assertGreater(coord.last_motion_at, 0.0)
 
+    def test_a_held_state_without_an_odometer_is_compared_with_the_highest_known(self):
+        for highest, moving in ((62301, False), (62234, True)):
+            coord = _coordinator_with(_state(60))
+            coord.max_odometer = highest
+            coord._merge_widget_state_if_mqtt_stale(
+                self._awake(odometer={"total_mileage": 62301}))
+            self.assertIs(coord.last_motion_at > 0.0, moving, highest)
+
     def test_an_odometer_advance_on_a_sleeping_car_is_merged_and_never_evidence(self):
         coord = self._merge(
             _state(60, odo=62234), {"odometer": {"total_mileage": 62301}}
@@ -1017,31 +991,33 @@ class ASentinelWidgetIsNotAReplayAndIsNotMerged(unittest.TestCase):
         self.assertEqual(instant["charge"]["battery_soc"], 41)
 
 
-class TheWiringIsPresent(unittest.TestCase):
-    """The guards only work if the integration actually calls them."""
+class TheRealEntryUsesTheGuards(rc.CarCase):
+    async def parked_at(self, soc):
+        _, data, client = await self.start()
+        await self.push(client, **_state(soc)["msg_content"])
+        return data["coordinator"], client
 
-    def setUp(self):
-        self.init = (_component.component_dir() / "__init__.py").read_text(encoding="utf-8")
+    def soc(self, coordinator):
+        return energy_guard.soc_of(coordinator.last_full_data)
 
-    def test_the_baseline_sink_is_wired_to_the_mqtt_client(self):
-        self.assertIn("coordinator.set_baseline_sink(mqtt_client.adopt_state)", self.init)
+    async def test_a_partial_after_a_widget_merge_keeps_the_merged_value(self):
+        coordinator, client = await self.parked_at(50)
+        coordinator.last_energy_data_timestamp = None
+        coordinator.set_rest_data({"widget_state": {"charge": {"battery_soc": 49}}})
+        await self.push(client, instant={"door": {"driver_door_lock_st": 1}})
+        instant = coordinator.last_full_data["msg_content"]["instant"]
+        self.assertEqual(instant["door"], {"driver_door_lock_st": 1})
+        self.assertEqual(self.soc(coordinator), 49)
 
-    def test_the_energy_replay_check_is_wired_into_the_mqtt_path(self):
-        self.assertIn("coordinator.parked_energy_replay(data)", self.init)
-
-    def test_the_rest_fallback_is_wired_into_the_watchdog_evidence(self):
-        coord_src = (_component.component_dir() / "coordinator.py").read_text(
-            encoding="utf-8"
-        )
-        self.assertIn("rest_motion_evidence(", coord_src)
-        self.assertIn("max_odometer=self.max_odometer", coord_src)
-        self.assertIn("REST fallback shows the car moving", coord_src)
-        self.assertIn("self.last_motion_at = time.time()", coord_src)
-
-    def test_the_mqtt_client_exposes_adopt_state(self):
-        client = (_component.component_dir() / "mqtt_client.py").read_text(encoding="utf-8")
-        self.assertIn("def adopt_state(self, content", client)
-        self.assertIn("self._baseline_lock = threading.Lock()", client)
+    async def test_a_replayed_charge_is_not_data_for_the_watchdog(self):
+        coordinator, client = await self.parked_at(94)
+        client._last_meaningful_state_ts = 1.0
+        await self.push(client, instant={"charge": {"battery_soc": 97}})
+        self.assertEqual(self.soc(coordinator), 94)
+        self.assertEqual(client.last_meaningful_state_ts, 1.0)
+        await self.push(client, instant={"charge": {"battery_soc": 93}})
+        self.assertEqual(self.soc(coordinator), 93)
+        self.assertGreater(client.last_meaningful_state_ts, 1.0)
 
 
 if __name__ == "__main__":

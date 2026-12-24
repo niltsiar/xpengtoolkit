@@ -5,9 +5,9 @@ Three kinds of check live here, and the third is the one that keeps the
 feature honest:
 
 1. the policy arithmetic (presets, normalisation, the absent-option case);
-2. a source-level completeness check - every registered service is in
-   ``SERVICE_GROUPS``, and every entity command method guards before it sends -
-   so a command added later cannot quietly bypass the policy;
+2. a completeness check on a running entry - every registered service and
+   every entity command method refuses when its group is closed - so a command
+   added later cannot quietly bypass the policy;
 3. the gate itself, against a stubbed Home Assistant, including the two
    exemptions that must not break: ``import_credentials`` (the renewal app's
    only call) and calls with no user context.
@@ -19,19 +19,27 @@ Run from the repo root:
 
 from __future__ import annotations
 
+from _import_isolation import ImportIsolation
+
+_IMPORTS = ImportIsolation()
+
 import ast
 import asyncio
+import importlib
 import importlib.util
+import inspect
 import pathlib
 import re
 import sys
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _component  # noqa: E402
+import _real_component as rc  # noqa: E402
 
 PKG = _component.component_dir()
 
@@ -125,6 +133,10 @@ def _install_ha_stubs() -> None:
 
 _install_ha_stubs()
 gate = _load("xpengtest.command_gate", PKG / "command_gate.py")
+
+xpeng = rc.install()
+real_const = importlib.import_module("custom_components.xpeng.const")
+real_flow = importlib.import_module("custom_components.xpeng.config_flow")
 
 
 # ── fakes ─────────────────────────────────────────────────────────────────
@@ -276,15 +288,8 @@ class TestPolicyArithmetic(unittest.TestCase):
         doing?" - and the only safe answer is Full access, or an upgrade would
         take charging away from an automation.
         """
-        const = (PKG / "const.py").read_text()
-        defaults = const[const.index("# Defaults"):const.index("# MQTT topics")]
-        self.assertIn(
-            'DEFAULT_COMMAND_MODE: Final = "safe_plus"',
-            defaults,
-            "a new entry must start at Safe Plus",
-        )
-
-        new_entry = policy.CommandPolicy.from_preset("safe_plus")
+        new_entry = policy.CommandPolicy.from_options(real_flow._setup_option_writes({}))
+        self.assertEqual(new_entry.mode, policy.PRESET_SAFE_PLUS)
         self.assertTrue(new_entry.allows(policy.GROUP_CHARGING))
         self.assertFalse(new_entry.allows(policy.GROUP_ACCESS))
 
@@ -377,51 +382,6 @@ class TestEveryCommandIsGated(unittest.TestCase):
         stale = [s for s in policy.SERVICE_GROUPS if s not in names]
         self.assertEqual(stale, [], "SERVICE_GROUPS names a service that is gone")
 
-    def test_every_registration_in_services_py_goes_through_the_gate(self):
-        """A new command registered with hass.services directly would skip it."""
-        source = (PKG / "services.py").read_text()
-
-        # ``async_register(`` *contains* ``_register(``, so match the full call
-        # or this check passes on every line and proves nothing. The only
-        # permitted direct registrations are the two branches inside the gate.
-        direct = [
-            line
-            for line in source.splitlines()
-            if "hass.services.async_register(" in line
-        ]
-        self.assertEqual(
-            len(direct),
-            2,
-            f"a service is registered outside the policy gate: {direct}",
-        )
-
-        # Compare the registered service *values*, not the constant names: a
-        # constant whose string changed (SERVICE_UNLOCK = "unlock_door") would
-        # otherwise keep passing while the policy keyed on the old name.
-        constants = dict(
-            re.findall(r'^(SERVICE_[A-Z_]+) = "([a-z_]+)"', source, re.M)
-        )
-        registered_names = re.findall(r"_register\((SERVICE_[A-Z_]+)", source)
-        unknown = [n for n in registered_names if n not in constants]
-        self.assertEqual(unknown, [], "a registered constant has no definition")
-        registered = {constants[n] for n in registered_names}
-        self.assertEqual(
-            registered,
-            set(policy.SERVICE_GROUPS),
-            "services.py and SERVICE_GROUPS disagree",
-        )
-
-    def test_every_unloaded_service_is_a_known_service(self):
-        source = (PKG / "services.py").read_text()
-        block = source.split("async def async_unload_services", 1)[1]
-        unloaded = set(re.findall(r"SERVICE_([A-Z_]+),", block))
-        declared = {s.upper() for s in policy.SERVICE_GROUPS}
-        self.assertEqual(
-            unloaded - declared,
-            set(),
-            "a service is unloaded that the policy does not know",
-        )
-
     def test_import_credentials_is_exempt(self):
         self.assertIsNone(policy.service_group("import_credentials"))
         self.assertIn("import_credentials", policy.EXEMPT_SERVICES)
@@ -432,122 +392,83 @@ class TestEveryCommandIsGated(unittest.TestCase):
                 policy.SERVICE_GROUPS.get(service), policy.GROUP_QUERIES, service
             )
 
-    def test_every_entity_command_method_guards_first(self):
-        """The data layer is reachable only through a guard.
 
-        Walks each platform with ``ast`` and requires the first statement of
-        every command method to be a ``self._guard(...)`` call - or, for the
-        climate mode setter, a call to a method that is itself guarded.
-        """
-        commands = {
-            "async_press",
-            "async_open_cover",
-            "async_close_cover",
-            "async_turn_on",
-            "async_turn_off",
-            "async_set_native_value",
-            "async_select_option",
-            "async_lock",
-            "async_unlock",
-            "async_set_temperature",
-            "async_set_fan_mode",
-            "async_set_preset_mode",
-        }
-        delegates = {"async_set_hvac_mode": {"async_turn_on", "async_turn_off"}}
-        checked = 0
-        for filename in (
-            "button.py",
-            "cover.py",
-            "switch.py",
-            "number.py",
-            "select.py",
-            "climate.py",
-            "lock.py",
-        ):
-            tree = ast.parse((PKG / filename).read_text())
-            for node in ast.walk(tree):
-                if not isinstance(node, ast.ClassDef):
+class TestEveryCommandRefuses(unittest.IsolatedAsyncioTestCase):
+    """Every way to command the car, on a running entry of the real component."""
+
+    #: Entity coroutines that command nothing.
+    READS = {"async_added_to_hass", "async_will_remove_from_hass", "async_update",
+             "async_image", "async_get_events"}
+
+    async def asyncSetUp(self):
+        api = importlib.import_module("custom_components.xpeng.xpeng_api")
+        self.enterContext(mock.patch.object(api, "get_vehicles", return_value={}))
+        self.enterContext(mock.patch.object(
+            api, "create_mqtt_account", return_value=rc.account()))
+        self.rest = self.enterContext(mock.patch.object(
+            api, "get_authenticated_data", return_value={"code": 200, "data": None}))
+        self.entry = rc.entry(command_mode="full", legacy_entities=True)
+        self.hass = rc.Hass(self.entry)
+        self.data = await self.enterAsyncContext(
+            rc.running(xpeng, self.hass, self.entry))
+        self.enterContext(mock.patch.object(
+            sys.modules["homeassistant.helpers.entity_registry"], "async_get", mock.Mock()))
+        self.denied = []
+        self.hass.bus.async_listen(
+            "xpeng_command_denied", lambda event: self.denied.append(event.data))
+
+    def close(self, *groups):
+        """Leave every group open but these."""
+        self.data["command_policy"] = self.data["coordinator"].command_policy = (
+            policy.CommandPolicy(groups=policy.normalize_groups(
+                dict.fromkeys(groups, policy.PERM_READ_ONLY))))
+
+    async def assertRefused(self, coroutine):
+        self.denied.clear()
+        self.data["mqtt_client"].reset_mock()
+        self.rest.reset_mock()
+        with self.assertRaises(rc.HomeAssistantError):
+            await coroutine
+        self.assertEqual(len(self.denied), 1)
+        self.data["mqtt_client"].send_command.assert_not_called()
+        self.rest.assert_not_called()
+
+    async def test_every_registered_service_refuses_when_its_group_is_closed(self):
+        self.assertEqual(set(self.hass.services.handlers), set(policy.SERVICE_GROUPS))
+        for service, group in policy.SERVICE_GROUPS.items():
+            with self.subTest(service):
+                self.close(group)
+                await self.assertRefused(self.hass.services.handlers[service](_Call()))
+
+    async def test_unloading_the_last_entry_removes_every_service(self):
+        await xpeng.async_unload_entry(self.hass, self.entry)
+        self.assertEqual(self.hass.services.handlers, {})
+
+    async def test_every_entity_command_refuses_when_its_groups_are_closed(self):
+        self.data["coordinator"].set_rest_data({"hvac_schedules": [
+            {"appointmentId": 7, "startTime": "07:30", "isValid": 1, "schedule": 1}]})
+        entities = []
+        for platform in real_const.PLATFORMS:
+            module = importlib.import_module(f"custom_components.xpeng.{platform}")
+            await module.async_setup_entry(
+                self.hass, self.entry, lambda new, *args: entities.extend(new))
+        self.close(*policy.ALL_GROUPS)
+        commanded = set()
+        for entity in entities:
+            entity.hass, entity.entity_id = self.hass, "xpeng.entity"
+            for name, method in inspect.getmembers(type(entity), inspect.iscoroutinefunction):
+                if not name.startswith("async_") or name in self.READS:
                     continue
-                for func in node.body:
-                    if not (
-                        isinstance(func, ast.AsyncFunctionDef)
-                        and func.name in commands | set(delegates)
-                    ):
-                        continue
-                    checked += 1
-                    where = f"{filename}:{node.name}.{func.name}"
-                    if func.name in delegates:
-                        called = {
-                            n.func.attr
-                            for n in ast.walk(func)
-                            if isinstance(n, ast.Call)
-                            and isinstance(n.func, ast.Attribute)
-                        }
-                        self.assertTrue(
-                            called & delegates[func.name],
-                            f"{where} neither guards nor delegates",
-                        )
-                        continue
-                    body = list(func.body)
-                    # A leading docstring is not a statement that does work.
-                    if (
-                        body
-                        and isinstance(body[0], ast.Expr)
-                        and isinstance(body[0].value, ast.Constant)
-                        and isinstance(body[0].value.value, str)
-                    ):
-                        body = body[1:]
-                    self.assertTrue(body, where)
-                    first = body[0]
-                    self.assertIsInstance(first, ast.Expr, where)
-                    call = first.value
-                    self.assertIsInstance(call, ast.Call, where)
-                    self.assertIsInstance(call.func, ast.Attribute, where)
-                    self.assertEqual(call.func.attr, "_guard", where)
-                    self.assertEqual(
-                        call.func.value.id, "self", where
-                    )
-        # 31 command methods, plus climate's mode setter, which delegates to
-        # the two guarded methods above rather than guarding itself.
-        self.assertEqual(checked, 34, "a command method appeared or vanished")
-
-        # And the list above must cover every file that can command the car:
-        # a new platform calling the MQTT client directly would otherwise be
-        # walked past by this test in silence.
-        senders = sorted(
-            path.name
-            for path in PKG.glob("*.py")
-            if "self._mqtt_client.send_command" in path.read_text()
-            or (("await async_send_confirmed(" in path.read_text()
-                 or "await send_climate(" in path.read_text())
-                and "self._guard(" in path.read_text())
-        )
-        self.assertEqual(
-            senders,
-            ["button.py", "climate.py", "cover.py", "lock.py", "number.py", "select.py", "switch.py"],
-            "a platform commands the car but is not walked by this test",
-        )
-
-    def test_every_command_entity_declares_its_group(self):
-        """A class that can command the car must say which group it answers to."""
-        group_attr = re.compile(r"_policy_group\s*=")
-        for filename in (
-            "switch.py",
-            "number.py",
-            "select.py",
-            "climate.py",
-            "lock.py",
-        ):
-            source = (PKG / filename).read_text()
-            for cls in re.findall(r"^class (\w+)\(XPengEntity, \w+\):", source, re.M):
-                body = source.split(f"class {cls}(", 1)[1].split("\nclass ", 1)[0]
-                if "self._guard(" not in body:
-                    continue
-                self.assertRegex(
-                    body,
-                    group_attr,
-                    f"{filename}:{cls} guards commands but declares no group",
-                )
+                needed = [parameter.name for parameter in
+                          list(inspect.signature(method).parameters.values())[1:]
+                          if parameter.default is parameter.empty
+                          and parameter.kind is parameter.POSITIONAL_OR_KEYWORD]
+                values = ["off" if needed == ["hvac_mode"] else mock.Mock() for _ in needed]
+                with self.subTest(type(entity).__name__, method=name):
+                    commanded.add(type(entity).__module__.rpartition(".")[2])
+                    await self.assertRefused(method(entity, *values))
+        self.assertEqual(commanded, {
+            "button", "climate", "cover", "lock", "number", "select", "switch"})
 
 
 class TestDocsMatchPolicy(unittest.TestCase):
@@ -843,6 +764,9 @@ class TestRegisteredServiceVehicleScope(unittest.TestCase):
         _run(call(_Call()))
         self.assertEqual(len(sent), 1)
         self.assertEqual(sent[0][0], "a")
+
+
+_IMPORTS.finish(globals())
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

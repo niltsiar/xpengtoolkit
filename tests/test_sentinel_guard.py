@@ -36,8 +36,8 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _component  # noqa: E402
+import _real_component as rc  # noqa: E402
 
-COMPONENT = _component.component_dir()
 MODULE_PATH = _component.module_path("sentinel_guard.py")
 
 _spec = importlib.util.spec_from_file_location("sentinel_guard_under_test", MODULE_PATH)
@@ -215,35 +215,21 @@ class TheCabinPlaceholder(unittest.TestCase):
         self.assertEqual(repaired["hvac"]["hvac_temp_float"], 22)
 
 
-class TheIntegrationActuallyConsultsIt(unittest.TestCase):
-    """Pinned at the call site, so the module cannot become dead code.
-
-    mqtt_client.py keeps no project imports of its own - tools/ and the tests
-    load it as a top-level module - so the repair is injected through a setter
-    and wired in by ``__init__.py``. Both halves are pinned here.
-    """
-
-    def test_mqtt_client_repairs_the_frame_before_it_is_used(self):
-        mqtt = (COMPONENT / "mqtt_client.py").read_text(encoding="utf-8")
-        self.assertIn("def set_instant_sanitizer(", mqtt)
-        self.assertIn("self._instant_sanitizer is not None", mqtt)
-        # ``baseline`` is the previous content, read once under the baseline
-        # lock so the REST-fallback adoption cannot move it mid-frame.
-        self.assertIn(
-            "instant = self._instant_sanitizer(raw_instant, baseline)",
-            mqtt,
-        )
-        # The repaired instant is what the full/partial branches then store, so
-        # the call must sit before the full-state classification.
-        self.assertLess(
-            mqtt.index("self._instant_sanitizer(raw_instant"),
-            mqtt.index('has_ext = bool(instant.get("ext"))'),
-        )
-
-    def test_the_entrypoint_wires_it_in(self):
-        init = (COMPONENT / "__init__.py").read_text(encoding="utf-8")
-        self.assertIn("from .sentinel_guard import with_previous_unreported", init)
-        self.assertIn("mqtt_client.set_instant_sanitizer(with_previous_unreported)", init)
+class TheIntegrationActuallyConsultsIt(rc.CarCase):
+    async def test_a_wake_frame_keeps_the_real_readings_in_full_and_partial_frames(self):
+        _, data, client = await self.start()
+        real = {**_content(REAL, heid=21.5)["instant"], "ext": {"vehicleMode": 0},
+                "charge": {"battery_soc": 60}}
+        for soc, extra in ((59, {"ext": {"vehicleMode": 0}}), (58, {})):
+            with self.subTest(full=bool(extra)):
+                await self.push(client, instant=real)
+                await self.push(client, instant={
+                    **_content(WAKE, heid=87.5)["instant"], **extra,
+                    "charge": {"battery_soc": soc}})
+                held = data["coordinator"].last_full_data["msg_content"]["instant"]
+                self.assertEqual(held["charge"]["battery_soc"], soc)
+                self.assertEqual(held["tpms"], REAL)
+                self.assertEqual(held["hvac"]["hvac_inner_temp_float"], 21.5)
 
 
 if __name__ == "__main__":

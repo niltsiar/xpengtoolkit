@@ -18,24 +18,25 @@ per run of failures instead of every minute, and must never write the token to
 the log - the user pastes it into a form, not a file, and a support log is where
 a secret leaks from.
 
-Loaded by path: abrp.py has no Home Assistant import, so no car and no HA stub
-are needed. aiohttp is supplied by the caller, which is why these tests can use
+Loaded by path: abrp.py has no Home Assistant import at module level. aiohttp is supplied by the caller, which is why these tests can use
 a five-line fake session on a stock Python.
 """
 
 from __future__ import annotations
 
+from _import_isolation import ImportIsolation
+
+_IMPORTS = ImportIsolation()
+
 import asyncio
 import importlib.util
-import pathlib
 import sys
 import unittest
 from datetime import datetime, timezone
+from unittest import mock
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import _component  # noqa: E402
-
-MODULE_PATH = _component.module_path("abrp.py")
+import _component
+import _real_component as rc
 
 
 def _load(name):
@@ -51,6 +52,7 @@ def _load(name):
 
 _load("energy_guard")
 abrp = _load("abrp")
+xpeng = rc.install()
 
 TOKEN = "11111111-2222-3333-4444-555555555555"
 
@@ -518,45 +520,34 @@ class FactoryTests(unittest.TestCase):
             )
         self.assertIn("does not look like", "\n".join(logs.output))
 
-    def test_the_reporter_is_only_created_for_a_plausible_token(self):
-        """The factory imports Home Assistant's session, so this cannot run here;
-        the source is pinned instead (the options flow validates the token, and
-        this is the second line of defence)."""
-        source = MODULE_PATH.read_text(encoding="utf-8")
-        start = source.index("def start_abrp_reporter(")
-        body = source[start:start + 900]
-        self.assertIn("if not valid_token(cleaned):", body)
-        self.assertIn("async_get_clientsession(hass)", body)
-        self.assertIn("return None", body)
 
-
-class WiringTests(unittest.TestCase):
+class WiringTests(unittest.IsolatedAsyncioTestCase):
     """The integration has to start and stop the reporter, and nothing else."""
 
-    INIT = (_component.component_dir() / "__init__.py").read_text(encoding="utf-8")
-    CONST = (_component.component_dir() / "const.py").read_text(encoding="utf-8")
+    async def test_setup_starts_it_only_when_configured(self):
+        with mock.patch("homeassistant.helpers.aiohttp_client.async_get_clientsession",
+                        return_value=mock.sentinel.session):
+            _, data = await rc.live(self, xpeng, abrp_token=f" {TOKEN}\n")
+        reporter = data["abrp_reporter"]
+        self.assertTrue(reporter.started)
+        self.assertEqual(reporter.token, TOKEN)
+        self.assertIs(reporter._session, mock.sentinel.session)
+        for token in ("", "not a token"):
+            with self.subTest(token):
+                _, data = await rc.live(self, xpeng, abrp_token=token)
+                self.assertIsNone(data["abrp_reporter"])
 
-    def test_the_option_key_is_declared(self):
-        self.assertIn('CONF_ABRP_TOKEN: Final = "abrp_token"', self.CONST)
+    async def test_unload_and_replacement_stop_it(self):
+        hass, data = await rc.live(self, xpeng, abrp_token=TOKEN)
+        entry, replaced = data["entry"], data["abrp_reporter"]
+        async with rc.running(xpeng, hass, entry) as data:
+            self.assertFalse(replaced.started)
+            self.assertTrue(data["abrp_reporter"].started)
+            self.assertTrue(await xpeng.async_unload_entry(hass, entry))
+            self.assertFalse(data["abrp_reporter"].started)
 
-    def test_setup_starts_it_only_when_configured(self):
-        self.assertIn(
-            'abrp_token = str(entry.options.get(CONF_ABRP_TOKEN, "") or "").strip()',
-            self.INIT,
-        )
-        start = self.INIT.index("abrp_token = str(entry.options.get(")
-        body = self.INIT[start:start + 500]
-        self.assertIn("if abrp_token:", body)
-        self.assertIn("start_abrp_reporter(", body)
 
-    def test_unload_and_replacement_stop_it(self):
-        unload = self.INIT.index("async def async_unload_entry(")
-        self.assertIn('data.get("abrp_reporter")', self.INIT[unload:])
-        replace = self.INIT.index("previous_provider = previous.get(")
-        self.assertIn(
-            'previous.get("abrp_reporter")', self.INIT[replace:replace + 2500]
-        )
-
+_IMPORTS.finish(globals())
 
 if __name__ == "__main__":
     unittest.main()

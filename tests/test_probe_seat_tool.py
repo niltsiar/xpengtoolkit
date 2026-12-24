@@ -11,15 +11,18 @@ rather than guessed at.
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
+import json
 import pathlib
 import sys
 import unittest
+from unittest import mock
 
 # tools/ is not the component tree, so this resolves from the repository root rather
 # than through _component.module_path().
 PATH = pathlib.Path(__file__).resolve().parents[1] / "tools" / "probe_seat.py"
-SOURCE = PATH.read_text(encoding="utf-8")
 
 spec = importlib.util.spec_from_file_location("probe_seat_t", PATH)
 probe = importlib.util.module_from_spec(spec)
@@ -44,11 +47,21 @@ class ProbeSeatTests(unittest.TestCase):
         Waking only at the start of a step makes every read the state as it was before
         the command arrived.
         """
-        step = SOURCE[SOURCE.index("def step("):SOURCE.index("def main(")]
-        self.assertLess(step.index("seat(core, token, cmd_type, mode, function)"),
-                        step.index("wait_for_fresh(core, token, vin_slug, label, settle, previous)"))
-        waited = SOURCE[SOURCE.index("def wait_for_fresh("):SOURCE.index("def step(")]
-        self.assertLess(waited.index("wake(core, token)"), waited.index("state = show("))
+        calls = []
+
+        def answer(core, token, method, path, payload=None):
+            name = payload["service_type"] if payload else "read"
+            if calls[-1:] != [name]:
+                calls.append(name)
+            state = "2026-10-14T10:31:01+00:00" if path.endswith(probe.FRESHNESS_FIELD) else "1"
+            return 200, json.dumps({"state": state})
+
+        with mock.patch.object(probe, "_call", answer), \
+                mock.patch.object(probe.time, "sleep"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            state = probe.step("core", "token", "123456", 1, 2, probe.HEAT, "heat 2", 35)
+        self.assertEqual(calls, [30, 19, "read"])
+        self.assertEqual(state["driver_seat_heating"], "1")
 
     def test_a_stale_reading_is_not_a_result(self):
         """The timestamp must advance past the read taken before the command.
@@ -78,7 +91,6 @@ class ProbeSeatTests(unittest.TestCase):
         the same coordinator field; the timestamp one is the machine-readable entity.
         """
         self.assertEqual(probe.FRESHNESS_FIELD, "last_data_timestamp")
-        self.assertIn('FRESHNESS_FIELD = "last_data_timestamp"', SOURCE)
 
     def test_the_rear_seats_are_watched_through_the_cars_own_fields(self):
         self.assertEqual(probe.SEAT_FIELDS["rear-left"],
@@ -143,7 +155,14 @@ class ProbeSeatTests(unittest.TestCase):
         self.assertFalse(probe.integration_is_usable("Reconnecting", "on"))
         self.assertFalse(probe.integration_is_usable("Running", "off"))
         self.assertFalse(probe.integration_is_usable("Running", "unavailable"))
-        self.assertIn("--force", SOURCE)
+        with mock.patch.object(probe, "_call", return_value=(200, '{"state": "Reconnecting"}')), \
+                contextlib.redirect_stdout(io.StringIO()) as printed:
+            with mock.patch.object(sys, "argv", ["probe_seat.py", "--token", "t"]):
+                self.assertEqual(probe.main(), 3)
+            self.assertIn("--force", printed.getvalue())
+            with mock.patch.object(sys, "argv", ["probe_seat.py", "--token", "t", "--force"]), \
+                    mock.patch.object(probe.time, "sleep"):
+                self.assertEqual(probe.main(), 0)
 
     def test_the_sequence_reaches_three_bars(self):
         """Level 3 is a real level: measured 2026-10-14, `mode 3` from off reported 3.

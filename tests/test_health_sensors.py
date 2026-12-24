@@ -22,17 +22,22 @@ supposed to make the broken case visible, so what is pinned here is
 
 from __future__ import annotations
 
-import ast
+from _import_isolation import ImportIsolation
+
+_IMPORTS = ImportIsolation()
+
+import importlib
 import importlib.util
 import json
-import pathlib
 import re
 import sys
 import unittest
 from datetime import datetime
+from types import SimpleNamespace
+from unittest import mock
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import _component  # noqa: E402
+import _component
+import _real_component as rc
 
 COMPONENT = _component.component_dir()
 
@@ -47,10 +52,10 @@ health = importlib.util.module_from_spec(_spec)
 sys.modules["health"] = health
 _spec.loader.exec_module(health)
 
-#: The shipped default refresh interval, from const.py's
-#: DEFAULT_MQTT_REFRESH_INTERVAL. Restated here rather than imported because
-#: const.py imports Home Assistant; `test_the_shipped_interval_is_consts_default`
-#: re-derives it from the source text so the two cannot drift apart.
+xpeng = rc.install()
+api = importlib.import_module("custom_components.xpeng.xpeng_api")
+const = importlib.import_module("custom_components.xpeng.const")
+
 DEFAULT_INTERVAL = 45
 
 NOW = 1_000_000.0
@@ -72,80 +77,6 @@ def _health(**overrides):
     }
     params.update(overrides)
     return health.credentials_health(**params)
-
-
-# ── source-text helpers, for the wiring checks ──────────────────────────────
-
-
-def _source(filename: str) -> str:
-    return (COMPONENT / filename).read_text(encoding="utf-8")
-
-
-def _tree(filename: str) -> ast.Module:
-    return ast.parse(_source(filename), filename=str(COMPONENT / filename))
-
-
-def _class_attr(filename: str, class_name: str, attr: str):
-    """The value assigned to `attr` on `class_name`.
-
-    Literals come back as values; anything else (such as
-    ``SensorDeviceClass.TIMESTAMP``, which is not a literal) comes back as source
-    text, because the point of the check is to pin *which* constant was named.
-    """
-    for node in ast.walk(_tree(filename)):
-        if not (isinstance(node, ast.ClassDef) and node.name == class_name):
-            continue
-        for stmt in node.body:
-            targets = []
-            if isinstance(stmt, ast.Assign):
-                targets = [t for t in stmt.targets if isinstance(t, ast.Name)]
-            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-                targets = [stmt.target]
-            for target in targets:
-                if target.id == attr:
-                    try:
-                        return ast.literal_eval(stmt.value)
-                    except (ValueError, SyntaxError):
-                        return ast.unparse(stmt.value)
-    return None
-
-
-def _names_used_in(filename: str, func_name: str) -> set:
-    """Every bare name referenced inside a module-level function."""
-    used = set()
-    for node in _tree(filename).body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
-            node.name == func_name
-        ):
-            used.update(
-                sub.id for sub in ast.walk(node) if isinstance(sub, ast.Name)
-            )
-    return used
-
-
-def _imports_homeassistant(path: pathlib.Path) -> bool:
-    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-        if isinstance(node, ast.Import):
-            if any(a.name.split(".")[0] == "homeassistant" for a in node.names):
-                return True
-        elif isinstance(node, ast.ImportFrom):
-            if (node.module or "").split(".")[0] == "homeassistant":
-                return True
-    return False
-
-
-def _const_int(name: str) -> int:
-    """Read an int constant out of const.py without importing it."""
-    for node in _tree("const.py").body:
-        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            if node.target.id == name:
-                return ast.literal_eval(node.value)
-        if isinstance(node, ast.Assign):
-            if any(
-                isinstance(t, ast.Name) and t.id == name for t in node.targets
-            ):
-                return ast.literal_eval(node.value)
-    raise AssertionError(f"const.py defines no {name}")
 
 
 def _entity_names(domain: str, filename: str = "translations/en.json") -> dict:
@@ -386,161 +317,81 @@ class TestTranslationNames(unittest.TestCase):
                 seen[suffix] = key
 
 
-class TestShippedWiring(unittest.TestCase):
+class TestShippedWiring(unittest.IsolatedAsyncioTestCase):
     """The rule under test must be the rule that ships."""
 
-    def test_health_module_has_no_home_assistant_import(self):
-        self.assertFalse(
-            _imports_homeassistant(_HEALTH_PATH),
-            "health.py must stay importable in a bare interpreter",
-        )
+    async def test_the_new_entities_are_diagnostics_with_a_name(self):
+        hass, _ = await rc.live(self, xpeng)
+        binary = await rc.platform_entities(xpeng, hass, "binary_sensor")
+        sensors = await rc.platform_entities(xpeng, hass, "sensor")
+        for entities, key in ((binary, "credentials_valid"), (binary, "mqtt_connected"),
+                              (sensors, "last_data_update")):
+            with self.subTest(key):
+                self.assertEqual(entities[key]._attr_translation_key, key)
+                self.assertEqual(entities[key]._attr_entity_category, "diagnostic")
 
-    def test_the_entities_call_the_tested_rule(self):
-        source = _source("binary_sensor.py")
-        self.assertIn(
-            "health.credentials_health", source,
-            "the credentials-valid sensor must call health.credentials_health, "
-            "not reimplement the staleness rule the tests pin",
-        )
-        self.assertIn("from . import health", source)
-        self.assertIn(
-            "health.age_seconds", source,
-            "the message-age attributes must publish the arithmetic the tests "
-            "cover, not a second copy of it",
-        )
+    async def test_the_credentials_sensor_answers_with_the_tested_rule(self):
+        for options, interval in (({}, DEFAULT_INTERVAL), ({"mqtt_refresh_interval": 60}, 60)):
+            hass, data = await rc.live(self, xpeng, **options)
+            sensor = (await rc.platform_entities(
+                xpeng, hass, "binary_sensor"))["credentials_valid"]
+            for age, failures, connected in (
+                    (3 * interval, 0, False), (3 * interval + 1, 0, False),
+                    (1, 2, False), (9999, 0, True), (9999, 1, True)):
+                with self.subTest(interval=interval, age=age, failures=failures,
+                                  connected=connected):
+                    data["mqtt_client"] = SimpleNamespace(connected=connected)
+                    data["refresh_state"].update(
+                        last_success_at=NOW - age, consecutive_failures=failures)
+                    expected = _health(last_success=NOW - age, consecutive_failures=failures,
+                                       interval=interval, connected=connected)
+                    with mock.patch("time.time", return_value=NOW):
+                        self.assertIs(sensor.is_on, expected.pop("valid"))
+                        shown = sensor.extra_state_attributes
+                    self.assertEqual({key: shown[key] for key in expected}, expected)
 
-    def test_entity_classes_use_the_translated_keys(self):
-        cases = (
-            ("binary_sensor.py", "XPengCredentialsValidBinarySensor",
-             "credentials_valid"),
-            ("binary_sensor.py", "XPengMqttConnectedBinarySensor",
-             "mqtt_connected"),
-            ("sensor.py", "XPengLastDataUpdateSensor", "last_data_update"),
-        )
-        for filename, klass, key in cases:
-            with self.subTest(klass=klass):
-                self.assertEqual(
-                    _class_attr(filename, klass, "_attr_translation_key"), key
-                )
+    async def test_the_mqtt_sensor_reads_the_public_clocks_of_the_client(self):
+        hass, data = await rc.live(self, xpeng)
+        sensor = (await rc.platform_entities(xpeng, hass, "binary_sensor"))["mqtt_connected"]
+        for connected in (True, False):
+            # The second clock is ahead of ours: that must show, not read as "just now".
+            data["mqtt_client"] = SimpleNamespace(
+                connected=connected, last_state_msg_ts=NOW - 30, last_msg_ts=NOW + 10)
+            with self.subTest(connected=connected), mock.patch("time.time", return_value=NOW):
+                self.assertIs(sensor.is_on, connected)
+                self.assertEqual(sensor.extra_state_attributes, {
+                    "connected": connected, "last_state_message_age_s": 30,
+                    "last_message_age_s": -10})
 
-    def test_all_three_are_diagnostic(self):
-        cases = (
-            ("binary_sensor.py", "XPengCredentialsValidBinarySensor"),
-            ("binary_sensor.py", "XPengMqttConnectedBinarySensor"),
-            ("sensor.py", "XPengLastDataUpdateSensor"),
-        )
-        for filename, klass in cases:
-            with self.subTest(klass=klass):
-                self.assertEqual(
-                    _class_attr(filename, klass, "_attr_entity_category"),
-                    "EntityCategory.DIAGNOSTIC",
-                    "diagnostics must not be presented as vehicle telemetry",
-                )
+    async def test_only_a_mint_that_gave_a_password_stamps_the_credential_age(self):
+        """Not the setup, not a failed mint, and also a password that is not new."""
+        timers = {}
+        self.enterContext(mock.patch.object(
+            xpeng, "async_track_time_interval",
+            lambda hass, action, *args, **kwargs: (
+                timers.update({action.__name__: action}) or (lambda: None))))
+        _, data = await rc.live(self, xpeng)
+        coordinator, client = data["coordinator"], data["mqtt_client"]
+        self.assertIsNone(coordinator.credential_timestamp)
 
-    def test_last_data_update_is_a_timestamp_sensor(self):
-        self.assertEqual(
-            _class_attr("sensor.py", "XPengLastDataUpdateSensor",
-                        "_attr_device_class"),
-            "SensorDeviceClass.TIMESTAMP",
-        )
+        minted = rc.account()
+        client.connected, client.credentials_expired = False, True
+        client._password, client._client_id = minted["password"], minted["clientId"]
+        with mock.patch.object(api, "create_mqtt_account", side_effect=OSError("no route")):
+            await timers["_refresh_mqtt_creds"](None)
+        self.assertIsNone(coordinator.credential_timestamp)
 
-    def test_the_setup_functions_add_the_new_entities(self):
-        binary = _names_used_in("binary_sensor.py", "async_setup_entry")
-        for klass in ("XPengCredentialsValidBinarySensor",
-                      "XPengMqttConnectedBinarySensor"):
-            self.assertIn(klass, binary, f"{klass} is never added to Home Assistant")
-        self.assertIn(
-            "XPengLastDataUpdateSensor",
-            _names_used_in("sensor.py", "async_setup_entry"),
-        )
+        await timers["_refresh_mqtt_creds"](None)
+        self.assertIsNotNone(coordinator.credential_timestamp)
+        client.stage_credentials.assert_not_called()
 
-    def test_health_entities_read_only_public_client_state(self):
-        """A platform module has no business reaching into the client's guts."""
-        source = _source("binary_sensor.py")
-        for public in ("last_state_msg_ts", "last_msg_ts", "connected"):
-            self.assertIn(public, source)
-        self.assertNotIn(
-            "mqtt_client._", source,
-            "the health entities must use the client's public properties",
-        )
-
-    def test_credential_age_is_stamped_only_by_a_successful_mint(self):
-        """`credential_timestamp` means "the last mint that produced a password".
-
-        Two ways it stopped meaning that, each of which left the credential-age
-        sensor reassuring while the loop was broken:
-
-        * `async_setup_entry` stamped it unconditionally, so a *failed* startup
-          mint looked like a successful refresh;
-        * the periodic refresh stamped it inside `if pw_changed or cid_changed`,
-          so a mint that returned the password already in hand left the age
-          climbing through a perfectly healthy loop.
-
-        Pinned structurally: the only stamps allowed are inside the two
-        functions that mint, and never underneath the rotation guard.
-        """
-        tree = ast.parse(_source("__init__.py"))
-
-        class Finder(ast.NodeVisitor):
-            """Collect every stamp with its enclosing function and if-tests."""
-
-            def __init__(self) -> None:
-                self.functions: list[str] = []
-                self.guards: list[str] = []
-                self.stamps: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
-
-            def visit_FunctionDef(self, node):
-                self.functions.append(node.name)
-                self.generic_visit(node)
-                self.functions.pop()
-
-            visit_AsyncFunctionDef = visit_FunctionDef
-
-            def visit_If(self, node):
-                self.guards.append(ast.unparse(node.test))
-                self.generic_visit(node)
-                self.guards.pop()
-
-            def visit_Call(self, node):
-                if getattr(node.func, "attr", "") == "set_credential_timestamp":
-                    self.stamps.append((tuple(self.functions), tuple(self.guards)))
-                self.generic_visit(node)
-
-        finder = Finder()
-        finder.visit(tree)
-        self.assertTrue(finder.stamps, "nothing stamps the credential timestamp")
-
-        for functions, guards in finder.stamps:
-            where = functions[-1] if functions else "<module level>"
-            with self.subTest(where=where, guards=guards):
-                self.assertIn(
-                    where,
-                    (
-                        "_refresh_mqtt_creds",
-                        "_handle_auth_failure",
-                        # Mint-on-demand: the provider only schedules this with a
-                        # minted password in hand, so it is a success site too.
-                        "_persist_minted_credentials",
-                    ),
-                    f"credential_timestamp is stamped at {where}, which is not a "
-                    "site where a mint succeeded",
-                )
-                self.assertFalse(
-                    [guard for guard in guards if "cid_changed" in guard],
-                    "stamping under `pw_changed or cid_changed` leaves the "
-                    "credential age climbing whenever XPENG returns the same "
-                    "password string",
-                )
-
-    def test_the_shipped_interval_is_consts_default(self):
-        """At default options the bound is 3 * 45 = 135s — the documented promise."""
-        default = _const_int("DEFAULT_MQTT_REFRESH_INTERVAL")
-        self.assertEqual(default, DEFAULT_INTERVAL)
+    def test_the_shipped_interval_is_the_documented_one(self):
+        """At default options the bound is 3 * 45 = 135s."""
+        self.assertEqual(const.DEFAULT_MQTT_REFRESH_INTERVAL, DEFAULT_INTERVAL)
         self.assertEqual(health.STALE_INTERVALS, 3)
-        self.assertEqual(
-            _health(now=NOW, last_success=NOW)["stale_after_s"], 3 * default
-        )
 
+
+_IMPORTS.finish(globals())
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

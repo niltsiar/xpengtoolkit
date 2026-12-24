@@ -1,164 +1,138 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""The integration's capture wiring, checked statically.
+"""The integration's capture wiring, on the real setup.
 
     python3 tests/test_capture_integration.py
     python3 -m unittest discover -s tests -v
 
-``__init__.py`` cannot be imported without Home Assistant, so the wiring that
-connects the recorder to a config entry is not reachable from an ordinary unit
-test - and it is three lines that are easy to get wrong in ways nothing else
-notices:
-
-* a method called on the recorder that the recorder does not have. This is not
-  hypothetical: ``capture_recorder.note(...)`` shipped against a recorder that
-  only had ``_note``, and the failure would have been an AttributeError on the
-  first subscription result - inside a callback, on paho's thread, for every
-  topic the broker answered. The check below is what found it.
-* a recorder that is started but never stopped, which leaks a writer thread per
-  config-entry reload.
-
-Both are static properties of the source, so they are checked statically, in the
-same spirit as ``test_module_names.py``.
+``capture_recorder.note(...)`` once shipped against a recorder that only had
+``_note``: an AttributeError on paho's thread for each topic the broker answered.
 """
 
 from __future__ import annotations
 
-import ast
-import importlib.util
+import importlib
+import json
 import pathlib
 import re
 import sys
 import tempfile
+import threading
 import unittest
+from unittest import mock
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-sys.path.insert(0, str(ROOT / "custom_components" / "xpeng"))
 import _component  # noqa: E402
+import _real_component as rc  # noqa: E402
 
-INIT_PATH = _component.module_path("__init__.py")
-SOURCE = INIT_PATH.read_text(encoding="utf-8")
-TREE = ast.parse(SOURCE)
-
-_SPEC = importlib.util.spec_from_file_location(
-    "capture_under_test", _component.module_path("capture.py")
-)
-capture = importlib.util.module_from_spec(_SPEC)
-sys.modules[_SPEC.name] = capture
-_SPEC.loader.exec_module(capture)
+VEHICLES = "/biz/v5/vehicle/v2/myVehicles"
+WIDGET = "/biz/v5/widget/vehicle/state"
 
 
-def function_source(name: str) -> str:
-    for node in ast.walk(TREE):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
-            return ast.get_source_segment(SOURCE, node) or ""
-    raise AssertionError(f"{name}() not found in __init__.py")
+class TheRealEntryRecords(rc.CarCase):
+    def setUp(self):
+        super().setUp()
+        self.directory = self.enterContext(tempfile.TemporaryDirectory())
+
+    async def record(self, hass=None, **options):
+        return await self.start(hass, rc.entry(
+            capture_enabled=True, capture_path=self.directory, **options))
+
+    def journal(self):
+        journal = importlib.import_module("custom_components.xpeng.can_journal")
+        parts = sorted(pathlib.Path(self.directory).glob("*.xpgcan"))
+        self.assertEqual(len(parts), 1)
+        reader = journal.JournalReader(str(parts[0]))
+        return list(reader.messages()), reader.scan().notes
+
+    async def test_the_frames_and_the_answers_of_the_broker_reach_the_file(self):
+        hass, data, client = await self.record(capture_topics="can/one\ncan/two")
+        for mid, topic, code in ((11, "can/one", 0), (12, "can/two", 135)):
+            client._subscription_mids[mid] = topic
+            client._on_subscribe(None, None, mid, [code])
+        await self.push(client, instant={"charge": {"battery_soc": 60}})
+        self.assertLessEqual({"can/one", "can/two"}, {
+            call.args[0] for call in client._client.subscribe.call_args_list})
+        self.assertTrue(await self.xpeng.async_unload_entry(hass, data["entry"]))
+        self.assertFalse(data["capture"].running)
+
+        frames, notes = self.journal()
+        self.assertEqual([frame.topic for frame in frames], [client.recv_topic])
+        self.assertEqual(json.loads(frames[0].payload)["target_id"], rc.VIN)
+        self.assertEqual(
+            [(note["event"], note["topic"]) for note in notes if "topic" in note],
+            [("subscribe_ok", "can/one"), ("subscribe_refused", "can/two")])
+
+    async def test_a_second_setup_stops_the_first_recorder_off_the_loop(self):
+        hass, data, _ = await self.record()
+        first, threads = data["capture"], []
+        stop = first.stop
+
+        def recorded(*args):
+            threads.append(threading.get_ident())
+            return stop(*args)
+
+        with mock.patch.object(first, "stop", recorded):
+            _, data, _ = await self.record(hass)
+        self.assertFalse(first.running)
+        self.assertTrue(data["capture"].running)
+        with mock.patch.object(data["capture"], "stop", side_effect=lambda *args: (
+                threads.append(threading.get_ident()), {})[1]) as last:
+            await self.xpeng.async_unload_entry(hass, data["entry"])
+        last.assert_called_once()
+        data["capture"].stop()
+        self.assertEqual(len(threads), 2)
+        self.assertNotIn(threading.get_ident(), threads)
+
+    async def widget_polls(self, hass, data):
+        """Run both polls that read the widget; the sinks they hand over."""
+        sinks = []
+
+        def answer(config, tenant, tokens, path, *args, raw_body_sink=None, **kwargs):
+            if path == VEHICLES:
+                return [{"vin": rc.VIN, "vehicleTypeCode": "TYPE"}]
+            if path != WIDGET:
+                return None
+            sinks.append(raw_body_sink)
+            if raw_body_sink is not None:
+                raw_body_sink(b"body %d" % len(sinks))
+            return {"charge": {"battery_soc": 55}}
+
+        self.rest.side_effect = answer
+        for name in ("_poll_rest_data", "_poll_widget_fallback"):
+            data["coordinator"].last_energy_data_timestamp = None
+            await rc.timer(hass, name)(None)
+            await rc.settle(hass)
+        self.assertEqual(len(sinks), 2)
+        return sinks
+
+    async def test_both_widget_polls_record_the_body(self):
+        hass, data, _ = await self.record()
+        await self.widget_polls(hass, data)
+        data["capture"].stop()
+        frames, _ = self.journal()
+        self.assertEqual([(frame.topic, frame.payload) for frame in frames], [
+            ("rest" + WIDGET, b"body 1"), ("rest" + WIDGET, b"body 2")])
+
+    async def test_the_widget_body_is_not_recorded_without_a_capture(self):
+        hass, data, _ = await self.start()
+        self.assertIsNone(data["capture"])
+        self.assertEqual(await self.widget_polls(hass, data), [None, None])
 
 
-class RecorderApiIsReal(unittest.TestCase):
-    """Every method the setup code calls the recorder exists on the recorder."""
-
-    @staticmethod
-    def _recorder_names() -> set[str]:
-        """Names that hold a recorder: from open_recorder(), or from get("capture").
-
-        Matching on the name alone is not enough - ``capture_summary`` is the
-        summary dict returned by stop(), and ``capture_dir`` is a string, so their
-        attributes are not the recorder's.
-        """
-        names: set[str] = set()
-        for node in ast.walk(TREE):
-            if not isinstance(node, ast.Assign):
-                continue
-            segment = ast.get_source_segment(SOURCE, node.value) or ""
-            if "open_recorder" not in segment and 'get("capture")' not in segment:
-                continue
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    names.add(target.id)
-                elif isinstance(target, ast.Tuple) and target.elts:
-                    # capture_recorder, capture_dir = ... open_recorder(...)
-                    first = target.elts[0]
-                    if isinstance(first, ast.Name):
-                        names.add(first.id)
-        return names
-
-    def test_every_attribute_used_on_the_recorder_exists(self) -> None:
-        names = self._recorder_names()
-        self.assertTrue(names, "no capture recorder binding found in __init__.py")
-
-        # An instance, not the class: `topics` and the counters are set in
-        # __init__, so they are not class attributes.
-        with tempfile.TemporaryDirectory() as directory:
-            instance = capture.CaptureRecorder(directory)
-
-            used: set[tuple[str, str]] = set()
-            for node in ast.walk(TREE):
-                if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-                    if node.value.id in names:
-                        used.add((node.value.id, node.attr))
-
-            self.assertTrue(used, "the recorder is never used in __init__.py")
-            for name, attribute in sorted(used):
-                with self.subTest(call=f"{name}.{attribute}"):
-                    self.assertTrue(
-                        hasattr(instance, attribute),
-                        f"__init__.py calls {name}.{attribute}, which "
-                        "CaptureRecorder does not define",
-                    )
-
-    def test_the_recorder_is_actually_configured(self) -> None:
-        body = function_source("async_setup_entry")
-        self.assertIn("open_recorder", body)
-        self.assertIn("set_capture_callback", body)
-        self.assertIn("CONF_CAPTURE_ENABLED", body)
-
-
-class RecorderIsStopped(unittest.TestCase):
-    """A recorder that outlives its entry leaks a writer thread per reload."""
-
-    def test_unload_stops_the_recorder(self) -> None:
-        body = function_source("async_unload_entry")
-        self.assertIn('data.get("capture")', body)
-        self.assertIn(".stop", body)
-
-    def test_a_replaced_entry_stops_the_previous_recorder(self) -> None:
-        # The same guard that stops a stale MQTT client must stop a stale writer:
-        # two writers in one directory interleave parts under one timestamped name.
-        body = function_source("async_setup_entry")
-        self.assertIn('previous.get("capture")', body)
-
-    def test_stop_is_called_off_the_event_loop(self) -> None:
-        # stop() joins the writer thread, so calling it directly would block the
-        # loop for up to its timeout.
-        for name in ("async_unload_entry", "async_setup_entry"):
-            body = function_source(name)
-            for line in body.splitlines():
-                if ".stop" in line and "capture" in line.lower():
-                    self.assertNotIn(
-                        "capture_recorder.stop(", line.strip().lstrip("await "),
-                        f"{name} calls stop() without an executor",
-                    )
-
-
-class OptionsAreWired(unittest.TestCase):
-    def test_the_new_options_are_declared_where_they_are_read(self) -> None:
-        const_source = _component.module_path("const.py").read_text(encoding="utf-8")
-        for name in ("CONF_CAPTURE_ENABLED", "CONF_CAPTURE_PATH",
-                     "CONF_CAPTURE_TOPICS", "DEFAULT_CAPTURE_PATH"):
-            self.assertIn(name, const_source, f"{name} is missing from const.py")
-
-    def test_the_options_form_exposes_them(self) -> None:
-        flow = _component.module_path("config_flow.py").read_text(encoding="utf-8")
-        for name in ("CONF_CAPTURE_ENABLED", "CONF_CAPTURE_PATH", "CONF_CAPTURE_TOPICS"):
-            self.assertGreaterEqual(
-                flow.count(name), 2, f"{name} is imported but never used as a field"
-            )
+class OptionsAreWired(rc.CarCase):
+    async def test_the_options_form_exposes_them(self):
+        flow = importlib.import_module(
+            "custom_components.xpeng.config_flow").XPengOptionsFlow()
+        flow.hass, flow.config_entry = rc.Hass(), rc.entry(
+            capture_enabled=True, capture_path="/media/can", capture_topics="can/one")
+        form = await flow.async_step_init()
+        self.assertIs(rc.submit(form)["capture_enabled"], True)
+        fields = rc.form_fields(form)
+        for name, value in (("capture_path", "/media/can"), ("capture_topics", "can/one")):
+            self.assertEqual(fields[name].description, {"suggested_value": value})
 
     def test_every_option_has_a_label_and_a_description(self) -> None:
-        import json
-
         for name in ("strings.json", "translations/en.json"):
             document = json.loads(
                 (_component.component_dir() / name).read_text(encoding="utf-8")
@@ -171,51 +145,6 @@ class OptionsAreWired(unittest.TestCase):
                     # Home Assistant rejects the whole form on a placeholder it
                     # cannot fill, so a label must not carry {braces}.
                     self.assertNotRegex(step["data"][option], re.compile(r"[{}]"))
-
-
-class WidgetBodyIsCaptured(unittest.TestCase):
-    """The REST widget body is recorded only while capture is on, from both polls."""
-
-    @staticmethod
-    def _setup_tree() -> ast.AST:
-        for node in ast.walk(TREE):
-            if isinstance(node, ast.AsyncFunctionDef) and node.name == "async_setup_entry":
-                return node
-        raise AssertionError("async_setup_entry() not found in __init__.py")
-
-    def test_the_sink_is_only_built_when_capture_is_enabled(self) -> None:
-        tree = self._setup_tree()
-        guarded: dict[int, bool] = {}
-
-        def visit(node: ast.AST, in_capture_branch: bool) -> None:
-            if isinstance(node, ast.If) and "capture_enabled" in ast.dump(node.test):
-                in_capture_branch = True
-            if isinstance(node, (ast.Assign, ast.AnnAssign)):
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                if any(isinstance(t, ast.Name) and t.id == "widget_raw_sink" for t in targets):
-                    is_none = isinstance(node.value, ast.Constant) and node.value.value is None
-                    guarded[node.lineno] = is_none or in_capture_branch
-            for child in ast.iter_child_nodes(node):
-                visit(child, in_capture_branch)
-
-        visit(tree, False)
-        self.assertGreaterEqual(len(guarded), 2, "widget_raw_sink is never built")
-        self.assertTrue(all(guarded.values()), f"built outside the capture branch: {guarded}")
-
-    def test_the_sink_files_frames_under_the_rest_topic(self) -> None:
-        body = " ".join(function_source("async_setup_entry").split())
-        self.assertIn(
-            "functools.partial( capture_recorder.submit, CAPTURE_TOPIC_WIDGET_STATE )", body
-        )
-
-    def test_both_widget_polls_hand_over_the_sink(self) -> None:
-        passed = [
-            node.id
-            for node in ast.walk(self._setup_tree())
-            if isinstance(node, ast.Name) and node.id == "widget_raw_sink"
-            and isinstance(node.ctx, ast.Load)
-        ]
-        self.assertEqual(len(passed), 2, "the heavy REST poll and the fast fallback poll")
 
 
 if __name__ == "__main__":

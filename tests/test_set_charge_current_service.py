@@ -18,41 +18,28 @@ Run from the repo root:
 
 from __future__ import annotations
 
-import __future__
+from _import_isolation import ImportIsolation
+
+_IMPORTS = ImportIsolation()
+
 import ast
-import importlib.util
+import importlib
 import pathlib
 import re
 import sys
+import types
 import unittest
+from unittest import mock
+
+import _real_component as rc
+
+xpeng = rc.install()
+api = importlib.import_module("custom_components.xpeng.xpeng_api")
+policy = importlib.import_module("custom_components.xpeng.command_policy")
+services = importlib.import_module("custom_components.xpeng.services")
 
 PKG = pathlib.Path(__file__).resolve().parent.parent / "custom_components" / "xpeng"
-SOURCE = (PKG / "services.py").read_text(encoding="utf-8")
 YAML = (PKG / "services.yaml").read_text(encoding="utf-8")
-
-
-def _policy():
-    """Load command_policy.py by path; it imports nothing from Home Assistant."""
-    name = "xpeng_command_policy_set_charge_current"
-    spec = importlib.util.spec_from_file_location(name, PKG / "command_policy.py")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-def _handler() -> ast.AsyncFunctionDef:
-    for node in ast.walk(ast.parse(SOURCE)):
-        if isinstance(node, ast.AsyncFunctionDef) and node.name == "handle_set_charge_current":
-            return node
-    raise AssertionError("handle_set_charge_current is not defined in services.py")
-
-
-def _call_named(root: ast.AST, name: str) -> ast.Call:
-    for node in ast.walk(root):
-        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == name:
-            return node
-    raise AssertionError(f"no call to {name}")
 
 
 def _yaml_block(name: str) -> str:
@@ -65,51 +52,21 @@ def _yaml_block(name: str) -> str:
     return match.group(1)
 
 
-class ServiceContractTests(unittest.TestCase):
-    def test_the_service_is_the_command_the_entity_sends(self):
-        """Amperes on cmd_type 7 - not cmd_type 2, which is the percentage."""
-        call = _call_named(_handler(), "_send_confirmed")
-        self.assertEqual(ast.literal_eval(call.args[1]), 4)
-        payload = call.args[2]
-        self.assertIsInstance(payload, ast.Dict)
-        self.assertEqual([ast.literal_eval(k) for k in payload.keys],
-                         ["cmd_type", "cmd_value"])
-        self.assertEqual(ast.literal_eval(payload.values[0]), 7)
-        self.assertNotEqual(ast.literal_eval(payload.values[0]), 2)
-        value = ast.get_source_segment(SOURCE, payload.values[1]) or ""
-        self.assertIn('call.data["current"]', value)
-
-    def test_the_value_comes_from_the_current_field(self):
-        """``current`` (amperes) is the field, not ``limit`` (percent)."""
-        source = ast.get_source_segment(SOURCE, _handler()) or ""
-        self.assertIn('call.data["current"]', source)
-        self.assertNotIn('call.data["limit"]', source)
-
-    def test_it_resolves_the_entry_the_caller_aimed_at(self):
-        """Multi-car is the reason the service exists: no hardcoded entry."""
-        _call_named(_handler(), "_entry_for_call")
-
-    def test_the_schema_is_range_checked(self):
-        block = re.search(
-            r"SET_CHARGE_CURRENT_SCHEMA = vol\.Schema\((.*?)\n\)\n", SOURCE, re.S
-        ).group(1)
-        self.assertIn('"current"', block)
-        self.assertIn("min=6", block)
-        self.assertIn("max=32", block)
-        self.assertNotIn('"limit"', block)
-
-    def test_it_is_registered_through_the_policy_gate_and_removed_on_unload(self):
-        self.assertIn('SERVICE_SET_CHARGE_CURRENT = "set_charge_current"', SOURCE)
-        self.assertIn(
-            "_register(SERVICE_SET_CHARGE_CURRENT, handle_set_charge_current, "
-            "SET_CHARGE_CURRENT_SCHEMA)",
-            SOURCE,
-        )
-        unload = SOURCE.split("async def async_unload_services")[1]
-        self.assertIn("SERVICE_SET_CHARGE_CURRENT,", unload)
+class ServiceSchemaTests(unittest.TestCase):
+    def test_only_a_whole_current_from_6_to_32_amperes_is_valid(self):
+        """The schema of services.py, built with stand-ins that keep each rule."""
+        source = ast.parse((PKG / "services.py").read_text(encoding="utf-8"))
+        schema = next(node for node in source.body if isinstance(node, ast.Assign)
+                      and node.targets[0].id == "SET_CHARGE_CURRENT_SCHEMA")
+        rules = types.SimpleNamespace(
+            Schema=dict, Optional=str, Required=str, Coerce=lambda kind: kind,
+            Range=lambda min, max: range(min, max + 1), All=lambda *steps: steps)
+        fields = eval(compile(ast.Expression(schema.value), "schema", "eval"),
+                      {"vol": rules, "cv": mock.Mock()})
+        self.assertEqual(set(fields), {"vehicle_entity_id", "current"})
+        self.assertEqual(fields["current"], (int, range(6, 33)))
 
     def test_its_policy_group_is_charging(self):
-        policy = _policy()
         self.assertEqual(policy.service_group("set_charge_current"), policy.GROUP_CHARGING)
 
 
@@ -131,27 +88,45 @@ class ServiceFormTests(unittest.TestCase):
         self.assertIn("confirm", block)
 
 
-class ServiceEncodingTests(unittest.IsolatedAsyncioTestCase):
-    async def test_service_converts_amperes_and_preserves_vehicle_targeting(self):
-        spec = importlib.util.spec_from_file_location("service_current_encoding", PKG / "charge_current.py")
-        encoding = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(encoding)
-        sent = []
-        target = object()
+class ServiceCallTests(unittest.IsolatedAsyncioTestCase):
+    async def test_the_named_car_gets_the_current_as_the_index_of_the_app(self):
+        """Amperes on cmd_type 7 - not cmd_type 2, which is the percentage."""
+        self.enterContext(mock.patch.object(api, "get_vehicles", return_value={}))
+        self.enterContext(mock.patch.object(
+            api, "create_mqtt_account", return_value=rc.account()))
+        entries = rc.entry(command_mode="full"), rc.entry(
+            entry_id="entry-2", command_mode="full")
+        hass = rc.Hass(*entries)
+        cars = types.SimpleNamespace(async_get=lambda entity_id: types.SimpleNamespace(
+            config_entry_id=entity_id.partition(".")[2]))
+        self.enterContext(mock.patch.object(
+            sys.modules["homeassistant.helpers.entity_registry"], "async_get",
+            return_value=cars))
+        with mock.patch.object(hass.services, "async_register",
+                               wraps=hass.services.async_register) as registered:
+            clients = {entry.entry_id: (await self.enterAsyncContext(
+                rc.running(xpeng, hass, entry)))["mqtt_client"] for entry in entries}
+        self.assertIn(services.SET_CHARGE_CURRENT_SCHEMA, [
+            call.kwargs["schema"] for call in registered.call_args_list
+            if call.args[1] == "set_charge_current"])
+        for client in clients.values():
+            client.send_command_wait.return_value = {
+                "service_type": 4, "msg_type": 1, "msg_content": {"code": 200}}
+        for target, amperes, raw in (("entry-1", 6, 1), ("entry-2", 16, 11), ("entry-2", 20, 15),
+                                     ("entry-1", 27, 22), ("entry-2", 32, 27)):
+            with self.subTest(target, amperes=amperes):
+                for client in clients.values():
+                    client.reset_mock()
+                await hass.services.handlers["set_charge_current"](types.SimpleNamespace(
+                    data={"vehicle_entity_id": f"number.{target}", "current": amperes},
+                    context=types.SimpleNamespace(user_id=None)))
+                sent = {name: [call.args[1:3] for call in client.send_command_wait.call_args_list]
+                        for name, client in clients.items()}
+                self.assertEqual(sent.pop(target), [(4, {"cmd_type": 7, "cmd_value": raw})])
+                self.assertEqual(list(sent.values()), [[]])
 
-        async def send(hass, subsystem, content, entry):
-            sent.append((subsystem, content, entry))
 
-        ns = {"_entry_for_call": lambda hass, call: target,
-              "_send_confirmed": send, "hass": object(),
-              "current_limit_index": encoding.current_limit_index}
-        exec(compile(ast.Module(body=[_handler()], type_ignores=[]), "current-service", "exec",
-                     flags=__future__.annotations.compiler_flag), ns)
-        from types import SimpleNamespace
-        for amperes, raw in ((6, 1), (16, 11), (20, 15), (27, 22), (32, 27)):
-            await ns["handle_set_charge_current"](SimpleNamespace(data={"current": amperes}))
-            self.assertEqual(sent[-1], (4, {"cmd_type": 7, "cmd_value": raw}, target))
-
+_IMPORTS.finish(globals())
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

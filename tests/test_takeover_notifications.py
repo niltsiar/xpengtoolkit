@@ -18,61 +18,60 @@ The contract this pins:
 2. it is still recorded where a session event belongs — `last_takeover_at` and
    `account_takeovers` on the polling status, and its own bus event;
 3. the polling-status sensor exposes those two attributes.
-
-Loaded as source text: `__init__.py` imports Home Assistant, which this host does
-not have, and the repo's structural tests check wiring the same way.
 """
 
 from __future__ import annotations
 
 import ast
+import asyncio
+import importlib
+import json
 import logging
 import pathlib
+import sys
 import time
 import unittest
 from types import SimpleNamespace
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import _real_component as rc  # noqa: E402
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 INIT = (ROOT / "custom_components" / "xpeng" / "__init__.py").read_text(encoding="utf-8")
-SENSOR = (ROOT / "custom_components" / "xpeng" / "sensor.py").read_text(encoding="utf-8")
 
 
-def _push_handler() -> str:
-    start = INIT.index("def _on_push_notification")
-    return INIT[start:INIT.index("mqtt_client.set_notification_callback", start)]
+class TakeoverIsNotANotificationTests(rc.CarCase):
+    async def notify(self, client, service_type, code, text):
+        client._on_message(None, None, SimpleNamespace(
+            topic=client.recv_topic, qos=1, retain=False, payload=json.dumps({
+                "service_type": service_type, "msg_type": 3,
+                "msg_content": {"code": code, "msg": text}}).encode()))
+        await asyncio.sleep(0)
 
+    async def test_a_takeover_is_a_session_event_and_the_rest_are_notifications(self):
+        hass, data, client = await self.start()
+        coordinator, events = data["coordinator"], []
+        for name in ("xpeng_account_takeover", "xpeng_notification"):
+            hass.bus.async_listen(name, lambda event, name=name: events.append(name))
+        status = importlib.import_module(
+            "custom_components.xpeng.sensor").XPengPollingStatusSensor(coordinator)
+        self.assertNotIn("last_takeover_at", status.extra_state_attributes)
+        client._last_reconnect_at = 0.0
+        self.assertFalse(client.settling)
 
-class TakeoverIsNotANotificationTests(unittest.TestCase):
-    def test_takeover_branch_returns_before_record_notification(self):
-        block = _push_handler()
-        takeover = block.index("if is_account_takeover(notification):")
-        ret = block.index("return", takeover)
-        record = block.index("coordinator.record_notification", takeover)
-        self.assertLess(ret, record, "the takeover branch must return, not fall through")
+        for count in (1, 2):
+            await self.notify(client, 17, 4003007, "Account logged in on another device")
+            self.assertEqual(status.extra_state_attributes["account_takeovers"], count)
+        self.assertIn("last_takeover_at", status.extra_state_attributes)
+        self.assertTrue(client.settling, "a refused connect must wait for the import")
+        self.assertEqual(list(coordinator.notifications), [])
+        self.assertEqual(events, ["xpeng_account_takeover"] * 2)
 
-    def test_takeover_still_reaches_the_separate_recorder(self):
-        block = _push_handler()
-        self.assertIn("_record_account_takeover", block)
-        self.assertIn("mqtt_client.note_account_takeover", block)
-
-    def test_real_notifications_still_reach_record_notification(self):
-        block = _push_handler()
-        # ...on the path after the takeover branch, with no condition on it.
-        after = block[block.index("return", block.index("if is_account_takeover")):]
-        self.assertIn("coordinator.record_notification", after)
-
-    def test_the_recorder_tracks_the_takeover_on_the_polling_status(self):
-        start = INIT.index("def _record_account_takeover")
-        block = INIT[start:INIT.index("set_notification_callback", start)]
-        self.assertIn("last_takeover_at", block)
-        self.assertIn("account_takeovers", block)
-        self.assertIn("xpeng_account_takeover", block)
-
-    def test_no_takeover_text_reaches_the_notification_list(self):
-        """The recorder must not call record_notification itself."""
-        start = INIT.index("def _record_account_takeover")
-        block = INIT[start:INIT.index("set_notification_callback", start)]
-        self.assertNotIn("record_notification", block)
+        await self.notify(client, 21, 1, "Charging has ended")
+        self.assertEqual([item["message"] for item in coordinator.notifications],
+                         ["Charging has ended"])
+        self.assertEqual(events[2:], ["xpeng_notification"])
+        self.assertEqual(status.extra_state_attributes["account_takeovers"], 2)
 
 
 class TheRecorderLogsAtDebugTests(unittest.TestCase):
@@ -108,19 +107,6 @@ class TheRecorderLogsAtDebugTests(unittest.TestCase):
             record({"code": 4003007})
         self.assertEqual(status["account_takeovers"], 1)
         self.assertEqual(events, ["xpeng_account_takeover"])
-
-
-class PollingStatusExposesTheTakeoverTests(unittest.TestCase):
-    def _attrs(self) -> str:
-        start = SENSOR.index("class XPengPollingStatusSensor")
-        block = SENSOR[start:SENSOR.index("class XPengNextPollSensor", start)]
-        return block[block.index("def extra_state_attributes"):]
-
-    def test_last_takeover_is_an_attribute(self):
-        self.assertIn('attrs["last_takeover_at"]', self._attrs())
-
-    def test_the_count_is_an_attribute(self):
-        self.assertIn('attrs["account_takeovers"]', self._attrs())
 
 
 if __name__ == "__main__":
