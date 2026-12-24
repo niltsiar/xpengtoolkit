@@ -12,27 +12,32 @@ Users therefore saw dead entities and a toast that vanished, with nothing
 explaining that recovery means re-running the external onboarding tool.
 
 ``_start_reauth_if_idle`` is the single choke point every unusable-credentials
-path goes through, so it is where the persistent card is raised. ``__init__.py``
-imports Home Assistant, so this test stubs the pieces it touches and loads the
-module by path - the same technique the repo's other tests use.
+path goes through, so it is where the persistent card is raised.
 """
 
 from __future__ import annotations
 
-import ast
+from _import_isolation import ImportIsolation
+
+_IMPORTS = ImportIsolation()
+
+import importlib
 import json
-import importlib.util
 import pathlib
-import re
 import sys
+import time
 import types
 import unittest
 from unittest import mock
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import _component  # noqa: E402
+import _real_component as rc
 
-COMPONENT = _component.component_dir()
+xpeng = rc.install()
+api = importlib.import_module("custom_components.xpeng.xpeng_api")
+errors = importlib.import_module("custom_components.xpeng.xpeng_errors")
+repairs = importlib.import_module("custom_components.xpeng.repairs")
+
+COMPONENT = pathlib.Path(xpeng.__file__).parent
 
 
 class _FakeIssueRegistry(types.ModuleType):
@@ -60,14 +65,7 @@ class _Entry:
     def __init__(self, entry_id="E1", title="XPENG 123456", data=None):
         self.entry_id = entry_id
         self.title = title
-        # This harness stubs `const` with a permissive module whose CONF_*
-        # attributes resolve to name.lower(), so CONF_VIN is "conf_vin" here -
-        # not the real "xpeng_vin". The key must match what the module under
-        # test actually reads, or masking silently degrades to "(unknown)" and
-        # the assertion below would pass for the wrong reason.
-        self.data = data if data is not None else {
-            "conf_vin": "L1NNSGHA1SB000001"
-        }
+        self.data = data if data is not None else {"vin": "L1NNSGHA1SB000001"}
         self.reauth_started = 0
 
     def async_start_reauth(self, hass):  # noqa: D102
@@ -88,193 +86,16 @@ class _Hass:
         self.config_entries = types.SimpleNamespace(flow=_Flow(self._pending))
 
 
-class _Permissive(types.ModuleType):
-    """A stand-in module that answers any attribute with a harmless dummy.
-
-    Home Assistant's import surface is large and grows between releases;
-    enumerating it makes this test brittle for no gain. Anything not
-    explicitly set resolves to a callable class, so both `from homeassistant.x
-    import Y` and `Y(...)` work.
-    """
-
-    def __getattr__(self, name):  # noqa: D105
-        if name.startswith("__"):
-            raise AttributeError(name)
-
-        class _Anything:
-            """Callable, and every attribute on it is another _Anything."""
-
-            def __call__(self, *a, **kw):
-                return _Anything()
-
-            def __getattr__(self, _n):
-                return _Anything()
-
-        dummy = _Anything()
-        setattr(self, name, dummy)
-        return dummy
-
-
-def _load_module():
-    """Load __init__.py with a stubbed Home Assistant surface."""
-    registry = _FakeIssueRegistry()
-
-    for name in (
-        "homeassistant",
-        "homeassistant.config_entries",
-        "homeassistant.core",
-        "homeassistant.const",
-        "homeassistant.exceptions",
-        "homeassistant.helpers",
-        "homeassistant.helpers.dispatcher",
-        "homeassistant.util",
-        "homeassistant.helpers.event",
-        "homeassistant.helpers.storage",
-        "homeassistant.helpers.entity_platform",
-        "homeassistant.helpers.update_coordinator",
-        "homeassistant.components",
-        "homeassistant.components.sensor",
-        "homeassistant.components.binary_sensor",
-    ):
-        sys.modules[name] = _Permissive(name)
-
-    ce = sys.modules["homeassistant.config_entries"]
-    ce.ConfigEntry = type("ConfigEntry", (), {})
-    ce.SOURCE_REAUTH = "reauth"
-    sys.modules["homeassistant.core"].HomeAssistant = type("HomeAssistant", (), {})
-    sys.modules["homeassistant.helpers"].issue_registry = registry
-    sys.modules["homeassistant.helpers.issue_registry"] = registry
-
-    # services.py imports voluptuous at module level.
-    sys.modules["voluptuous"] = _Permissive("voluptuous")
-
-    # `from .const import ...` and `from . import xpeng_api` need the package.
-    pkg = sys.modules.get("custom_components") or types.ModuleType("custom_components")
-    pkg.__path__ = [str(COMPONENT.parent)]
-    xpkg = types.ModuleType("custom_components.xpeng")
-    xpkg.__path__ = [str(COMPONENT)]
-    sys.modules["custom_components"] = pkg
-    sys.modules["custom_components.xpeng"] = xpkg
-
-    # const.py pulls in a lot of Home Assistant (entity descriptions, units).
-    # Substituting a stand-in module with a module-level __getattr__ keeps this
-    # test focused on the repair logic; the repo's config-flow test does the
-    # same thing for the same reason.
-    #
-    # The stand-in only answers names the REAL const.py defines. A permissive
-    # stub (it used to return a plausible value for anything) cannot see a
-    # constant that was moved out of const.py while an importer still asks for
-    # it there - which is exactly how AUTH_METHOD_IMPORT broke the whole module:
-    # `from .const import AUTH_METHOD_IMPORT` raised ImportError, Home Assistant
-    # fell back to its own ConfirmRepairFlow, and the Repairs card rendered
-    # without input fields and "fixed" nothing when submitted.
-    const_source = (COMPONENT / "const.py").read_text()
-    _REAL_CONST_NAMES = set(
-        re.findall(r"^([A-Z][A-Z0-9_]*)\s*:", const_source, re.MULTILINE)
-    )
-    assert "DOMAIN" in _REAL_CONST_NAMES, "const.py scan failed to find DOMAIN"
-
-    def _const_getattr(name):
-        if name not in _REAL_CONST_NAMES:
-            raise AttributeError(
-                f"const.py defines no {name!r}: an import of it from const.py "
-                f"would fail inside Home Assistant"
-            )
-        if name == "DOMAIN":
-            return "xpeng"
-        if name.startswith("CONF_") or name.startswith("DEFAULT_"):
-            return name.lower()
-        return 60
-
-    fake_const = types.ModuleType("custom_components.xpeng.const")
-    fake_const.__getattr__ = _const_getattr
-    sys.modules["custom_components.xpeng.const"] = fake_const
-
-    # The sibling modules __init__.py imports from are stubbed rather than
-    # executed: they pull in paho/cryptography and are irrelevant here. What is
-    # under test is which repair calls __init__.py makes, not their internals.
-    def _stub(name, **attrs):
-        m = types.ModuleType(f"custom_components.xpeng.{name}")
-        for key, value in attrs.items():
-            setattr(m, key, value)
-
-        # Names touched only at runtime (never at import time) resolve to a
-        # no-op, so a stub does not have to enumerate an unrelated module's whole
-        # surface. Attribute names the stub sets explicitly still win.
-        def _fallback(_attr):
-            return lambda *a, **kw: None
-
-        m.__getattr__ = _fallback
-        sys.modules[f"custom_components.xpeng.{name}"] = m
-        return m
-
-    class _Any:  # accepts any construction/method call
-        def __init__(self, *a, **kw):
-            pass
-
-        def __getattr__(self, _name):
-            return lambda *a, **kw: None
-
-    _stub("coordinator", XPengDataCoordinator=_Any)
-    _stub("mqtt_client", XPengMQTTClient=_Any, missing_cert_files=lambda *a: [],
-          build_tls_context=lambda *a, **kw: None, CERT_FILES=())
-    # __init__.py's remaining module-level imports. Stubbed for the same reason as
-    # the two above: they pull in paho/cryptography and are irrelevant to which
-    # repair calls __init__.py makes.
-    _stub("poll_status")
-    _stub("capture", open_recorder=lambda *a, **kw: None)
-    _stub("command_gate", policy_for_entry=lambda *a, **kw: None)
-    _stub("watchdog_policy", ESCALATE_AFTER_SECONDS=60,
-          ESCALATE_BACKOFF_SECONDS=300, should_escalate=lambda *a, **kw: False)
-    _stub("services", async_setup_services=lambda *a, **kw: None,
-          async_unload_services=lambda *a, **kw: None)
-    _stub("xpeng_api", DEFAULT_APP_CONFIG={}, DEFAULT_SERVER="x",
-          make_ssl_context=lambda *a, **kw: None,
-          load_login_tokens=lambda *a, **kw: None,
-          load_tenant_cache=lambda *a, **kw: None, mint_device_id=lambda: "0" * 32,
-          set_configured_device_id=lambda *a: None, set_cert_dir=lambda *a: None,
-          create_mqtt_account=lambda *a, **kw: {})
-    _stub("xpeng_errors", LoginExpiredError=type("LoginExpiredError", (Exception,), {}),
-          is_token_expired_response=lambda *a: False, TOKEN_EXPIRED_CODES=frozenset())
-    for _plat in ("sensor", "binary_sensor", "switch", "button", "number",
-                  "select", "climate", "lock", "device_tracker", "image",
-                  "calendar"):
-        _stub(_plat, async_setup_entry=lambda *a, **kw: True)
-
-    spec = importlib.util.spec_from_file_location(
-        "custom_components.xpeng", COMPONENT / "__init__.py",
-        submodule_search_locations=[str(COMPONENT)],
-    )
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["custom_components.xpeng"] = mod
-    try:
-        spec.loader.exec_module(mod)
-    except Exception as err:
-        raise unittest.SkipTest(
-            f"__init__.py needs more of Home Assistant than is stubbed: {err}"
-        )
-
-    # The Repairs card is shipping-copy work; the live/private tree still calls
-    # async_start_reauth() directly with no card. Report that as a skip rather
-    # than 10 AttributeErrors.
-    if not hasattr(mod, "_start_reauth_if_idle"):
-        print(
-            f"SKIP: _start_reauth_if_idle is not implemented in "
-            f"{_component.component_dir().name}"
-        )
-        raise SystemExit(0)
-
-    return mod, registry
-
-
-class TestReauthRepair(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.mod, cls.registry = _load_module()
+class TestReauthRepair(unittest.IsolatedAsyncioTestCase):
+    mod = xpeng
 
     def setUp(self):
-        self.registry.created.clear()
-        self.registry.deleted.clear()
+        self.registry = _FakeIssueRegistry()
+        self.use_registry(self.registry)
+
+    def use_registry(self, registry):
+        self.enterContext(mock.patch.object(
+            sys.modules["homeassistant.helpers"], "issue_registry", registry))
 
     def test_dead_credentials_raise_a_persistent_card(self):
         """The card must be raised, not just a toast, or the user is stuck."""
@@ -287,61 +108,26 @@ class TestReauthRepair(unittest.TestCase):
         self.assertEqual(issue["domain"], "xpeng")
         self.assertTrue(issue["translation_key"])
 
-    def test_card_is_fixable_and_a_matching_flow_exists(self):
-        """is_fixable must not be a dead-click Fix button.
+    async def test_the_fix_button_opens_a_form_that_has_text(self):
+        """A card without a working form is a Fix button that does nothing.
 
-        The card offers "Fix" only because repairs.py implements a flow for
-        this issue id. If the two ever disagree the user gets a button that
-        does nothing, which is worse than no button - so assert both halves
-        here.
+        Home Assistant starts at `async_step_init`, and refuses a form whose
+        `step_id` has no `async_step_<step_id>` method.
         """
-        self.mod._start_reauth_if_idle(_Hass(), _Entry())
+        entry = rc.entry()
+        self.mod._start_reauth_if_idle(rc.Hass(entry), entry)
         issue = self.registry.created[0]
         self.assertTrue(issue["is_fixable"], "card must offer the import flow")
-
-        repairs = pathlib.Path(COMPONENT) / "repairs.py"
-        self.assertTrue(repairs.is_file(), "is_fixable needs repairs.py to exist")
-        source = repairs.read_text()
-        self.assertIn("async_create_fix_flow", source)
-
-    def test_repairs_imports_every_name_it_takes_from_const(self):
-        """An unresolvable import here disables the card without any error.
-
-        Home Assistant treats a repairs platform that fails to import as absent
-        and substitutes its own `ConfirmRepairFlow`: the card still appears, has
-        no input fields, and "fixes" the issue by deleting it — while the
-        credentials stay dead. `AUTH_METHOD_IMPORT` was moved into config_flow.py
-        while repairs.py still did `from .const import AUTH_METHOD_IMPORT`, so
-        that is exactly what shipped.
-
-        The module is inspected rather than imported because importing it needs
-        Home Assistant, but the failure mode is a plain name lookup: every name
-        repairs.py asks const.py for has to exist in const.py.
-        """
-        const_names = set(
-            re.findall(
-                r"^([A-Z][A-Z0-9_]*)\s*:",
-                (pathlib.Path(COMPONENT) / "const.py").read_text(),
-                re.MULTILINE,
-            )
-        )
-        self.assertIn("DOMAIN", const_names, "const.py scan failed to find DOMAIN")
-
-        source = (pathlib.Path(COMPONENT) / "repairs.py").read_text()
-        imported = set()
-        for match in re.finditer(r"from \.const import ([^\n(]+|\([^)]*\))", source):
-            for name in re.split(r"[,\s]+", match.group(1).strip("()")):
-                if name:
-                    imported.add(name)
-
-        self.assertTrue(imported, "no const imports found in repairs.py")
-        missing = sorted(imported - const_names)
-        self.assertEqual(
-            [],
-            missing,
-            "repairs.py imports names const.py does not define, so the module "
-            f"fails to import inside Home Assistant: {missing}",
-        )
+        flow = await repairs.async_create_fix_flow(
+            None, issue["issue_id"], issue["data"])
+        flow.hass, flow.data = rc.Hass(entry), issue["data"]
+        form = await flow.async_step_init()
+        self.assertIn("tokens_json", rc.form_fields(form))
+        self.assertTrue(hasattr(flow, f"async_step_{form['step_id']}"))
+        strings = json.loads((COMPONENT / "strings.json").read_text())
+        for key, texts in strings["issues"].items():
+            with self.subTest(key):
+                self.assertEqual(set(texts["fix_flow"]["step"]), {form["step_id"]})
 
     def test_card_survives_a_restart(self):
         """A reboot must not silently hide a still-broken integration.
@@ -415,21 +201,6 @@ class TestReauthRepair(unittest.TestCase):
         # And our own card still goes under our own domain.
         self.assertIn(("xpeng", "reauth_required_01M4SK7V1B95KZFPGFGZGK0CM9"), self.registry.deleted)
 
-    def test_reauth_waits_for_the_unattended_renewal(self):
-        """A few quick failures must not outrun a renewal that takes minutes.
-
-        The failures arrive every 45-60s, so five of them is five minutes, while a
-        renewal app check plus a slider-captcha login took eleven. Asking first
-        raises a re-onboarding card for credentials that fix themselves.
-        """
-        source = (COMPONENT / "__init__.py").read_text(encoding="utf-8")
-        self.assertIn("REAUTH_MIN_FAILING_SECONDS = 600", source)
-        self.assertIn("and failing_for >= REAUTH_MIN_FAILING_SECONDS", source)
-        # The clock has to start on the first failure and be cleared on success, or
-        # the window never elapses (or never resets).
-        self.assertIn('if not refresh_state.get("first_failure_at"):', source)
-        self.assertIn('refresh_state["first_failure_at"] = 0.0', source)
-
     def test_a_session_success_ends_the_failure_run(self):
         """A later failure run must wait the full renewal window again.
 
@@ -452,8 +223,6 @@ class TestReauthRepair(unittest.TestCase):
         with no labels, which looks like a broken integration rather than a
         translation bug - so assert the contract directly.
         """
-        import json
-
         strings = json.loads((COMPONENT / "strings.json").read_text())
         issues = strings.get("issues") or {}
 
@@ -497,66 +266,16 @@ class TestReauthRepair(unittest.TestCase):
         )
         self.assertIn("*", vin, f"expected a masked VIN, got {vin!r}")
 
-    def test_repair_flow_has_its_entry_point(self):
-        """The flow must define async_step_init, or Fix shows no form.
-
-        Home Assistant calls `async_step_init` to start a repair flow. A class
-        that defines only some other step still *registers* fine and still
-        renders the issue's description - it just never presents its form, so
-        the user sees instructions and no way to act on them. Observed exactly
-        that: the card said "paste the two files below" with no fields below.
-        """
-        src = (pathlib.Path(COMPONENT) / "repairs.py").read_text()
-        tree = ast.parse(src)
-        methods = {
-            node.name
-            for node in ast.walk(tree)
-            if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef))
-        }
-        self.assertIn(
-            "async_step_init", methods,
-            "repairs.py has no async_step_init - the repair flow cannot start",
-        )
-        self.assertIn("async_create_fix_flow", methods)
-
-        # and the form it returns must name a step the translations define
-        strings = json.loads((pathlib.Path(COMPONENT) / "strings.json").read_text())
-        for key, entry in (strings.get("issues") or {}).items():
-            steps = set((entry.get("fix_flow") or {}).get("step") or {})
-            self.assertTrue(steps, f"issues.{key}.fix_flow.step is empty")
-            for step in steps:
-                self.assertIn(
-                    f'step_id="{step}"', src,
-                    f"strings.json defines issues.{key} step {step!r} but "
-                    "repairs.py never returns it",
-                )
-
-        # Home Assistant refuses a form whose step_id has no matching method,
-        # and it refuses it at the worst moment: starting the flow fails with
-        # "Handler ReauthRequiredRepairFlow doesn't support step confirm". The
-        # flow returned step_id="confirm" while defining only async_step_init,
-        # so every returned step id needs its async_step_<id> beside it.
-        for step_id in sorted(set(re.findall(r'step_id="([a-z_]+)"', src))):
-            self.assertIn(
-                f"async_step_{step_id}", methods,
-                f"repairs.py returns step_id={step_id!r} but defines no "
-                f"async_step_{step_id}, which Home Assistant rejects",
-            )
-
     def test_repair_card_failure_cannot_break_credential_handling(self):
         """A UI nicety must never take down the refresh path."""
         class Exploding(_FakeIssueRegistry):
             def async_create_issue(self, *a, **kw):
                 raise RuntimeError("registry on fire")
 
-        original = sys.modules["homeassistant.helpers.issue_registry"]
-        sys.modules["homeassistant.helpers.issue_registry"] = Exploding()
-        try:
-            entry = _Entry()
-            self.mod._start_reauth_if_idle(_Hass(), entry)
-            self.assertEqual(entry.reauth_started, 1, "reauth must still happen")
-        finally:
-            sys.modules["homeassistant.helpers.issue_registry"] = original
+        self.use_registry(Exploding())
+        entry = _Entry()
+        self.mod._start_reauth_if_idle(_Hass(), entry)
+        self.assertEqual(entry.reauth_started, 1, "reauth must still happen")
 
 
 class TheMintedCredentialsAreSaved(unittest.TestCase):
@@ -566,9 +285,7 @@ class TheMintedCredentialsAreSaved(unittest.TestCase):
     refresh with the entry's stale copy.
     """
 
-    @classmethod
-    def setUpClass(cls):
-        cls.mod, _ = _load_module()
+    mod = xpeng
 
     def _entry(self):
         entry = _Entry(data={"keep": "me"})
@@ -577,7 +294,6 @@ class TheMintedCredentialsAreSaved(unittest.TestCase):
 
     def _plain_mint(self, tokens, create, expired):
         """A mint that needs no token renewal."""
-        api = sys.modules["custom_components.xpeng.xpeng_api"]
         with mock.patch.object(
             self.mod, "_load_api_context", return_value=(tokens, {"t": 1})
         ), mock.patch.multiple(
@@ -600,7 +316,6 @@ class TheMintedCredentialsAreSaved(unittest.TestCase):
                 raise Expired("expired")
             return dict(account)
 
-        api = sys.modules["custom_components.xpeng.xpeng_api"]
         with mock.patch.object(
             self.mod, "_load_api_context", return_value=(old, {"t": 1})
         ), mock.patch.object(
@@ -655,46 +370,107 @@ class TheMintedCredentialsAreSaved(unittest.TestCase):
         self.mod._write_minted_to_entry(hass, entry, refresh_state, {"password": "P2"})
         self.assertNotIn("skip_reload", refresh_state)
 
-    def test_every_mint_caller_persists_login_tokens(self):
-        """A caller that mints without saving the tokens brings the bug back."""
-        tree = ast.parse((COMPONENT / "__init__.py").read_text(encoding="utf-8"))
-        names_in: dict[str, set[str]] = {}
 
-        def visit(node, scope):
-            for child in ast.iter_child_nodes(node):
-                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    names_in.setdefault(child.name, set())
-                    visit(child, child.name)
-                    continue
-                if isinstance(child, ast.Name) and scope:
-                    names_in[scope].add(child.id)
-                visit(child, scope)
+class OnARunningEntry(unittest.IsolatedAsyncioTestCase):
+    """XPENG has retired the access token; `refusal` is its answer to a renewal."""
 
-        visit(tree, None)
-        saves = {"_persist_minted_credentials", "_write_minted_to_entry"}
-        minters = {
-            name
-            for name, used in names_in.items()
-            if used & {"_refresh_creds_sync", "_mint_with_lock"}
-        }
-        # The lock wrapper only forwards the result to its own caller.
-        minters.discard("_mint_with_lock")
-        self.assertEqual(
-            minters,
-            {
-                "async_setup_entry",
-                "_mint_for_connect",
-                "_refresh_mqtt_creds",
-                "_rebuild_session",
-                "_handle_auth_failure",
-            },
-            "a new mint caller must be added here and must save the tokens",
-        )
-        for name in sorted(minters):
-            with self.subTest(caller=name):
-                self.assertTrue(names_in[name] & saves, f"{name} drops the tokens")
-        self.assertIn("_write_minted_to_entry", names_in["_persist_minted_credentials"])
+    refusal = None
 
+    async def asyncSetUp(self):
+        rc.ISSUES.clear()
+        for name, answer in (("get_vehicles", {"return_value": {}}),
+                             ("create_mqtt_account", {"side_effect": self.mint}),
+                             ("refresh_login_tokens", {"side_effect": self.renew})):
+            self.enterContext(mock.patch.object(api, name, **answer))
+        self.valid = "access-1"
+
+    def mint(self, config, tenant, tokens):
+        if tokens["accessToken"] != self.valid:
+            raise errors.LoginExpiredError(12010101)
+        return rc.account(password=f"secret-{self.valid}")
+
+    def renew(self, config, tenant, tokens):
+        if self.refusal:
+            raise self.refusal
+        self.valid = "renewed"
+        return {**tokens, "accessToken": self.valid}
+
+    async def test_reauth_waits_for_the_unattended_renewal(self):
+        """A few quick failures must not outrun a renewal that takes minutes.
+
+        The failures arrive every 45-60s, so five of them is five minutes, while a
+        renewal app check plus a slider-captcha login took eleven. Asking first
+        raises a re-onboarding card for credentials that fix themselves.
+        """
+        entry = rc.entry()
+        hass = rc.Hass(entry)
+        async with rc.running(xpeng, hass, entry) as live:
+            state = live["refresh_state"]
+
+            async def fail():
+                state["last_attempt"] = -1e9
+                await xpeng._handle_auth_failure(
+                    hass, entry, live["mqtt_client"], rc.VIN, state)
+                return any(issue.startswith("reauth_required") for _, issue in rc.ISSUES)
+
+            self.valid, self.refusal = "retired", errors.LoginExpiredError(12010202)
+            state["consecutive_failures"] = 9
+            self.assertFalse(await fail(), "the first failure only starts the clock")
+            self.assertAlmostEqual(state["first_failure_at"], time.time(), delta=5)
+            state["first_failure_at"] = time.time() - 590
+            self.assertFalse(await fail())
+            state["first_failure_at"] = time.time() - 600
+            self.assertTrue(await fail())
+            self.refusal = None
+            self.assertFalse(await fail())
+            self.assertFalse(state["first_failure_at"])
+
+    async def test_every_mint_saves_the_credential_and_the_login_tokens(self):
+        """A path that mints without saving repeats the refresh with stale tokens."""
+        async def at_setup(hass, entry, live, timers):
+            pass  # rc.running did it
+
+        async def before_a_connect(hass, entry, live, timers):
+            provider = live["mqtt_client"].set_credentials_provider.call_args.args[0]
+            minted = await hass.async_add_executor_job(provider)
+            self.assertEqual(minted["password"], "secret-renewed")
+
+        async def refresh_timer(hass, entry, live, timers):
+            live["mqtt_client"].connected = False
+            await timers["_refresh_mqtt_creds"](None)
+
+        async def watchdog(hass, entry, live, timers):
+            client = live["mqtt_client"]
+            client.last_state_msg_ts = client.last_msg_ts = time.time() - 900
+            client.last_meaningful_state_ts = time.time()
+            await timers["_silence_watchdog_locked"](None)
+            client.reconnect.assert_called()
+
+        async def refused_connect(hass, entry, live, timers):
+            live["refresh_state"]["last_attempt"] = -1e9
+            await xpeng._handle_auth_failure(
+                hass, entry, live["mqtt_client"], rc.VIN, live["refresh_state"])
+
+        for path in (at_setup, before_a_connect, refresh_timer, watchdog, refused_connect):
+            with self.subTest(path.__name__):
+                self.valid = "retired" if path is at_setup else "access-1"
+                timers, entry = {}, rc.entry(entry_id=path.__name__)
+                hass = rc.Hass(entry)
+
+                def track(hass, action, interval):
+                    timers[action.__name__] = action
+                    return lambda: None
+
+                with mock.patch.object(xpeng, "async_track_time_interval", track):
+                    async with rc.running(xpeng, hass, entry) as live:
+                        self.valid = self.valid if path is at_setup else "retired"
+                        await path(hass, entry, live, timers)
+                        await rc.settle(hass)
+                self.assertEqual(entry.data["password"], "secret-renewed")
+                self.assertEqual(entry.data["login_tokens"]["accessToken"], "renewed")
+
+
+_IMPORTS.finish(globals())
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
