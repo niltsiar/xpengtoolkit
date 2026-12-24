@@ -25,7 +25,6 @@ import os
 import sys
 import tempfile
 import types
-import pathlib
 import unittest
 from pathlib import Path
 from unittest import mock

@@ -463,7 +463,8 @@ class OnARunningEntry(unittest.IsolatedAsyncioTestCase):
 
                 with mock.patch.object(xpeng, "async_track_time_interval", track):
                     async with rc.running(xpeng, hass, entry) as live:
-                        self.valid = self.valid if path is at_setup else "retired"
+                        if path is not at_setup:
+                            self.valid = "retired"
                         await path(hass, entry, live, timers)
                         await rc.settle(hass)
                 self.assertEqual(entry.data["password"], "secret-renewed")
