@@ -21,6 +21,7 @@ from _import_isolation import ImportIsolation
 
 _IMPORTS = ImportIsolation()
 
+import ast
 import importlib
 import json
 import pathlib
@@ -394,6 +395,24 @@ class OnARunningEntry(unittest.IsolatedAsyncioTestCase):
             raise self.refusal
         self.valid = "renewed"
         return {**tokens, "accessToken": self.valid}
+
+    def test_no_other_function_mints(self):
+        """A new caller needs its own path in the test of every mint below."""
+        tree = ast.parse((COMPONENT / "__init__.py").read_text(encoding="utf-8"))
+        minters = set()
+
+        def visit(node, scope):
+            for child in ast.iter_child_nodes(node):
+                named = isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+                if isinstance(child, ast.Name) and child.id in (
+                        "_refresh_creds_sync", "_mint_with_lock"):
+                    minters.add(scope)
+                visit(child, child.name if named else scope)
+
+        visit(tree, None)
+        self.assertEqual(minters, {
+            "async_setup_entry", "_mint_for_connect", "_refresh_mqtt_creds",
+            "_rebuild_session", "_handle_auth_failure", "_mint_with_lock"})
 
     async def test_reauth_waits_for_the_unattended_renewal(self):
         """A few quick failures must not outrun a renewal that takes minutes.
