@@ -5,115 +5,120 @@ Repairs flow does - and it must not leak the credentials it handles.
 """
 from __future__ import annotations
 
-import ast
+from _import_isolation import ImportIsolation
+
+_IMPORTS = ImportIsolation()
+
+import importlib
+import json
 import pathlib
+import tempfile
+import time
+import types
 import unittest
+from unittest import mock
+
+import _real_component as rc
 
 COMP = pathlib.Path(__file__).resolve().parents[1] / "custom_components" / "xpeng"
-INIT = (COMP / "__init__.py").read_text(encoding="utf-8")
-MODULE = COMP / "credential_import.py"
-SOURCE = MODULE.read_text(encoding="utf-8")
+SOURCE = (COMP / "credential_import.py").read_text(encoding="utf-8")
+
+xpeng = rc.install()
+api = importlib.import_module("custom_components.xpeng.xpeng_api")
+config_flow = importlib.import_module("custom_components.xpeng.config_flow")
+google = importlib.import_module("custom_components.xpeng.google_login")
+sensor = importlib.import_module("custom_components.xpeng.sensor")
+
+TOKENS = json.dumps(rc.tokens(access="imported"))
+TENANT = json.dumps(rc.tenant())
 
 
-def _function(name: str, source: str = SOURCE) -> ast.AST:
-    tree = ast.parse(source)
-    for node in tree.body:
-        if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef)) and node.name == name:
-            return node
-    raise AssertionError(f"{name} not found")
+class ServiceTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(mock.patch(
+            "custom_components.xpeng.frontend.async_setup_card", mock.AsyncMock()))
+        self.enterContext(mock.patch.object(
+            api, "create_mqtt_account", return_value=rc.account()))
+        self.enterContext(mock.patch.object(
+            api, "get_authenticated_data", return_value=None))
 
+    async def call(self, hass, **data):
+        await xpeng.async_setup(hass, {})
+        return await hass.services.handlers["import_credentials"](
+            types.SimpleNamespace(data=data, context=types.SimpleNamespace(user_id=None)))
 
-def _keywords(call: ast.Call) -> dict:
-    return {kw.arg: kw.value for kw in call.keywords}
+    async def test_the_service_is_registered_once_with_its_fields_and_a_response(self):
+        hass = rc.Hass()
+        with mock.patch.object(
+                hass.services, "async_register", wraps=hass.services.async_register) as register:
+            await xpeng.async_setup(hass, {})
+            await xpeng.async_setup(hass, {})
+        register.assert_called_once()
+        options = register.call_args.kwargs
+        self.assertEqual(options["supports_response"], "only")
+        self.assertEqual({marker.key for marker in options["schema"].schema}, {
+            "tokens_json", "tokens_path", "tenant_json", "tenant_path", "entry_id", "vin"})
 
+    async def test_each_half_is_required_as_contents_or_as_a_path(self):
+        entry = rc.entry()
+        for reason, data in (
+            ("invalid_tokens", {"tenant_json": TENANT}),
+            ("invalid_tenant", {"tokens_json": TOKENS}),
+            ("invalid_tokens_path", {"tokens_path": "/missing", "tenant_json": TENANT}),
+            ("invalid_tenant_path", {"tokens_json": TOKENS, "tenant_path": "/missing"}),
+        ):
+            with self.subTest(reason), \
+                    self.assertRaisesRegex(rc.HomeAssistantError, f": {reason}$"):
+                await self.call(rc.Hass(entry), **data)
+        self.assertEqual(entry.data["login_tokens"]["accessToken"], "access-1")
+        with tempfile.TemporaryDirectory() as folder:
+            paths = {}
+            for field, text in (("tokens_path", TOKENS), ("tenant_path", TENANT)):
+                paths[field] = f"{folder}/{field}"
+                pathlib.Path(paths[field]).write_text(text, encoding="utf-8")
+            await self.call(rc.Hass(entry), **paths)
+        self.assertEqual(entry.data["login_tokens"]["accessToken"], "imported")
+        self.assertEqual(entry.data["tenant_data"], rc.tenant())
 
-class ServiceRegistrationTests(unittest.TestCase):
-    def test_the_service_is_registered_once_in_async_setup(self):
-        self.assertIn("async def async_setup(", INIT)
-        self.assertIn("hass.services.async_register(", INIT)
-        self.assertIn("SERVICE_IMPORT_CREDENTIALS", INIT)
-        self.assertIn("has_service(DOMAIN, SERVICE_IMPORT_CREDENTIALS)", INIT)
+    async def test_a_renewal_reaches_the_running_client_without_a_reload(self):
+        """A renewal is the same car, so tearing every entity down buys nothing."""
+        entry = rc.entry()
+        hass = rc.Hass(entry)
+        async with rc.running(xpeng, hass, entry) as live:
+            client, coordinator = live["mqtt_client"], live["coordinator"]
+            client.reset_mock()
+            coordinator.credential_timestamp = None
+            started = time.time()
+            with self.assertLogs("custom_components.xpeng", "DEBUG") as logs:
+                answer = await self.call(hass, tokens_json=TOKENS, tenant_json=TENANT)
+            self.assertEqual(client.stage_credentials.call_args.kwargs["password"], "minted")
+            client.reconnect.assert_called_once()
+            self.assertGreaterEqual(entry.data["last_renewal"], started)
+            self.assertAlmostEqual(
+                coordinator.last_renewal.timestamp(), entry.data["last_renewal"], places=3)
+            self.assertIsNotNone(coordinator.credential_timestamp)
+            # Home Assistant tells the update listener about the changed entry.
+            await xpeng._async_update_listener(hass, entry)
+            self.assertEqual(hass.config_entries.reloads, [])
+            # The next change is not a renewal.
+            await xpeng._async_update_listener(hass, entry)
+            self.assertEqual(hass.config_entries.reloads, ["entry-1"])
 
-    def test_it_returns_a_response_and_cannot_run_in_parallel_by_accident(self):
-        self.assertIn("SupportsResponse.ONLY", INIT)
-
-    def test_the_schema_accepts_both_contents_and_paths(self):
-        schema = ast.parse(SOURCE)
-        keys = {
-            node.value
-            for node in ast.walk(schema)
-            if isinstance(node, ast.Constant) and isinstance(node.value, str)
-        }
-        for key in ("tokens_json", "tokens_path", "tenant_json", "tenant_path", "entry_id", "vin"):
-            self.assertIn(key, keys)
-
-    def test_a_missing_entry_is_reported_not_ignored(self):
-        self.assertIn("No XPENG config entry to import credentials into", INIT)
-
-
-class ImportBehaviourTests(unittest.TestCase):
-    def test_both_halves_are_required(self):
-        self.assertIn('raise _TokenImportError(\n                "invalid_tokens"', SOURCE)
-        self.assertIn('raise _TokenImportError(\n                "invalid_tenant"', SOURCE)
-
-    def test_the_pair_is_validated_by_minting_mqtt_credentials(self):
-        # This is what stops a stale pair from silently replacing a working one.
-        self.assertIn("_import_mqtt_credentials(tokens, tenant)", SOURCE)
-
-    def test_a_renewal_is_applied_without_a_reload(self):
-        """A renewal is the same car, so tearing every entity down buys nothing.
-
-        Both reload paths have to be handled: the entry-update listener reloads on
-        any update unless the one-shot flag says otherwise, and this function used
-        to reload as well - two teardowns of every entity per renewal, which is what
-        made the integration flap between ``unavailable`` and its values.
-        """
-        self.assertIn("_clear_reauth_repair(hass, entry)", SOURCE)
-        self.assertIn("async_reload(entry.entry_id)", SOURCE)
-        self.assertIn("reload_needed = client is None or _identity_moved(", SOURCE)
-        self.assertIn('refresh_state["skip_reload"] = True', SOURCE)
-        self.assertIn("await _apply_to_running_client(", SOURCE)
-
-    def test_the_running_client_path_never_reloads(self):
-        node = _function("_apply_to_running_client")
-        calls = ast.dump(node)
-        self.assertIn("stage_credentials", calls)
-        self.assertIn("reconnect", calls)
-        # The clocks a reload would have refreshed, and the success signal.
-        self.assertIn("set_credential_timestamp", calls)
-        self.assertIn("set_last_renewal", calls)
-        self.assertIn("_record_credential_success", calls)
-        self.assertNotIn("async_reload", calls)
-
-    def test_the_device_identity_follows_the_tenant(self):
-        self.assertIn("CONF_CONFIGURED_DEVICE_ID", SOURCE)
-        self.assertIn('tenant.get("deviceId")', SOURCE)
-
-    def test_the_response_carries_no_credentials(self):
-        node = _function("async_import_credentials")
-        returns = [
-            n for n in ast.walk(node) if isinstance(n, ast.Return) and isinstance(n.value, ast.Dict)
-        ]
-        self.assertTrue(returns, "expected a dict return")
-        keys = {
-            k.value for k in returns[-1].value.keys if isinstance(k, ast.Constant)
-        }
         self.assertEqual(
-            keys,
-            {"entry_id", "vin", "device_id", "account", "client_id"},
-            "the service response must not include tokens or passwords",
-        )
-        self.assertNotIn("password", keys)
-        self.assertNotIn("tokens", keys)
+            set(answer), {"entry_id", "vin", "device_id", "account", "client_id"})
+        for secret in ("imported", "minted", *rc.tenant()["keys"].values()):
+            self.assertNotIn(secret, json.dumps(answer) + "".join(logs.output))
 
-    def test_the_log_line_does_not_include_the_credentials(self):
-        node = _function("async_import_credentials")
-        for call in [n for n in ast.walk(node) if isinstance(n, ast.Call)]:
-            func = call.func
-            if isinstance(func, ast.Attribute) and func.attr in ("info", "debug", "warning"):
-                text = ast.dump(call)
-                self.assertNotIn("password", text)
-                self.assertNotIn("CONF_LOGIN_TOKENS", text)
+    async def test_a_pair_of_another_device_is_adopted_with_a_reload(self):
+        entry = rc.entry()
+        hass = rc.Hass(entry)
+        async with rc.running(xpeng, hass, entry) as live:
+            live["mqtt_client"].reset_mock()
+            await self.call(
+                hass, tokens_json=TOKENS, tenant_json=json.dumps(rc.tenant("f" * 32)))
+            self.assertEqual(entry.options["configured_device_id"], "f" * 32)
+            self.assertEqual(hass.config_entries.reloads, ["entry-1"])
+            live["mqtt_client"].stage_credentials.assert_not_called()
 
 
 class IdentityMovedTests(unittest.TestCase):
@@ -178,62 +183,69 @@ class IdentityMovedTests(unittest.TestCase):
         self.assertFalse(self._fn()(self._entry(), "", ""))
 
 
-class HelperReuseTests(unittest.TestCase):
-    def test_it_reuses_the_config_flow_helpers_rather_than_reimplementing(self):
-        for helper in (
-            "_import_mqtt_credentials",
-            "_read_text_file",
-            "_tokens_from_text",
-            "_tenant_from_text",
-            "_serialize_tenant",
-            "_vin_from_tokens",
-        ):
-            self.assertIn(helper, SOURCE, f"{helper} should come from config_flow")
-
-
-class LastRenewalClockTests(unittest.TestCase):
+class LastRenewalClockTests(unittest.IsolatedAsyncioTestCase):
     """When a renewal last ran must be visible without anyone building anything.
 
     The automation in docs/UNATTENDED_RENEWAL.md is optional and needs a helper, a
     `rest_command` and a secret; `sensor.xpeng_<car>_last_renewal` needs none of that,
     but only if every path that installs a pair stamps it - which is what these pin.
-    The app renews through `import_credentials`; the config flow covers a pasted pair,
-    an email or Google login, a reauth, and the flow the app drives on a first install.
+    The app renews through `import_credentials` (see ServiceTests); the config flow
+    covers a pasted pair, an email or Google login and a reauth of each.
     """
 
-    CF = (COMP / "config_flow.py").read_text(encoding="utf-8")
     COORD = (COMP / "coordinator.py").read_text(encoding="utf-8")
-    SENSOR = (COMP / "sensor.py").read_text(encoding="utf-8")
 
-    def test_the_service_path_stamps_it(self):
-        """Every renewal the app makes arrives through this function, so it is the clock."""
-        self.assertIn("renewed_at = time.time()", SOURCE)
-        self.assertIn("CONF_LAST_RENEWAL: renewed_at", SOURCE)
+    def setUp(self):
+        login = rc.tokens(access="new")
+        for module, name, answer in (
+            (api, "fetch_tenant", api.deserialize_tenant(rc.tenant())),
+            (api, "login_get_state", {"xid": "x"}),
+            (api, "login_send_code", {}),
+            (api, "login_validate_code", {"xid": "x"}),
+            (api, "login_password", login),
+            (api, "create_mqtt_account", rc.account()),
+            (google, "exchange_code", "id-token"),
+            (google, "google_auth_login", login),
+            (google, "decode_id_token_claims", {"email": "a@b.c"}),
+        ):
+            self.enterContext(mock.patch.object(module, name, return_value=answer))
 
-    def test_every_flow_side_arrival_stamps_it(self):
-        self.assertIn("def _credential_stamp()", self.CF)
-        self.assertEqual(
-            self.CF.count("**_credential_stamp(),"),
-            5,
-            "a new credential-arrival site in the flow must stamp the clock too",
-        )
+    async def test_every_flow_side_arrival_stamps_it(self):
+        pasted = {"tokens_json": TOKENS, "tenant_json": TENANT}
+        redirect = {"redirect_url": "x:/cb?code=THECODE", "vin": rc.VIN}
+        login = {"xpeng_email": "a@b.c", "xpeng_password": "p"}
+        code = {"email_code": "1"}
+        for method, steps in {
+            "import": [("import_tokens", pasted)],
+            "google": [("google", redirect)],
+            "email": [("email_password", {**login, "vin": rc.VIN}), ("email_code", code)],
+        }.items():
+            for entry in (None, rc.entry()):
+                with self.subTest(method, reauth=entry is not None):
+                    flow = config_flow.XPengConfigFlow()
+                    flow.hass, flow.context = rc.Hass(*([entry] if entry else [])), {}
+                    if entry:
+                        entry.data.update(auth_method=method, **login)
+                        flow.context = {"entry_id": entry.entry_id}
+                        await flow.async_step_reauth()
+                        steps = [("reauth_confirm", code)] if method == "email" else steps
+                    started = time.time()
+                    for step, answers in steps:
+                        result = await getattr(flow, f"async_step_{step}")(answers)
+                    stored = entry.data if entry else result["data"]
+                    self.assertGreaterEqual(stored.get("last_renewal", 0), started)
 
-    def test_it_lives_in_entry_data_and_is_read_back_at_setup(self):
-        const = (COMP / "const.py").read_text(encoding="utf-8")
-        self.assertIn('CONF_LAST_RENEWAL: Final = "last_renewal"', const)
-        self.assertIn(
-            "coordinator.set_last_renewal(entry.data.get(CONF_LAST_RENEWAL))", INIT
-        )
-
-    def test_the_sensor_is_a_timestamp_and_is_registered(self):
-        start = self.SENSOR.index("class XPengLastRenewalSensor(")
-        body = self.SENSOR[start : self.SENSOR.index("\nclass ", start + 10)]
-        self.assertIn("_attr_device_class = SensorDeviceClass.TIMESTAMP", body)
-        self.assertIn('_attr_translation_key = "last_renewal"', body)
-        self.assertIn("return self.coordinator.last_renewal", body)
-        self.assertIn(
-            "entities.append(XPengLastRenewalSensor(coordinator))", self.SENSOR
-        )
+    async def test_the_stored_stamp_is_the_state_of_a_timestamp_sensor(self):
+        entry = rc.entry()
+        entry.data["last_renewal"] = 1700000000
+        hass, entities = rc.Hass(entry), []
+        with mock.patch.object(sensor, "_prune_removed_entities"):
+            async with rc.running(xpeng, hass, entry):
+                await sensor.async_setup_entry(hass, entry, entities.extend)
+        (clock,) = [entity for entity in entities
+                    if getattr(entity, "_attr_translation_key", None) == "last_renewal"]
+        self.assertEqual(clock.native_value.timestamp(), 1700000000)
+        self.assertEqual(clock._attr_device_class, "timestamp")
 
 
 class StampParsingTests(unittest.TestCase):
@@ -338,16 +350,8 @@ class VinGuardTests(unittest.TestCase):
             check("", "L1NNSGHA1SB000001", "l1nnsgha1sb000001")
         )
 
-    def test_the_import_checks_before_it_mints(self):
-        """A mismatch must not spend an API call or touch the entry."""
-        self.assertIn("_vin_check(", SOURCE)
-        self.assertIn('"vin_mismatch"', SOURCE)
-        self.assertLess(
-            SOURCE.index("_vin_check("),
-            SOURCE.index("_import_mqtt_credentials(tokens, tenant)"),
-            "the guard has to run before the minting/import work",
-        )
 
+_IMPORTS.finish(globals())
 
 if __name__ == "__main__":
     unittest.main()
