@@ -7,14 +7,10 @@ during import, so **every** install failed to set up - and nothing here noticed,
 because no test imported a platform module at all. ``py_compile`` does not catch it
 either: the file is syntactically perfect.
 
-So there are two checks here, and the first is the one that matters:
+So each platform file is *imported* here, with Home Assistant and the package's own
+dependencies stubbed, which turns any import-time error into a test failure.
 
-1. each platform file is *imported*, with Home Assistant and the package's own
-   dependencies stubbed, which turns any import-time error into a test failure;
-2. every module-level class is defined before anything that names it in a base list,
-   which names the ordering mistake directly instead of leaving it as a traceback.
-
-They are smoke tests, not behaviour tests. Importing a file proves nothing about what
+It is a smoke test, not a behaviour test. Importing a file proves nothing about what
 it does - it proves the file loads, which is the difference between an upgrade and an
 outage.
 
@@ -25,7 +21,6 @@ Run from the repo root:
 
 from __future__ import annotations
 
-import ast
 import importlib.util
 import pathlib
 import re
@@ -171,30 +166,6 @@ class TestPlatformsImport(unittest.TestCase):
                         f"{filename} does not import: {err}. Something is used before "
                         "it is defined - the integration would fail to set up."
                     )
-
-
-class TestDefinitionsComeFirst(unittest.TestCase):
-    """A NameError in a base list is a startup failure, so check the order."""
-
-    def test_no_class_is_declared_before_its_base(self):
-        for filename in PLATFORMS:
-            source = (_component.component_dir() / filename).read_text(encoding="utf-8")
-            tree = ast.parse(source)
-            defined: set[str] = set()
-            for node in tree.body:  # module level, in source order
-                if isinstance(node, ast.ClassDef):
-                    for base in node.bases:
-                        if isinstance(base, ast.Name) and base.id in {
-                            n.name for n in tree.body if isinstance(n, ast.ClassDef)
-                        }:
-                            with self.subTest(platform=filename, cls=node.name, base=base.id):
-                                self.assertIn(
-                                    base.id,
-                                    defined,
-                                    f"{filename}: {node.name} inherits {base.id}, which is "
-                                    "defined later in the file - a NameError at import",
-                                )
-                    defined.add(node.name)
 
 
 if __name__ == "__main__":
