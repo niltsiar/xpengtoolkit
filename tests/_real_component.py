@@ -146,12 +146,24 @@ class _Marker:
         self.key, self.default, self.description = key, default, description or {}
 
 
+class _Required(_Marker):
+    pass
+
+
 class _Schema:
     def __init__(self, fields, extra=None):
-        self.schema = fields
+        self.schema, self.extra = fields, extra
 
     def __call__(self, data):
         """What a step receives: the submitted fields plus the schema defaults."""
+        known = {marker.key for marker in self.schema}
+        if self.extra != "remove_extra" and set(data) - known:
+            raise ValueError(f"not a valid option: {sorted(set(data) - known)}")
+        missing = {marker.key for marker in self.schema if isinstance(marker, _Required)
+                   and marker.default is _Undefined} - set(data)
+        if missing:
+            raise ValueError(f"required key not provided: {sorted(missing)}")
+        data = {key: value for key, value in data.items() if key in known}
         filled = {
             marker.key: marker.default() if callable(marker.default) else marker.default
             for marker in self.schema if marker.default is not _Undefined
@@ -227,7 +239,8 @@ _MODULES = {
         "utcnow": lambda: datetime.now(timezone.utc),
     },
     "voluptuous": {
-        "Schema": _Schema, "Optional": _Marker, "Required": _Marker,
+        "Schema": _Schema, "Optional": _Marker, "Required": _Required,
+        "REMOVE_EXTRA": "remove_extra",
         "Undefined": _Undefined, "All": lambda *args, **kwargs: args[0]},
 }
 
@@ -397,6 +410,25 @@ def form_fields(form):
 def submit(form, answers=None):
     """What Home Assistant hands to the step for this form and these answers."""
     return form["data_schema"](answers or {})
+
+
+def sign_in(case):
+    """Answer every XPENG and Google call of a sign-in while this test runs."""
+    api = importlib.import_module("custom_components.xpeng.xpeng_api")
+    google = importlib.import_module("custom_components.xpeng.google_login")
+    login = tokens(access="new")
+    for module, name, answer in (
+        (api, "fetch_tenant", api.deserialize_tenant(tenant())),
+        (api, "login_get_state", {"xid": "x"}),
+        (api, "login_send_code", {}),
+        (api, "login_validate_code", {"xid": "x"}),
+        (api, "login_password", login),
+        (api, "create_mqtt_account", account()),
+        (google, "exchange_code", "id-token"),
+        (google, "google_auth_login", login),
+        (google, "decode_id_token_claims", {"email": "a@b.c"}),
+    ):
+        case.enterContext(mock.patch.object(module, name, return_value=answer))
 
 
 def tenant(device_id=DEVICE_ID):

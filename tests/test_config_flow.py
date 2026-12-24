@@ -13,8 +13,14 @@ Run from the repo root:
 
 from __future__ import annotations
 
+from _import_isolation import ImportIsolation
+
+_IMPORTS = ImportIsolation()
+
 import asyncio
+import importlib
 import importlib.util
+import json
 import os
 import sys
 import tempfile
@@ -22,10 +28,12 @@ import types
 import pathlib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _component  # noqa: E402
+import _real_component as rc  # noqa: E402
 
 PKG_DIR = _component.component_dir()
 
@@ -631,7 +639,41 @@ def main() -> int:
     return 0
 
 
-class FirstScreenTests(unittest.TestCase):
+xpeng = rc.install()
+api = importlib.import_module("custom_components.xpeng.xpeng_api")
+config_flow = importlib.import_module("custom_components.xpeng.config_flow")
+policy = importlib.import_module("custom_components.xpeng.command_policy")
+repairs = importlib.import_module("custom_components.xpeng.repairs")
+
+PAIR = {"tokens_json": json.dumps(rc.tokens(access="new")),
+        "tenant_json": json.dumps(rc.tenant())}
+REDIRECT = {"redirect_url": "x:/cb?code=THECODE"}
+LOGIN = {"xpeng_email": "a@b.c", "xpeng_password": "p"}
+
+
+class FormCase(unittest.IsolatedAsyncioTestCase):
+    """The real forms and the real schemas, with XPENG and Google answered here."""
+
+    def setUp(self):
+        rc.sign_in(self)
+
+    def flow(self, entry=None):
+        flow = config_flow.XPengConfigFlow()
+        flow.hass = rc.Hass(*([entry] if entry else []))
+        flow.context = {"entry_id": entry.entry_id} if entry else {}
+        return flow
+
+    async def answer(self, flow, form, **answers):
+        """Submit a shown form the way Home Assistant does."""
+        return await getattr(flow, f"async_step_{form['step_id']}")(rc.submit(form, answers))
+
+    def options(self, form, name):
+        """The choices of a dropdown, by value."""
+        selector = form["data_schema"].schema[rc.form_fields(form)[name]]
+        return {option["value"]: option["label"] for option in selector.options}
+
+
+class FirstScreenTests(FormCase):
     """The setup screen must not ask for what it already knows, or for what the
     method it is offering has no use for.
 
@@ -650,70 +692,46 @@ class FirstScreenTests(unittest.TestCase):
       form - which is what these pin.
     """
 
-    CF = (PKG_DIR / "config_flow.py").read_text(encoding="utf-8")
-    RENEW = (_component.ROOT / "xpeng_renew" / "renew_server.py").read_text(
-        encoding="utf-8"
-    )
-
-    def _step_body(self, name: str) -> str:
-        """The source of one step, up to the next `async def`."""
-        start = self.CF.index(f"    async def {name}(")
-        nxt = self.CF.find("\n    async def ", start + 10)
-        return self.CF[start: nxt if nxt != -1 else len(self.CF)]
-
-    def test_the_questions_are_skipped_when_a_pair_is_already_here(self):
-        self.assertIn("def _host_pair_paths(", self.CF)
-        marker = "if user_input is None and _host_pair_paths() is not None:"
-        self.assertIn(marker, self.CF)
-        start = self.CF.index(marker)
-        self.assertIn("async_step_import_tokens()", self.CF[start:start + 200])
-
-    def test_the_first_screen_asks_only_the_sign_in_method(self):
+    async def test_the_first_screen_asks_only_the_sign_in_method(self):
         """A VIN box above a dropdown whose default method does not need one
         reads as required - which is how it was reported."""
-        body = self._step_body("async_step_user")
-        self.assertIn("CONF_AUTH_METHOD", body)
-        self.assertNotIn("CONF_VIN", body)
+        form = await self.flow().async_step_user()
+        self.assertEqual(set(rc.form_fields(form)), {"auth_method"})
+        methods = self.options(form, "auth_method")
+        for method in ("google", "email"):
+            self.assertIn("usually blocked by the slider captcha", methods[method])
+        self.assertNotIn("captcha", methods["import"])
 
-    def test_the_renewal_apps_post_to_that_screen_is_tolerated(self):
-        """It answers whichever step the flow opened on, VIN included.
+    async def test_a_pair_that_names_its_car_needs_no_vin(self):
+        flow = self.flow()
+        created = await self.answer(flow, await flow.async_step_import_tokens(), **PAIR)
+        self.assertEqual(created["data"]["vin"], rc.VIN)
 
-        The app sends ``{"vin": ..., "auth_method": "import"}`` to `user`, which
-        no longer has a VIN field. PREVENT_EXTRA would refuse the key and leave a
-        fresh, app-driven install half-created - the 0.4.16 failure. So the step
-        drops unknown keys instead, and this pins both halves of that contract.
-        """
-        body = self._step_body("async_step_user")
-        self.assertIn("extra=vol.REMOVE_EXTRA", body)
-        self.assertIn('{"vin": vin, "auth_method": "import"}', self.RENEW)
-
-    def test_the_import_form_leaves_the_vin_optional(self):
-        """A pasted or imported pair carries its own VIN; asking for it there
-        would be a question the flow can already answer."""
-        body = self._step_body("async_step_import_tokens")
-        self.assertIn("vol.Optional(CONF_VIN, default=self._vin): str", body)
-
-    def test_a_vin_is_still_demanded_where_it_is_actually_needed(self):
+    async def test_a_sign_in_demands_a_vin_before_any_request(self):
         """Signing in has no pair to read one from, so those routes ask."""
-        self.assertIn('def _vin_fields(current: str = "") -> dict[Any, Any]:', self.CF)
-        self.assertIn("vol.Required(CONF_VIN): str", self.CF)
-        for step in ("async_step_google", "async_step_email_password"):
-            body = self._step_body(step)
-            self.assertIn("_vin_fields(self._vin)", body)
-            self.assertIn('errors[CONF_VIN] = "required"', body)
-            self.assertIn("_take_vin(user_input)", body)
+        for step, answers in (("google", REDIRECT), ("email_password", LOGIN)):
+            with self.subTest(step):
+                flow = self.flow()
+                form = await getattr(flow, f"async_step_{step}")()
+                with self.assertRaisesRegex(ValueError, "required key.*vin"):
+                    rc.submit(form, answers)
+                refused = await self.answer(flow, form, **answers, vin=" ")
+                self.assertEqual(refused["errors"], {"vin": "required"})
+                api.fetch_tenant.assert_not_called()
+                accepted = await self.answer(flow, refused, **answers, vin=rc.VIN.lower())
+                self.assertEqual(accepted.get("errors", {}), {})
+                self.assertEqual(flow._vin, rc.VIN)
+                api.fetch_tenant.reset_mock()
 
-    def test_a_known_vin_is_never_re_asked_as_required(self):
+    async def test_a_known_vin_is_never_re_asked_as_required(self):
         """A reauth carries its entry's VIN, so its form pre-fills and accepts it."""
-        self.assertIn("vol.Optional(CONF_VIN, default=current): str", self.CF)
-
-    def test_the_dropdown_says_which_methods_cannot_complete(self):
-        self.assertIn("usually blocked by the slider captcha", self.CF)
-
-    def test_the_import_form_offers_the_pair_that_is_already_there(self):
-        """Fallback for anyone who follows the older instructions anyway."""
-        self.assertIn("default=default_tokens_path", self.CF)
-        self.assertIn("default=default_tenant_path", self.CF)
+        entry = rc.entry()
+        entry.data["auth_method"] = "google"
+        flow = self.flow(entry)
+        form = await flow.async_step_reauth()
+        self.assertEqual(rc.submit(form, REDIRECT)["vin"], rc.VIN)
+        self.assertEqual(
+            (await self.answer(flow, form, **REDIRECT))["reason"], "reauth_successful")
 
 
 class PairDiscoveryTests(unittest.TestCase):
@@ -724,56 +742,34 @@ class PairDiscoveryTests(unittest.TestCase):
     used. The flow only looked in the first, so on 2026-10-13 an install whose
     download had been removed and re-added - which empties the component
     directory HACS manages - was handed a form asking for a pair, with blank
-    path boxes and nothing saying a search had even happened. Source pins,
-    because the failure was a search that never ran.
+    path boxes and nothing saying a search had even happened.
     """
 
-    CF = (PKG_DIR / "config_flow.py").read_text(encoding="utf-8")
-    TOOL = (_component.ROOT / "tools" / "onboard_email_login.py").read_text(
-        encoding="utf-8"
-    )
-    STRINGS = (PKG_DIR / "strings.json").read_text(encoding="utf-8")
-    EN = (PKG_DIR / "translations" / "en.json").read_text(encoding="utf-8")
+    def found(self, *directories, entry=None):
+        """The pair that the search returns when these directories hold one."""
+        files = {os.path.join(directory, name) for directory in directories
+                 for name in ("xpeng_tokens.json", "xpeng_tenant.json")}
+        with mock.patch.object(config_flow.os.path, "isfile", files.__contains__):
+            pair = config_flow._host_pair_paths(entry)
+        return pair and os.path.dirname(pair[0])
 
     def test_the_search_covers_both_directories_this_project_writes_to(self):
-        start = self.CF.index("_PAIR_SEARCH_DIRS: Final = (")
-        block = self.CF[start:self.CF.index("\n)", start)]
-        self.assertIn("_DEFAULT_PAIR_DIR", block)
-        self.assertIn("os.path.dirname(os.path.abspath(__file__))", block)
+        for directory in ("/config/xpeng-secrets", str(PKG_DIR)):
+            self.assertEqual(self.found(directory), directory)
+        self.assertIsNone(self.found("/elsewhere"))
 
     def test_a_legacy_entry_is_asked_for_its_own_paths_first(self):
-        self.assertIn("def _pair_from_entry_options(", self.CF)
-        start = self.CF.index("def _pair_from_entry_options(")
-        body = self.CF[start:start + 900]
-        self.assertIn("CONF_TOKEN_FILE", body)
-        self.assertIn("CONF_TENANT_FILE", body)
-        # ...and the search falls back to the directories only after that
-        search = self.CF.index("def _host_pair_paths(")
-        self.assertLess(search, self.CF.index("for directory in _PAIR_SEARCH_DIRS:"))
+        entry = rc.entry(token_file="/own/xpeng_tokens.json",
+                         tenant_file="/own/xpeng_tenant.json")
+        self.assertEqual(self.found("/config/xpeng-secrets", "/own", entry=entry), "/own")
+        self.assertEqual(
+            self.found("/config/xpeng-secrets", entry=entry), "/config/xpeng-secrets")
 
-    def test_the_form_says_where_it_looked(self):
+    def test_the_form_text_has_a_place_for_where_it_looked(self):
         """Blank boxes with no explanation are what made this look like a bug."""
-        self.assertIn("def _pair_search_note(", self.CF)
-        self.assertIn('description_placeholders={\n                "pair_search"', self.CF)
-        for name, text in (("strings.json", self.STRINGS), ("en.json", self.EN)):
+        for name in ("strings.json", "translations/en.json"):
             with self.subTest(name):
-                self.assertIn("{pair_search}", text)
-
-    def test_the_tool_does_not_default_credentials_into_the_hacs_copy(self):
-        self.assertIn('_LIVE_COMPONENT: Final = Path("/config/custom_components/xpeng")', self.TOOL)
-        self.assertIn('_DURABLE_PAIR_DIR: Final = Path("/config/xpeng-secrets")', self.TOOL)
-        self.assertIn("def _save_dir(", self.TOOL)
-        self.assertIn('"--out-dir"', self.TOOL)
-        # the old unconditional write into the component is what has to be gone
-        self.assertNotIn('(COMP / "xpeng_tokens.json").write_text', self.TOOL)
-        self.assertNotIn("os.chmod(COMP /", self.TOOL)
-
-    def test_the_vendored_copy_carries_the_same_change(self):
-        """The renewal app runs the copy, so a stale one would write into its image."""
-        vendor = _component.ROOT / "xpeng_renew" / "vendor" / "tools" / "onboard_email_login.py"
-        if not vendor.is_file():
-            self.skipTest("renewal app not in this checkout")
-        self.assertIn("def _save_dir(", vendor.read_text(encoding="utf-8"))
+                self.assertIn("{pair_search}", (PKG_DIR / name).read_text(encoding="utf-8"))
 
     def test_the_docs_name_the_durable_directory(self):
         readme = (_component.ROOT / "tools" / "README.md").read_text(encoding="utf-8")
@@ -781,8 +777,7 @@ class PairDiscoveryTests(unittest.TestCase):
         self.assertIn("HACS", readme)
 
 
-
-class CommandPermissionStepTests(unittest.TestCase):
+class CommandPermissionStepTests(FormCase):
     """The permission question must not become a new mandatory flow step.
 
     The renewal app creates the entry by POSTing to ``import_tokens`` and
@@ -791,104 +786,51 @@ class CommandPermissionStepTests(unittest.TestCase):
     the 0.4.16 failure this project already paid for once.
     """
 
-    CF = (PKG_DIR / "config_flow.py").read_text(encoding="utf-8")
     RENEW = _component.ROOT / "xpeng_renew" / "renew_server.py"
 
-    def test_the_question_is_optional_fields_not_a_step(self):
-        self.assertNotIn("async_step_command_mode", self.CF)
-        self.assertIn("def _command_policy_fields(", self.CF)
-        self.assertIn("def _command_policy_from(", self.CF)
-
-    def test_the_answers_are_applied_on_a_reauth_too(self):
-        """The bug this fixes: reauth accepted the answer and discarded it."""
-        self.assertIn("_submitted_option_writes(form)", self.CF)
-        self.assertIn("def _submitted_option_writes(", self.CF)
-        # create keeps the new-install defaults; update only writes what was sent
-        self.assertIn("def _setup_option_writes(", self.CF)
-        start = self.CF.index("def _submitted_option_writes(")
-        body = self.CF[start:start + 700]
-        self.assertIn("if CONF_COMMAND_MODE in user_input", body)
-
-    def test_every_route_that_creates_an_entry_asks_it(self):
-        # import_tokens, email_code and google - one call each, through the flow
-        # method so a reauth can pre-fill the entry's own answers.
-        self.assertEqual(self.CF.count("**self._policy_fields(),"), 3)
-        self.assertEqual(self.CF.count("**self._capacity_field(),"), 3)
-
-    def test_a_reauth_prefills_from_the_entry_not_the_new_install_default(self):
-        """Otherwise submitting a reauth form untouched would narrow the install."""
-        self.assertIn("def _policy_fields(self)", self.CF)
-        self.assertIn("def _entry(self)", self.CF)
-        start = self.CF.index("def _policy_fields(self)")
-        body = self.CF[start:start + 300]
-        self.assertIn("CommandPolicy.from_options", body)
-        self.assertIn("_entry()", body)
-
-    def test_an_unanswered_question_means_the_new_entry_default(self):
-        """A new entry gets Safe Plus; an entry with no policy keeps Full access."""
-        start = self.CF.index("def _command_policy_from(")
-        body = self.CF[start:start + 400]
-        self.assertIn("DEFAULT_COMMAND_MODE", body)
-        self.assertIn("CommandPolicy.from_preset(", body)
-        const = (PKG_DIR / "const.py").read_text()
-        defaults = const[const.index("# Defaults"):const.index("# MQTT topics")]
-        self.assertIn('DEFAULT_COMMAND_MODE: Final = "safe_plus"', defaults)
-
-    def test_the_app_can_answer_it(self):
-        """The app that creates the entry must be able to set the mode too."""
+    def renewal_app(self, folder):
+        """The renewal app with a fresh pair on disk, wired to one real flow."""
         if not self.RENEW.is_file():
             self.skipTest("renewal app not in this checkout")
-        source = self.RENEW.read_text(encoding="utf-8")
-        self.assertIn('"command_mode": COMMAND_MODE', source)
-        config = (_component.ROOT / "xpeng_renew" / "config.yaml").read_text()
+        spec = importlib.util.spec_from_file_location("renew_server_flow", self.RENEW)
+        app = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(app)
+        app._log = lambda message: None
+        for name, text in (("tokens", PAIR["tokens_json"]), ("tenant", PAIR["tenant_json"])):
+            Path(folder, f"xpeng_{name}.json").write_text(text, encoding="utf-8")
+        loop, flow, steps = asyncio.get_running_loop(), self.flow(), []
+
+        async def step(payload):
+            if not steps:
+                steps.append(await flow.async_step_user())
+            else:
+                steps.append(await self.answer(flow, steps[-1], **payload))
+            return 200, {**steps[-1], "flow_id": "f"}
+
+        app._core_json = lambda path, payload=None, method="POST": (
+            asyncio.run_coroutine_threadsafe(step(payload), loop).result(10))
+        return app, steps
+
+    async def test_the_app_creates_the_entry_whichever_step_the_flow_opens_on(self):
+        """It answers the step it gets, VIN included, and sets the mode it was given."""
+        for opens_on in ("user", "import_tokens"):
+            with self.subTest(opens_on), tempfile.TemporaryDirectory() as folder:
+                searched = (folder,) if opens_on == "import_tokens" else ()
+                app, steps = self.renewal_app(folder)
+                app.COMMAND_MODE, app.ALLOW_WAKE = "read_only", False
+                with mock.patch.object(config_flow, "_PAIR_SEARCH_DIRS", searched):
+                    done = await asyncio.to_thread(app._bootstrap_entry, folder)
+                self.assertEqual(done, (True, rc.VIN))
+                self.assertEqual(steps[0]["step_id"], opens_on)
+                stored = policy.CommandPolicy.from_options(steps[-1]["options"])
+                self.assertEqual((stored.mode, stored.allow_wake), ("read_only", False))
+
+    def test_the_app_option_offers_the_modes_of_the_form(self):
+        config = (self.RENEW.parent / "config.yaml").read_text(encoding="utf-8")
         self.assertIn("command_mode: list(read_only|safe|safe_plus|charging|full)", config)
         self.assertIn("command_mode: safe_plus", config)
 
-    def test_the_repairs_card_asks_the_same_questions(self):
-        """The documented recovery path is a form too, and it must apply them."""
-        repairs = (PKG_DIR / "repairs.py").read_text(encoding="utf-8")
-        self.assertIn("_command_policy_fields(", repairs)
-        self.assertIn("_capacity_fields(", repairs)
-        # pre-filled from the entry, and able to write the answer back
-        self.assertIn("CommandPolicy.from_options(entry.options)", repairs)
-        self.assertIn("_submitted_option_writes(user_input)", repairs)
-
-    def test_the_options_flow_offers_a_matrix_for_a_custom_mode(self):
-        self.assertIn("async def async_step_groups(", self.CF)
-        self.assertIn("for group in ALL_GROUPS:", self.CF)
-        self.assertIn("_permission_options()", self.CF)
-
-
-class NotificationIntervalOptionTests(unittest.TestCase):
-    """The Message Centre poll interval is the only lever on notification delay.
-
-    Notifications are REST-only - XPENG does not push them - so a notification cannot
-    arrive sooner than the interval, which used to be a bare constant.
-    """
-
-    CONST = (PKG_DIR / "const.py").read_text(encoding="utf-8")
-    INIT = (PKG_DIR / "__init__.py").read_text(encoding="utf-8")
-    CF = (PKG_DIR / "config_flow.py").read_text(encoding="utf-8")
-
-    def test_the_option_exists_with_a_floor(self):
-        self.assertIn('CONF_NOTIFICATION_POLL_INTERVAL: Final = "notification_poll_interval"', self.CONST)
-        self.assertIn("DEFAULT_NOTIFICATION_POLL_INTERVAL: Final = 300", self.CONST)
-        self.assertIn("MIN_NOTIFICATION_POLL_INTERVAL: Final = 60", self.CONST)
-
-    def test_the_timer_uses_the_option_not_the_constant(self):
-        self.assertIn("timedelta(seconds=notification_poll_interval)", self.INIT)
-        self.assertNotIn("timedelta(seconds=NOTIFICATION_POLL_INTERVAL)", self.INIT)
-        self.assertIn("MIN_NOTIFICATION_POLL_INTERVAL,", self.INIT)
-
-    def test_the_form_exposes_it(self):
-        self.assertIn("CONF_NOTIFICATION_POLL_INTERVAL,", self.CF)
-        self.assertIn("min=60, max=3600", self.CF)
-
-
-class ImportStepToleranceTests(unittest.TestCase):
-    """A client's wrong assumption must not leave a fresh install half-done."""
-
-    def test_the_import_step_drops_unknown_keys_instead_of_refusing_them(self):
+    async def test_the_import_step_drops_unknown_keys_instead_of_refusing_them(self):
         """Measured on a fresh install: 0.4.16 + renewal app 0.1.14.
 
         Since 0.4.13 the flow opens on `import_tokens` when a pair is already on disk,
@@ -898,21 +840,99 @@ class ImportStepToleranceTests(unittest.TestCase):
             400 {"errors":{"base":["not a valid option at 'auth_method'"]}}
 
         - so the pair was written, the entry was not created, and the install had
-        credentials on disk and no entities. `REMOVE_EXTRA` accepts and drops unknown
-        keys, which is the tolerant half of the fix: the app now asks which step it
-        landed on, and an install that updates the integration before the app still
-        finishes.
+        credentials on disk and no entities. The app now asks which step it landed on,
+        and an install that updates the integration before the app still finishes.
         """
-        source = pathlib.Path(
-            _component.module_path("config_flow.py")
-        ).read_text(encoding="utf-8")
-        start = source.index('step_id="import_tokens"')
-        block = source[start:source.index("errors=errors", start)]
-        self.assertIn("extra=vol.REMOVE_EXTRA", block)
-        # the measured failure is recorded where the tolerance is, so nobody removes it
-        # as noise
-        self.assertIn("not a valid option at 'auth_method'", block)
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(config_flow, "_PAIR_SEARCH_DIRS", (folder,)):
+            self.renewal_app(folder)
+            flow = self.flow()
+            created = await self.answer(
+                flow, await flow.async_step_user(), vin=rc.VIN, auth_method="import")
+        self.assertEqual(created["type"], "create_entry")
 
+    async def test_every_route_that_creates_an_entry_applies_the_answers(self):
+        chosen = {"command_mode": "read_only", "allow_wake": False, "usable_battery_kwh": 65.3}
+        for step, answers in (("import_tokens", PAIR), ("google", {**REDIRECT, "vin": rc.VIN}),
+                              ("email_password", {**LOGIN, "vin": rc.VIN})):
+            with self.subTest(step):
+                flow = self.flow()
+                form = await getattr(flow, f"async_step_{step}")()
+                if step == "email_password":
+                    form, answers = await self.answer(flow, form, **answers), {"email_code": "1"}
+                created = await self.answer(flow, form, **answers, **chosen)
+                self.assertEqual({key: created["options"][key] for key in chosen}, chosen)
+                self.assertEqual(created["options"]["charging"], "disabled")
+
+    async def test_a_reauth_and_a_repair_show_and_apply_the_answers(self):
+        """The bug this fixes: reauth accepted the answer and discarded it."""
+        stored = {**policy.CommandPolicy.from_preset("read_only", allow_wake=False).to_options(),
+                  "usable_battery_kwh": 65.3}
+        chosen = {**policy.CommandPolicy.from_preset("safe").to_options(),
+                  "usable_battery_kwh": 80.8}
+        answered = {"command_mode": "safe", "allow_wake": True, "usable_battery_kwh": 80.8}
+        for method, answers in (("import", PAIR), ("google", REDIRECT), ("repair", PAIR)):
+            for changes, expected in (({}, stored), (answered, chosen)):
+                with self.subTest(method, changes=changes):
+                    entry = rc.entry(**stored)
+                    if method == "repair":
+                        flow = repairs.ReauthRequiredRepairFlow()
+                        flow.hass, flow.data = rc.Hass(entry), {"entry_id": entry.entry_id}
+                        form = await flow.async_step_init()
+                    else:
+                        entry.data["auth_method"] = method
+                        flow = self.flow(entry)
+                        form = await flow.async_step_reauth()
+                    await self.answer(flow, form, **answers, **changes)
+                    self.assertEqual(entry.data["login_tokens"]["accessToken"], "new")
+                    self.assertEqual({key: entry.options[key] for key in expected}, expected)
+
+    async def test_the_options_flow_offers_a_matrix_for_a_custom_mode(self):
+        flow = config_flow.XPengOptionsFlow()
+        flow.config_entry = rc.entry(command_mode="full")
+        form = await self.answer(
+            flow, await flow.async_step_init(), command_mode="custom", scan_interval=77)
+        self.assertEqual(list(rc.form_fields(form)), list(policy.ALL_GROUPS))
+        for group in policy.ALL_GROUPS:
+            self.assertEqual(set(self.options(form, group)), set(policy.ALL_PERMISSIONS))
+        saved = (await self.answer(flow, form, access="disabled"))["data"]
+        self.assertEqual(saved["scan_interval"], 77)
+        self.assertEqual({group: saved[group] for group in policy.ALL_GROUPS},
+                         {**policy.PRESETS["full"], "access": "disabled"})
+
+
+class NotificationIntervalOptionTests(FormCase):
+    """The Message Centre poll interval is the only lever on notification delay.
+
+    Notifications are REST-only - XPENG does not push them - so a notification cannot
+    arrive sooner than the interval, which used to be a bare constant.
+    """
+
+    async def test_the_poll_runs_at_the_option_and_never_faster_than_a_minute(self):
+        self.enterContext(mock.patch.object(
+            api, "get_authenticated_data", return_value=None))
+        for options, seconds in (({}, 300), ({"notification_poll_interval": 900}, 900),
+                                 ({"notification_poll_interval": 5}, 60)):
+            entry = rc.entry(**options)
+            with self.subTest(options), \
+                    mock.patch.object(xpeng, "async_track_time_interval") as timers:
+                async with rc.running(xpeng, rc.Hass(entry), entry):
+                    pass
+                self.assertEqual([call.args[2].total_seconds() for call in timers.call_args_list
+                                  if call.args[1].__name__ == "_poll_notifications"], [seconds])
+
+    async def test_the_form_exposes_it(self):
+        flow = config_flow.XPengOptionsFlow()
+        flow.config_entry = rc.entry(notification_poll_interval=900)
+        with mock.patch.object(config_flow.vol, "All", lambda *checks: checks), \
+                mock.patch.object(config_flow.vol, "Range", dict):
+            form = await flow.async_step_init()
+        field = rc.form_fields(form)["notification_poll_interval"]
+        self.assertEqual(field.default, 900)
+        self.assertEqual(form["data_schema"].schema[field], (int, {"min": 60, "max": 3600}))
+
+
+_IMPORTS.finish(globals())
 
 if __name__ == "__main__":
     # Run BOTH halves. main() walks the flow end to end; the TestCase classes

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""How the onboarding tool ends a login, and what its browser gets to see.
+"""How the onboarding tool ends a login, what it saves, and what its browser gets to see.
 
 ``main()`` runs here with a fake XPENG API, a fake slider solver and a fake ``node``
-that records its environment.
+that records its environment and its scripts.
 """
 
 from __future__ import annotations
@@ -24,10 +24,12 @@ from unittest import mock
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CAPTCHA, WRONG_PASSWORD, STALE_SESSION = 12040106, 12001297, 12051102
 EXIT_REFUSED = 3
+VIN = "L1NNSGHA3SB123456"
 
 FAKE_NODE = """#!/bin/sh
 env > "%s"
-echo '{"ok": true, "token": "guardian"}'
+basename "$1" >> "%s"
+echo '{"ok": true, "token": "guardian", "validate": "v", "captchaId": "c"}'
 """
 
 
@@ -53,12 +55,17 @@ class ToolCase(unittest.TestCase):
         self.folder = pathlib.Path(folder.name)
         self.device_file = self.folder / "device_id.txt"
         self.node_env = self.folder / "node.env"
+        self.node_scripts = self.folder / "node.scripts"
         node = self.folder / "node"
-        node.write_text(FAKE_NODE % self.node_env)
+        node.write_text(FAKE_NODE % (self.node_env, self.node_scripts))
         node.chmod(0o755)
         self.logins = 0
+        self.vehicles = mock.Mock(return_value=[{"vin": VIN}])
+        self.solver = mock.Mock(
+            return_value={"ok": True, "validate": "v", "captchaId": "c"})
 
-    def run_tool(self, first, second=None, *extra):
+    def run_tool(self, first, second=None, *extra, solver=("--captcha-solver", "http://solver"),
+                 **environ):
         """The exit code after XPENG answers the two password logins this way."""
 
         def answer(code):
@@ -70,6 +77,8 @@ class ToolCase(unittest.TestCase):
 
         def second_login(*_args, **_kwargs):
             self.logins += 1
+            if second == 200:
+                return {"accessToken": "access", "uid": 1}
             raise ValueError(real_api.describe_login_failure(answer(second)["body_json"]))
 
         api = types.SimpleNamespace(
@@ -86,12 +95,14 @@ class ToolCase(unittest.TestCase):
             _extract_xid=lambda response: "",
             _login_signed_step=first_login,
             login_password=second_login,
+            get_vehicles=self.vehicles,
+            save_tenant_cache=lambda path, tenant: pathlib.Path(path).write_text("{}"),
         )
         modules = {
             "xpeng_api": api, "guardian": types.SimpleNamespace(DEFAULT_APP_ID="app"),
         }
         argv = [
-            "tool", "--email", "a@b.c", "--save", "--captcha-solver", "http://solver",
+            "tool", "--email", "a@b.c", "--save", *solver,
             "--out-dir", str(self.folder), "--device-id-out", str(self.device_file),
             *extra,
         ]
@@ -99,11 +110,11 @@ class ToolCase(unittest.TestCase):
             "PATH": "%s:%s" % (self.folder, os.environ["PATH"]),
             "XPENG_PASSWORD": "account-password",
             "XPENG_CAPTCHA_SOLVER_TOKEN": "solver-secret",
+            **environ,
         }
-        solved = {"ok": True, "validate": "v", "captchaId": "c"}
         with (
             mock.patch.object(tool, "load", lambda name, path: modules[name]),
-            mock.patch.object(tool, "solve_via_service", return_value=solved),
+            mock.patch.object(tool, "solve_via_service", self.solver),
             mock.patch.object(sys, "argv", argv),
             mock.patch.dict(os.environ, environ),
             contextlib.redirect_stdout(io.StringIO()),
@@ -122,6 +133,70 @@ class TestRefusedLogin(ToolCase):
     def test_captcha_and_stale_session_codes_are_ordinary_failures(self):
         for code in (CAPTCHA, STALE_SESSION):
             self.assertEqual(self.run_tool(CAPTCHA, code), 1)
+
+
+class TestSlider(ToolCase):
+    """The hosted solver replaces the slider browser, and nothing else."""
+
+    def scripts(self):
+        return self.node_scripts.read_text().split()
+
+    def test_the_solver_from_the_flag_or_the_environment_needs_no_slider_browser(self):
+        for given in (
+            {"solver": ("--captcha-solver", "http://solver")},
+            {"solver": (), "XPENG_CAPTCHA_SOLVER": "http://solver"},
+        ):
+            with self.subTest(given):
+                self.node_scripts.write_text("")
+                self.assertEqual(self.run_tool(CAPTCHA, 200, **given), 0)
+                self.solver.assert_called_with("http://solver", "solver-secret")
+                self.assertEqual(self.scripts(), ["guardian_token.mjs"])
+
+    def test_without_a_solver_the_slider_browser_runs_first(self):
+        self.assertEqual(self.run_tool(CAPTCHA, 200, solver=()), 0)
+        self.solver.assert_not_called()
+        self.assertEqual(self.scripts(), ["solve_captcha.mjs", "guardian_token.mjs"])
+
+    def test_a_solver_run_requires_only_the_guardian_helper(self):
+        helpers = self.folder / "helpers"
+        helpers.mkdir()
+        self.assertEqual(self.run_tool(CAPTCHA, 200, "--tools-dir", str(helpers)), 1)
+        self.solver.assert_not_called()
+        (helpers / "guardian_token.mjs").touch()
+        self.assertEqual(self.run_tool(CAPTCHA, 200, "--tools-dir", str(helpers)), 0)
+
+
+class TestSavedPair(ToolCase):
+    def saved(self, folder):
+        self.assertTrue((folder / "xpeng_tenant.json").is_file())
+        return json.loads((folder / "xpeng_tokens.json").read_text())["json"]
+
+    def test_the_tokens_carry_the_account_and_the_car(self):
+        self.assertEqual(self.run_tool(CAPTCHA, 200), 0)
+        saved = self.saved(self.folder)
+        self.assertEqual((saved["account_email"], saved["vin"]), ("a@b.c", VIN))
+
+    def test_a_good_login_is_saved_without_a_vehicle_list(self):
+        self.vehicles.side_effect = ConnectionError("no answer")
+        self.assertEqual(self.run_tool(CAPTCHA, 200), 0)
+        saved = self.saved(self.folder)
+        self.assertEqual(saved["accessToken"], "access")
+        self.assertNotIn("vin", saved)
+
+    def test_the_pair_never_goes_into_the_copy_that_hacs_replaces(self):
+        with mock.patch.object(tool, "COMP", pathlib.Path("/config/custom_components/xpeng")):
+            self.assertEqual(tool._save_dir("")[0], pathlib.Path("/config/xpeng-secrets"))
+            self.assertEqual(tool._save_dir("/chosen")[0], pathlib.Path("/chosen"))
+        component, durable = self.folder / "component", self.folder / "durable"
+        component.mkdir()
+        files = {"xpeng_api.py", "guardian.py", "const.py", "xpeng_errors.py"}
+        for name in files:
+            (component / name).touch()
+        with mock.patch.multiple(
+                tool, COMP=component, _LIVE_COMPONENT=component, _DURABLE_PAIR_DIR=durable):
+            self.assertEqual(self.run_tool(CAPTCHA, 200, "--out-dir", ""), 0)
+        self.saved(durable)
+        self.assertEqual({path.name for path in component.iterdir()}, files)
 
 
 class TestDeviceId(ToolCase):

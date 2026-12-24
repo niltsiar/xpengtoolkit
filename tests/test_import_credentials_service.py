@@ -26,7 +26,6 @@ SOURCE = (COMP / "credential_import.py").read_text(encoding="utf-8")
 xpeng = rc.install()
 api = importlib.import_module("custom_components.xpeng.xpeng_api")
 config_flow = importlib.import_module("custom_components.xpeng.config_flow")
-google = importlib.import_module("custom_components.xpeng.google_login")
 sensor = importlib.import_module("custom_components.xpeng.sensor")
 
 TOKENS = json.dumps(rc.tokens(access="imported"))
@@ -196,19 +195,7 @@ class LastRenewalClockTests(unittest.IsolatedAsyncioTestCase):
     COORD = (COMP / "coordinator.py").read_text(encoding="utf-8")
 
     def setUp(self):
-        login = rc.tokens(access="new")
-        for module, name, answer in (
-            (api, "fetch_tenant", api.deserialize_tenant(rc.tenant())),
-            (api, "login_get_state", {"xid": "x"}),
-            (api, "login_send_code", {}),
-            (api, "login_validate_code", {"xid": "x"}),
-            (api, "login_password", login),
-            (api, "create_mqtt_account", rc.account()),
-            (google, "exchange_code", "id-token"),
-            (google, "google_auth_login", login),
-            (google, "decode_id_token_claims", {"email": "a@b.c"}),
-        ):
-            self.enterContext(mock.patch.object(module, name, return_value=answer))
+        rc.sign_in(self)
 
     async def test_every_flow_side_arrival_stamps_it(self):
         pasted = {"tokens_json": TOKENS, "tenant_json": TENANT}

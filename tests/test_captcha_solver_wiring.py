@@ -1,14 +1,14 @@
 """The hosted solver path: one HTTP call, no browser, same contract.
 
 `--captcha-solver` is what makes onboarding unattended, so the request shape
-(path, auth header, timeout) and the fallback ordering are both worth pinning.
+(path, auth header, timeout) is worth pinning. test_renew_login_tool.py runs the
+whole tool and pins when the browser still opens.
 """
 from __future__ import annotations
 
 import importlib.util
 import json
 import pathlib
-import re
 import sys
 import threading
 import unittest
@@ -16,7 +16,6 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 TOOL = REPO / "tools" / "onboard_email_login.py"
-SOURCE = TOOL.read_text(encoding="utf-8")
 
 try:
     _spec = importlib.util.spec_from_file_location("onboard_email_login", TOOL)
@@ -104,34 +103,6 @@ class SolverServiceTests(unittest.TestCase):
         result = tool.solve_via_service("http://127.0.0.1:1", timeout=2)
         self.assertFalse(result["ok"])
         self.assertIn("error", result)
-
-
-class SolverWiringTests(unittest.TestCase):
-    """Text-level checks: the parser lives inside main(), so it is not importable."""
-
-    def test_the_flag_and_env_var_exist(self):
-        self.assertIn('"--captcha-solver"', SOURCE)
-        self.assertIn("XPENG_CAPTCHA_SOLVER", SOURCE)
-        self.assertIn("XPENG_CAPTCHA_SOLVER_TOKEN", SOURCE)
-
-    def test_the_browser_is_only_the_fallback(self):
-        self.assertIn("if args.captcha_solver:", SOURCE)
-        self.assertLess(
-            SOURCE.index("if args.captcha_solver:"),
-            SOURCE.index('cmd = ["node", str(solve_js)'),
-            "the local browser drag must sit in the else branch, not before it",
-        )
-
-    def test_the_service_path_still_requires_the_guardian_helper(self):
-        branch = SOURCE[SOURCE.index("if args.captcha_solver:"):]
-        branch = branch[: branch.index("else:")]
-        self.assertIn("guardian_js", branch)
-
-    def test_no_browser_helper_is_required_when_the_solver_is_used(self):
-        branch = SOURCE[SOURCE.index("if args.captcha_solver:"):]
-        branch = branch[: branch.index("else:")]
-        self.assertNotIn("solve_captcha.mjs", branch)
-        self.assertNotIn("run_json", branch)
 
 
 if __name__ == "__main__":
