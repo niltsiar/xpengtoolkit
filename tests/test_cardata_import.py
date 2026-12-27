@@ -591,6 +591,109 @@ class WatcherTest(unittest.TestCase):
                 runner.stop()
 
 
+class InterruptedImportTest(unittest.TestCase):
+    """A dated export whose archive part stops after its first rows are stored."""
+
+    NAME = "2026-11-30-1418-47b04a03.zip"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+
+    def _folder(self, name):
+        """A new store and watched folder, with a month of 30 drives in it."""
+        root = f"{self.tmp}/{name}"
+        os.makedirs(f"{root}/in")
+        power, operation = io.StringIO(), io.StringIO()
+        power_rows, operation_rows = csv.writer(power), csv.writer(operation)
+        power_rows.writerow(POWER_HEADER)
+        operation_rows.writerow(OPERATION_HEADER)
+        for day in range(30):
+            for offset in range(0, 1200, 10):
+                ts = START + day * 86400 + offset
+                power_rows.writerow([ts, VIN, "F30", 400, 15, 0.0, 50, 25, 24, 250])
+                operation_rows.writerow([ts, VIN, 50, 1000 + day * 20 + offset / 72,
+                                         1, 1.5, -0.8, 30])
+            for minute in range(60, 120):  # parked, only for the archive
+                power_rows.writerow([START + day * 86400 + minute * 60, VIN, "F30",
+                                     400, 0, 0.0, 50, 25, 24, 250])
+        path = f"{root}/in/{self.NAME}"
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("export_20261130_driving_power_energy_di.csv", power.getvalue())
+            archive.writestr("export_20261130_driving_operation_di.csv", operation.getvalue())
+        return root, path
+
+    def _scan(self, root):
+        """What one start of Home Assistant does with the folder."""
+        runner = importer.CardataImporter(
+            store_path=f"{root}/cardata.db", vin=VIN, directory=f"{root}/in", tz=timezone.utc
+        )
+        runner._queue_next()
+        if not runner._queue.empty():
+            runner._process(runner._queue.get())
+        return runner
+
+    def _content(self, root):
+        with store.opened(f"{root}/cardata.db") as conn:
+            return {
+                "archive": store.export_sample_count(conn, VIN),
+                "days": conn.execute("SELECT COUNT(*) FROM daily").fetchone()[0],
+                "history": [(row["filename"], row["error"])
+                            for row in store.imports_recent(conn)],
+            }
+
+    def _stop_in_the_archive(self, root, error):
+        real, calls = store.insert_export_samples, []
+
+        def insert(conn, rows):
+            calls.append(rows)
+            if len(calls) == 2:
+                raise error
+            return real(conn, rows)
+
+        with mock.patch.object(store, "insert_export_samples", insert):
+            return self._scan(root)
+
+    def test_it_is_imported_again_after_a_restart(self):
+        whole, _ = self._folder("whole")
+        self._scan(whole)
+        root, path = self._folder("stopped")
+        with self.assertRaises(KeyboardInterrupt):
+            self._stop_in_the_archive(root, KeyboardInterrupt())
+        self.assertTrue(os.path.isfile(path))
+
+        self._scan(root)
+
+        self.assertEqual(self._content(root), self._content(whole))
+        self.assertTrue(os.path.isfile(f"{root}/in/imported/{self.NAME}"))
+
+    def test_a_new_download_of_a_failed_export_is_imported(self):
+        whole, _ = self._folder("whole")
+        self._scan(whole)
+        root, path = self._folder("failed")
+        self._stop_in_the_archive(root, sqlite3.OperationalError("disk I/O error"))
+        failed = f"{root}/in/failed/{self.NAME}"
+        self.assertTrue(os.path.isfile(failed))
+        again = "2026-12-01-0900-5c1d2e3f.zip"
+        os.replace(failed, f"{root}/in/{again}")
+
+        self._scan(root)
+
+        self.assertTrue(os.path.isfile(f"{root}/in/imported/{again}"))
+        for part in ("archive", "days"):
+            self.assertEqual(self._content(root)[part], self._content(whole)[part])
+
+    def test_a_finished_import_still_covers_the_same_window(self):
+        root, path = self._folder("whole")
+        self._scan(root)
+        os.replace(f"{root}/in/imported/{self.NAME}", path)
+
+        self._scan(root)
+
+        self.assertTrue(os.path.isfile(f"{root}/in/covered/{self.NAME}"))
+
+
 class SharedFolderTest(unittest.TestCase):
     """Two cars watch one folder, which is the default for each entry."""
 

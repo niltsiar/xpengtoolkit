@@ -952,6 +952,11 @@ def upsert_export_charges(
     return len(rows)
 
 
+#: The error of an import that began to store its archive rows, and is alone in the
+#: field while it runs. An archive failure adds its reason after it.
+IMPORT_STARTED = "The import did not finish"
+
+
 def record_import(
     conn: sqlite3.Connection,
     *,
@@ -965,6 +970,16 @@ def record_import(
     error: str | None = None,
     digest: str | None = None,
 ) -> None:
+    """Record one import run.
+
+    It replaces the ``IMPORT_STARTED`` row of the same file. After a failure before
+    the archive part that row stays, because the archive is still partial.
+    """
+    if error is None or error.startswith(IMPORT_STARTED):
+        conn.execute(
+            "DELETE FROM imports WHERE filename = ? AND error = ?",
+            (filename, IMPORT_STARTED),
+        )
     conn.execute(
         "INSERT INTO imports(filename, imported_at, trips, charges, skipped, "
         "archive, seconds, error, digest) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1062,6 +1077,18 @@ def archive_day_count(
         (vin, int(start), int(end)),
     ).fetchone()
     return int(row["n"]) if row else 0
+
+
+def partial_imports(conn: sqlite3.Connection) -> list[str]:
+    """The files whose archive rows are stored only in part, by name."""
+    rows = conn.execute(
+        "SELECT DISTINCT filename FROM imports AS run "
+        "WHERE error LIKE ? || '%' "
+        "AND NOT EXISTS (SELECT 1 FROM imports WHERE filename = run.filename "
+        "AND id > run.id AND error IS NULL)",
+        (IMPORT_STARTED,),
+    ).fetchall()
+    return [row["filename"] for row in rows]
 
 
 def import_seen(conn: sqlite3.Connection, digest: str) -> bool:
