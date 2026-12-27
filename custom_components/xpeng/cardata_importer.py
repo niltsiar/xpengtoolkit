@@ -370,6 +370,14 @@ def _import_zip(
                 "XPENG cardata: %s measured export charge(s) replaced live estimates",
                 superseded,
             )
+        # The archive is written in parts. After a stop in the middle, this row
+        # keeps the days already archived from passing for the whole file.
+        cardata_store.record_import(
+            conn, filename=filename, imported_at=int(time.time()),
+            trips=len(trip_rows), charges=len(charge_rows), skipped=skipped,
+            seconds=round(time.time() - started, 2),
+            error=cardata_store.IMPORT_STARTED, digest=digest,
+        )
         # Release the write transaction before the archive pass: that pass
         # streams a 500 MB CSV and must not hold the recorder's writer out.
         conn.commit()
@@ -412,12 +420,13 @@ def _import_zip(
             _rebuild_daily(conn, vin, tz, first, last)
         result.update(trips=len(trip_rows), charges=len(charge_rows), skipped=skipped)
         result["seconds"] = round(time.time() - started, 2)
+        error = result.get("archive_error")
         cardata_store.record_import(
             conn, filename=filename, imported_at=int(time.time()),
             trips=len(trip_rows), charges=len(charge_rows), skipped=skipped,
             archive=result.get("archive", 0),
             seconds=result["seconds"],
-            error=result.get("archive_error"), digest=digest,
+            error=error and f"{cardata_store.IMPORT_STARTED}: {error}", digest=digest,
         )
     return result
 
@@ -995,6 +1004,11 @@ class CardataImporter:
         )
 
     def _window_covered(self, conn, when: date) -> bool:
+        """Whether the days before *when* are archived, each one completely."""
+        for name in cardata_store.partial_imports(conn):
+            partial = export_date(name, self.tz)
+            if partial is None or abs((partial - when).days) <= self.COVERAGE_DAYS:
+                return False
         end = int(
             datetime(when.year, when.month, when.day, 23, 59, 59, tzinfo=self.tz)
             .timestamp()

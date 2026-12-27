@@ -844,7 +844,7 @@
           ${history.length ? `<table class="months imports">
             <thead><tr><th>File</th><th>When</th><th>Trips</th><th>Charges</th><th>Archive</th><th>Skipped</th><th>Seconds</th></tr></thead>
             <tbody>${history.map((row) => `<tr>
-              <td class="file-cell">${esc(row.filename)}${row.error ? ` <span class="badge dc">failed</span>` : ""}</td>
+              <td class="file-cell">${esc(row.filename)}${row.error && row.filename !== data.current ? ` <span class="badge dc">failed</span>` : ""}</td>
               <td>${esc(stamp(row.imported_at))}</td>
               <td>${num(row.trips)}</td>
               <td>${num(row.charges)}</td>
